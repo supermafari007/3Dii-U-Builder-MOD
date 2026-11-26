@@ -128,8 +128,7 @@ StereoFrame generate_frame(Dsp &d, bool seen, bool force_fresh) {
     // Has the game submitted a frame since the last one (or none yet)? Only such a frame's status goes to the game, with an interrupt
     // (services/dsp.cpp: dsp_tick), as on a 3DS, where every frame works on one the game submitted just before. A frame between two of
     // its submissions only plays on: waking nn::snd twice for the same frame_counter causes it to re-queue active wave buffers and hang
-    // walking a cyclic voice list. force_fresh is only set by dsp_tick after ~100 ms of genuine stall so games waiting without bumping
-    // frame_counter never deadlock idle.
+    // walking a cyclic voice list. Before the game writes its first frame_counter (both regions == 0), every seen frame is fresh.
     const u16 counter = frame_counter(ri);
     d.fresh = seen && (force_fresh || counter != d.last_counter || (frame_counter(0) == 0 && frame_counter(1) == 0));
     if (d.fresh) d.last_counter = counter;

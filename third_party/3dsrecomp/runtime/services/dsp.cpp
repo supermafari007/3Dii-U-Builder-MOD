@@ -12,7 +12,6 @@ struct DspState {
     std::shared_ptr<Event> other_irq[2];  // interrupt types 0/1
     bool game_waits = false;              // the game has been seen waiting on the pipe event
     u32 held = 0;                         // calls in a row that found the game still busy
-    u32 stale_waits = 0;                  // consecutive ticks with game waiting on pipe_irq[2] without a new frame_counter
     bool owed = false;                    // (dsp_tick's alone) a frame's interrupt hasn't gone to the game yet
 };
 DspState dsp;
@@ -60,13 +59,11 @@ void dsp_tick() {
         lk.unlock();
     }
     bool fresh = true;
-    const bool force_fresh = waiting && dsp.stale_waits >= 20;  // ~100 ms stall rescue (avoids both duplicate-wake loops and idle deadlocks)
-    if (!audio::tick(seen, &fresh, force_fresh)) return;
-    if (!fresh) {
-        if (waiting) dsp.stale_waits++;
-        return;
-    }
-    dsp.stale_waits = 0;
+    // Never force-wake nn::snd for an unchanged frame_counter: during >100 ms stalls (level loads, shader compiles,
+    // menu transitions) a duplicate wake causes nn::snd to re-queue active wave buffers into a cyclic voice list
+    // and spin forever on the high-priority audio thread. Startup (both frame_counters == 0) is still treated as fresh.
+    if (!audio::tick(seen, &fresh, false)) return;
+    if (!fresh) return;
     if (lock_soon(lk)) dsp_interrupt();
     else dsp.owed = true;
 }

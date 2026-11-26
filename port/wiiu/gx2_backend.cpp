@@ -3497,6 +3497,7 @@ u32 st_pictures[2];  // pictures the game has sent to each screen since the last
 // What the TV and the GamePad show (screen_layouts.h): the options menu's TV and GAMEPAD lines change them at once, and settings.ini keeps them.
 // A touch reaches the game where the GamePad shows the bottom screen.
 volatile int tv_layout, pad_layout;  // the menu's (input thread)
+volatile bool stretch_fill;          // false = original aspect ratio (black bars/bezel), true = 16:9 fill
 int tv_layout_shown = -1;            // what the TV buffer has been drawn for (GPU thread): another clears it first
 using screens::Rect;
 
@@ -3514,13 +3515,17 @@ void show_screen(int which, GX2Texture *tex, bool flip, float v_lo = 0, float v_
     sc.v_hi = v_hi;
     sc.u_hi = u_hi;
     const int layout = tv_layout;
-    if (layout != tv_layout_shown) {  // what was beside the pictures before goes
+    const bool fill = stretch_fill;
+    const int tv_state = (layout << 1) | (fill ? 1 : 0);
+    if (tv_state != tv_layout_shown) {  // what was beside the pictures before goes
         GX2ClearColor(tv_cb, 0, 0, 0, 1);
         restore_context();
-        tv_layout_shown = layout;
+        tv_layout_shown = tv_state;
     }
     Rect r;
-    if (screens::tv_rect_fill(layout, which, tv_cb->surface.width, tv_cb->surface.height, r)) {
+    const bool tv_has = fill ? screens::tv_rect_fill(layout, which, tv_cb->surface.width, tv_cb->surface.height, r)
+                             : screens::tv_rect(layout, which, tv_cb->surface.width, tv_cb->surface.height, r);
+    if (tv_has) {
         GX2SetColorBuffer(tv_cb, GX2_RENDER_TARGET_0);
         cur_color = nullptr;
         begin_blit();
@@ -3529,7 +3534,9 @@ void show_screen(int which, GX2Texture *tex, bool flip, float v_lo = 0, float v_
     }
     const u32 dw = drc_cb->surface.width, dh = drc_cb->surface.height;
     u32 band0, band1;
-    if (screens::pad_rect_fill(pad_layout, which, dw, dh, r, band0, band1)) {
+    const bool pad_has = fill ? screens::pad_rect_fill(pad_layout, which, dw, dh, r, band0, band1)
+                              : screens::pad_rect(pad_layout, which, dw, dh, r, band0, band1);
+    if (pad_has) {
         GX2SetColorBuffer(drc_cb, GX2_RENDER_TARGET_0);
         cur_color = nullptr;
         begin_blit();
@@ -3551,7 +3558,7 @@ void show_screen(int which, GX2Texture *tex, bool flip, float v_lo = 0, float v_
 }
 
 // ---- the options menu: drawn over whatever the GamePad shows, with a small built-in font
-constexpr char k_font_chars[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789%:.-/>abcdefghijklmnopqrstuvwxyz,'!?()&+_<";
+constexpr char k_font_chars[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789%:.-/>abcdefghijklmnopqrstuvwxyz,'!?()&+_<~";
 const u8 k_font[][7] = {
     {0, 0, 0, 0, 0, 0, 0},
     {14, 17, 17, 31, 17, 17, 17}, {30, 17, 17, 30, 17, 17, 30}, {14, 17, 16, 16, 16, 17, 14}, {30, 17, 17, 17, 17, 17, 30},
@@ -3571,7 +3578,7 @@ const u8 k_font[][7] = {
     {0, 0, 17, 17, 17, 19, 13}, {0, 0, 17, 17, 17, 10, 4}, {0, 0, 17, 17, 21, 21, 10}, {0, 0, 17, 10, 4, 10, 17}, {0, 0, 17, 17, 15, 1, 14},
     {0, 0, 31, 2, 4, 8, 31}, {0, 0, 0, 0, 12, 4, 8}, {12, 4, 8, 0, 0, 0, 0}, {4, 4, 4, 4, 4, 0, 4}, {14, 17, 1, 2, 4, 0, 4},
     {2, 4, 8, 8, 8, 4, 2}, {8, 4, 2, 2, 2, 4, 8}, {12, 18, 20, 8, 21, 18, 13}, {0, 4, 4, 31, 4, 4, 0}, {0, 0, 0, 0, 0, 0, 31},
-    {2, 4, 8, 16, 8, 4, 2},
+    {2, 4, 8, 16, 8, 4, 2}, {14, 0, 17, 25, 21, 19, 17},  // '<', '~' (renders as Ñ for Spanish UI)
 };
 GX2Texture font_tex;
 
@@ -4385,6 +4392,7 @@ void gfx_thread_init() {
     if (in_cemu) gxt_cpu_attr |= 1;
     tv_layout = std::clamp(g_settings.tv_layout, 0, screens::kTvLayouts - 1);
     pad_layout = std::clamp(g_settings.pad_layout, 0, screens::kPadLayouts - 1);
+    stretch_fill = g_settings.stretch_fill;
     top_rows = start_resolution = g_settings.resolution == 480 ? 480 : 720;  // "top1080" below can still change top_rows
     if (wiiu::debug_flag("dynres")) dyn_test = true;
     if (wiiu::debug_flag("nocap")) cap_fps = 0;
@@ -4435,7 +4443,7 @@ void gfx_vblank() { vblank_pending = true; }
 // ---- options menu state; the input thread changes it, the GPU thread draws it
 // A game that's held to a frame rate (cap_game) has a line to let it run free, between the volume and quitting: its cutscenes are timed for
 // that rate, the rest of it may look better without (the user, 2026-11-14)
-static int menu_items() { return cap_game ? 10 : 9; }
+static int menu_items() { return cap_game ? 11 : 10; }
 static volatile bool menu_is_open;
 static volatile int menu_item, menu_speed = 100, menu_volume = 100;
 static volatile bool menu_quit;
@@ -4501,12 +4509,16 @@ void menu_input(u32 pressed) {
     if (menu_item == 3 && dir) next_language(dir);
     if (menu_item == 4 && dir) next_tv_layout(dir);
     if (menu_item == 5 && dir) next_pad_layout(dir);
-    if (menu_item == 6 && dir) next_resolution();
-    if (menu_item == 7 && (dir || (pressed & VPAD_BUTTON_A))) {  // the frame rate counter (draw_fps), kept in settings.ini
+    if (menu_item == 6 && (dir || (pressed & VPAD_BUTTON_A))) {  // Original aspect (bars/bezel) vs 16:9 fullscreen fill
+        stretch_fill = g_settings.stretch_fill = !stretch_fill;
+        wiiu::settings_due = true;
+    }
+    if (menu_item == 7 && dir) next_resolution();
+    if (menu_item == 8 && (dir || (pressed & VPAD_BUTTON_A))) {  // the frame rate counter (draw_fps), kept in settings.ini
         g_settings.show_fps = !g_settings.show_fps;
         wiiu::settings_due = true;
     }
-    if (count == 10 && menu_item == 8 && (dir || (pressed & VPAD_BUTTON_A))) cap_fps = cap_fps ? 0 : cap_game;
+    if (count == 11 && menu_item == 9 && (dir || (pressed & VPAD_BUTTON_A))) cap_fps = cap_fps ? 0 : cap_game;
     if (pressed & VPAD_BUTTON_A) {
         if (menu_item == 0) menu_is_open = false;
         if (menu_item == count - 1) menu_quit = true;
@@ -4529,40 +4541,57 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     set_blit_colors(0, 0, 0, 0.42f, 0.27f, 0.08f);
     draw_rect(w, h, 127, 60, 727, 104, 0, 0, 1, 1);
     const int count = menu_items();
-    const float rowh = count == 10 ? 33 : 36, top = 114;  // a tenth line (the frame limit): closer together, in the same box
+    const float rowh = count == 11 ? 30 : 33, top = count == 11 ? 110 : 112;
     set_blit_colors(0, 0, 0, 1.0f, 0.45f, 0.0f);
-    draw_rect(w, h, 145, top + menu_item * rowh - 4, 709, top + menu_item * rowh + (count == 10 ? 32 : 38), 0, 0, 1, 1);
+    draw_rect(w, h, 145, top + menu_item * rowh - 2, 709, top + menu_item * rowh + (count == 11 ? 29 : 31), 0, 0, 1, 1);
     GX2SetPixelTexture(&font_tex, 0);
     GX2SetPixelSampler(&lut_sampler, 0);
     GX2SetColorControl(GX2_LOGIC_OP_COPY, 1, FALSE, TRUE);
     GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD, FALSE, GX2_BLEND_MODE_ONE, GX2_BLEND_MODE_ZERO, GX2_BLEND_COMBINE_MODE_ADD);
+    const bool es = menu_language() == 5 || (g_settings.language < 0 && kernel::g_system_language == 5);
     set_blit_colors(1, 1, 1, 0, 0, 0);
-    draw_text(w, h, "OPTIONS", 165, 68, 4);
+    draw_text(w, h, es ? "OPCIONES" : "OPTIONS", 165, 68, 4);
     set_blit_colors(0.2f, 0.1f, 0.0f, 0, 0, 0);
-    static const char *const k_languages[12] = {"JAPANESE", "ENGLISH", "FRENCH",  "GERMAN",     "ITALIAN", "SPANISH",
-                                                "CHINESE",  "KOREAN",  "DUTCH",   "PORTUGUESE", "RUSSIAN", "CHINESE (TW)"};
-    static const char *const k_tv_layouts[screens::kTvLayouts] = {"TOP SCREEN",      "SIDE BY SIDE",  "STACKED",
-                                                                  "BIG TOP + SMALL", "BOTTOM SCREEN", "BIG BOTTOM + SMALL"};
-    static const char *const k_pad_layouts[screens::kPadLayouts] = {"BOTTOM SCREEN", "TOP SCREEN", "BOTH SCREENS"};
+    static const char *const k_languages_en[12] = {"JAPANESE", "ENGLISH", "FRENCH",  "GERMAN",     "ITALIAN", "SPANISH",
+                                                   "CHINESE",  "KOREAN",  "DUTCH",   "PORTUGUESE", "RUSSIAN", "CHINESE (TW)"};
+    static const char *const k_languages_es[12] = {"JAPONES",  "INGLES",  "FRANCES", "ALEMAN",     "ITALIANO", "ESPA~OL",
+                                                   "CHINO",    "COREANO", "NEERLANDES", "PORTUGUES", "RUSO",   "CHINO (TW)"};
+    static const char *const k_tv_layouts_en[screens::kTvLayouts] = {"TOP SCREEN",      "SIDE BY SIDE",  "STACKED",
+                                                                     "BIG TOP + SMALL", "BOTTOM SCREEN", "BIG BOTTOM + SMALL"};
+    static const char *const k_tv_layouts_es[screens::kTvLayouts] = {"PANTALLA SUP.",      "LADO A LADO",   "APILADAS",
+                                                                     "SUP. GRANDE + INF.", "PANTALLA INF.", "INF. GRANDE + SUP."};
+    static const char *const k_pad_layouts_en[screens::kPadLayouts] = {"BOTTOM SCREEN", "TOP SCREEN", "BOTH SCREENS"};
+    static const char *const k_pad_layouts_es[screens::kPadLayouts] = {"PANTALLA INF.", "PANTALLA SUP.", "AMBAS"};
+    const char *const *k_languages = es ? k_languages_es : k_languages_en;
+    const char *const *k_tv_layouts = es ? k_tv_layouts_es : k_tv_layouts_en;
+    const char *const *k_pad_layouts = es ? k_pad_layouts_es : k_pad_layouts_en;
     char line[48], vol[32], lang[40], tv[40], pad[40], res[32], cap[40];
-    snprintf(line, sizeof line, "GAME SPEED: %d%%", menu_speed);
-    snprintf(vol, sizeof vol, "VOLUME: %d%%", menu_volume);
-    snprintf(lang, sizeof lang, "LANGUAGE: %s", k_languages[menu_language()]);
+    snprintf(line, sizeof line, es ? "VELOCIDAD: %d%%" : "GAME SPEED: %d%%", menu_speed);
+    snprintf(vol, sizeof vol, es ? "VOLUMEN: %d%%" : "VOLUME: %d%%", menu_volume);
+    snprintf(lang, sizeof lang, es ? "IDIOMA: %s" : "LANGUAGE: %s", k_languages[menu_language()]);
     snprintf(tv, sizeof tv, "TV: %s", k_tv_layouts[tv_layout % screens::kTvLayouts]);
     snprintf(pad, sizeof pad, "GAMEPAD: %s", k_pad_layouts[pad_layout % screens::kPadLayouts]);
-    snprintf(res, sizeof res, "RESOLUTION: %dP", g_settings.resolution);
-    if (cap_fps) snprintf(cap, sizeof cap, "FRAME LIMIT: %u", (unsigned)cap_fps);
-    else snprintf(cap, sizeof cap, "FRAME LIMIT: OFF");
-    const char *items[10] = {"BACK TO THE GAME", line, vol, lang, tv, pad, res, g_settings.show_fps ? "FPS COUNTER: ON" : "FPS COUNTER: OFF",
-                             count == 10 ? cap : "QUIT TO WII U MENU", "QUIT TO WII U MENU"};
+    const char *aspect_txt = es ? (stretch_fill ? "PANTALLA: 16:9" : "PANTALLA: ORIGINAL")
+                                : (stretch_fill ? "ASPECT: FULL 16:9" : "ASPECT: ORIGINAL");
+    snprintf(res, sizeof res, es ? "RESOLUCION: %dP" : "RESOLUTION: %dP", g_settings.resolution);
+    if (cap_fps) snprintf(cap, sizeof cap, es ? "LIMITE FPS: %u" : "FRAME LIMIT: %u", (unsigned)cap_fps);
+    else snprintf(cap, sizeof cap, es ? "LIMITE FPS: NO" : "FRAME LIMIT: OFF");
+    const char *quit_txt = es ? "SALIR AL MENU WII U" : "QUIT TO WII U MENU";
+    const char *fps_txt = es ? (g_settings.show_fps ? "CONTADOR FPS: SI" : "CONTADOR FPS: NO")
+                             : (g_settings.show_fps ? "FPS COUNTER: ON" : "FPS COUNTER: OFF");
+    const char *items[11] = {es ? "VOLVER AL JUEGO" : "BACK TO THE GAME", line, vol, lang, tv, pad, aspect_txt, res, fps_txt,
+                             count == 11 ? cap : quit_txt, quit_txt};
     for (int i = 0; i < count; i++) {
-        draw_text(w, h, items[i], 165, top + i * rowh + 4, 4);
+        draw_text(w, h, items[i], 165, top + i * rowh + 2, 4);
     }
     set_blit_colors(0.45f, 0.3f, 0.15f, 0, 0, 0);
-    const char *hint = "A: CHOOSE   LEFT/RIGHT: CHANGE   B: BACK";
-    if (menu_item == 3 && menu_language() != kernel::cfg_language()) hint = "THE GAME CHANGES LANGUAGE WHEN IT NEXT STARTS";  // a game takes its language as it starts
-    if (menu_item == 5 && pad_layout == 1) hint = "TOUCH IS OFF WHILE THE GAMEPAD SHOWS THE TOP";
-    if (menu_item == 6 && g_settings.resolution != start_resolution) hint = "RESOLUTION CHANGES WHEN THE GAME NEXT STARTS";  // targets keep their size
+    const char *hint = es ? "A: ELEGIR   IZQ/DER: CAMBIAR   B: VOLVER" : "A: CHOOSE   LEFT/RIGHT: CHANGE   B: BACK";
+    if (menu_item == 3 && menu_language() != kernel::cfg_language())
+        hint = es ? "EL IDIOMA CAMBIA AL REINICIAR EL JUEGO" : "THE GAME CHANGES LANGUAGE WHEN IT NEXT STARTS";  // a game takes its language as it starts
+    if (menu_item == 5 && pad_layout == 1)
+        hint = es ? "TACTIL DESACTIVADO CON PANTALLA SUP. EN PAD" : "TOUCH IS OFF WHILE THE GAMEPAD SHOWS THE TOP";
+    if (menu_item == 7 && g_settings.resolution != start_resolution)
+        hint = es ? "LA RESOLUCION CAMBIA AL REINICIAR EL JUEGO" : "RESOLUTION CHANGES WHEN THE GAME NEXT STARTS";  // targets keep their size
     draw_text(w, h, hint, 165, 446, 2);
     GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, cb->surface.image, cb->surface.imageSize);
 }
@@ -5048,7 +5077,9 @@ static void write_report() {
 
 void touch_to_bottom(u16 x, u16 y, bool &touch, u16 &tx, u16 &ty) {
     u32 px, py;
-    if (!screens::pad_touch_fill(pad_layout, x, y, 854, 480, px, py)) return;  // not on the bottom screen
+    const bool ok = stretch_fill ? screens::pad_touch_fill(pad_layout, x, y, 854, 480, px, py)
+                                 : screens::pad_touch(pad_layout, x, y, 854, 480, px, py);
+    if (!ok) return;  // not on the bottom screen
     touch = true;
     tx = (u16)px;
     ty = (u16)py;

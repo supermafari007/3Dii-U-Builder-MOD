@@ -484,8 +484,18 @@ void wiiu::log_status() {
 static void dump_hang(u32 seconds) {
     LOG("[hang] no new drawing for %u s, or asked for\n", seconds);
     wiiu::log_threads();
+    // Flush log.txt to storage before kernel::dump_threads() (which may block on a lock held by a stuck thread)
+    // and well before the 30 s OSFatal, so frozen runs always leave a readable log on the console.
+    wiiu::fs_begin(0xC001);
+    rt_log_sync();
+    wiiu::fs_end();
+    wiiu::save_flush(true);
     // this waits for locks a stuck thread may hold, which is why what's above goes first
     kernel::dump_threads();
+    wiiu::fs_begin(0xC001);
+    rt_log_sync();
+    wiiu::fs_end();
+    wiiu::save_flush(true);
 }
 
 // Built by hand: this has to work whatever a stuck thread holds, so no C library and no card, and the screen is the one way out left.
