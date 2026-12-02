@@ -1,1254 +1,4341 @@
-// The 3Dii U Builder window. `app` (gui.py's App) holds what it shows and does what its buttons ask; `T` is the theme: fonts, and a light and a dark set of colours.
-// The Wii U Menu's look: grey glass cards with a curved gloss, pill buttons, status lights. Everything is laid out on a 1280x720 surface scaled to the window,
-// so the picture is the same at any size; questions come up inside the window.
 import QtQuick
-import QtQuick.Window
 import QtQuick.Controls.Basic
-import QtQuick.Effects
+import QtQuick.Layouts
 
 ApplicationWindow {
     id: win
+    visible: false
     width: 1280
-    height: 720
-    minimumWidth: 880
-    minimumHeight: 495
-    visible: false  // gui.run() sizes it to its screen and shows it, so a check can load it unseen
-    title: "3Dii-U Builder MOD " + app.version
-    font.family: T.font
-    font.letterSpacing: 0.4
+    height: 740
+    minimumWidth: 1020
+    minimumHeight: 620
+    title: "3Dii-U Builder MOD"
+    color: bgColor
 
-    readonly property var pal: app.dark ? T.dark : T.light
-    readonly property real s: Math.min(width / 1280, height / 720)
-    // device pixels per design pixel, what layers render at to stay sharp: at most 2 (memory on old integrated GPUs), in half steps so a
-    // resize reallocates them a few times, not at every pixel
-    readonly property real px: Math.min(2, Math.ceil(s * Screen.devicePixelRatio * 2) / 2)
-    readonly property bool blocked: dialogLayer.visible || cardMenu.visible || artMenu.visible || previewDialog.visible  // the shortcuts wait while a dialog, menu, or preview is open
     property string page: "build"
-    readonly property bool restarting: app.updateState === "restarting"
-    readonly property bool busy: app.building || restarting  // the game controls wait while a build runs or the new version starts
     property bool showLog: false
-    property int openFaq: -1
-    property string previewKind: "tv"
-    function showPreview(kind) { previewKind = kind; previewDialog.visible = true; closePreviewPill.focusIn() }
-    function hidePreview() { previewDialog.visible = false }
-    property Item lastFocus: null
-    onActiveFocusItemChanged: if (activeFocusItem && !blocked) lastFocus = activeFocusItem
-    onBlockedChanged: if (!blocked) Qt.callLater(() => { if (lastFocus && lastFocus.visible && lastFocus.enabled) lastFocus.forceActiveFocus() })
-    // the page's first control is one Tab away after a page change
-    onPageChanged: Qt.callLater(() => (page === "build" ? buildStart : page === "games" ? gamesStart : helpStart).forceActiveFocus())
+    property string compatSearch: ""
+    property string compatTab: "wiiu"
+    property string compatStatusFilter: "all"
+    property string zoomKind: ""
+    property bool qrZoomOpen: false
+    property string qrZoomKind: "apk"
+    property bool buildDoneOverlay: false
+    property bool ttJustBuilt: false
 
-    color: pal.pageBottom
-    background: Rectangle {
-        gradient: Gradient {
-            GradientStop { position: 0; color: pal.pageTop }
-            GradientStop { position: 1; color: pal.pageBottom }
+    Timer {
+        id: ttTransitionTimer
+        interval: 2600
+        repeat: false
+        onTriggered: {
+            win.buildDoneOverlay = false
+            win.ttMode = ""
+            win.ttJustBuilt = true
+            win.page = "transfer"
+            app.refreshTransferTools()
         }
     }
 
-    function mix(a, b, t) {
-        a = Qt.color(a); b = Qt.color(b)
-        return Qt.rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1)
-    }
-    function stageTone(i) { return i < app.stage ? "green" : i === app.stage ? (app.failed ? "red" : "cyan") : "grey" }  // done, now, to come
-
-    // ---------------------------------------------------------------- pieces
-    // rounded glass: a base with a lighter top whose lower edge bulges down in the middle, and a soft shadow; `content` sits under the gloss.
-    // A rim (the big tile) makes it a block of glass: a lighter edge all round, the face inset in it, the gloss's edge feathered over `feather` layers
-    component GlassFace: Item {
-        id: gf
-        default property alias content: inner.data
-        property real radius: 36
-        property color base: pal.card
-        property color gloss: pal.gloss
-        property real glossOpacity: 1
-        property real glossEdge: 85
-        property real bulge: 42
-        property bool shadow: true
-        property real shadowOffset: 5
-        property real rim: 0
-        property color rimColor: pal.tileRim
-        property color rimEdge: pal.tileEdge
-        property int feather: 1
-        readonly property real r: Math.max(0, radius - rim * 0.6)  // the face's own corner, inside the rim
-        readonly property real fw: width - 2 * rim
-        readonly property real edge: Math.min(glossEdge, height - radius)
-        MultiEffect {
-            source: outer
-            anchors.fill: outer
-            visible: gf.shadow
-            shadowEnabled: true
-            shadowColor: pal.shadow
-            shadowBlur: gf.rim > 0 ? 1 : 0.6
-            shadowVerticalOffset: gf.shadowOffset
-            blurMax: gf.rim > 0 ? 36 : 20
+    Connections {
+        target: app
+        function onBuildsCompleted() {
+            app.refreshTransferTools()
+            win.buildDoneOverlay = true
+            ttTransitionTimer.restart()
         }
-        Rectangle {
-            id: outer
-            anchors.fill: parent
-            radius: gf.radius
-            color: gf.base
-            gradient: gf.rim > 0 ? rimFill : null
-            Gradient {
-                id: rimFill
-                GradientStop { position: 0; color: Qt.lighter(gf.rimColor, 1.03) }
-                GradientStop { position: 1; color: gf.rimColor }
+    }
+    property string gdirSearch: ""
+    property var gdirSelected: ({})
+    property int gdirSelectedCount: 0
+    property string ttMode: ""
+    property var ttSelected: ({})
+    property int ttSelectedCount: 0
+
+    function ttToggle(path) {
+        var next = Object.assign({}, win.ttSelected)
+        if (next[path]) delete next[path]
+        else next[path] = true
+        win.ttSelected = next
+        win.ttSelectedCount = Object.keys(next).length
+    }
+    function ttSelectAll() {
+        var items = app.ttPackages || []
+        var next = {}
+        for (var i = 0; i < items.length; i++) next[items[i].path] = true
+        win.ttSelected = next
+        win.ttSelectedCount = Object.keys(next).length
+    }
+    function ttClearSel() {
+        win.ttSelected = ({})
+        win.ttSelectedCount = 0
+    }
+    function ttSelectedPaths() {
+        var items = app.ttPackages || []
+        var out = []
+        for (var i = 0; i < items.length; i++) if (win.ttSelected[items[i].path]) out.push(items[i].path)
+        return out
+    }
+    function ttSelectedNames() {
+        var items = app.ttPackages || []
+        var out = []
+        for (var i = 0; i < items.length; i++) if (win.ttSelected[items[i].path]) out.push(items[i].name)
+        return out
+    }
+
+    function langNative(code) {
+        var langs = app.languages || []
+        for (var i = 0; i < langs.length; i++) {
+            if (langs[i].code === code) return langs[i].native
+        }
+        return (code || "EN").toUpperCase()
+    }
+    function langShort(code) {
+        var langs = app.languages || []
+        for (var i = 0; i < langs.length; i++) {
+            if (langs[i].code === code) return langs[i].short
+        }
+        return (code || "EN").toUpperCase()
+    }
+    function gdirFiltered() {
+        var items = app.gamesDirItems || []
+        var q = win.gdirSearch.trim().toLowerCase()
+        if (!q) return items
+        var out = []
+        for (var i = 0; i < items.length; i++) {
+            var it = items[i]
+            if ((it.name || "").toLowerCase().indexOf(q) >= 0 ||
+                (it.product || "").toLowerCase().indexOf(q) >= 0 ||
+                (it.titleId || "").toLowerCase().indexOf(q) >= 0 ||
+                (it.filename || "").toLowerCase().indexOf(q) >= 0) {
+                out.push(it)
             }
         }
-        Rectangle {
-            anchors.fill: parent
-            anchors.margins: gf.rim
-            visible: gf.rim > 0
-            radius: gf.r
-            color: gf.base
-            border.color: gf.rimEdge
-            border.width: 1.5
+        return out
+    }
+    function gdirToggle(path) {
+        var next = Object.assign({}, win.gdirSelected)
+        if (next[path]) delete next[path]
+        else next[path] = true
+        win.gdirSelected = next
+        win.gdirSelectedCount = Object.keys(next).length
+    }
+    function gdirSelectAllVisible() {
+        var vis = win.gdirFiltered()
+        var next = Object.assign({}, win.gdirSelected)
+        for (var i = 0; i < vis.length; i++) next[vis[i].path] = true
+        win.gdirSelected = next
+        win.gdirSelectedCount = Object.keys(next).length
+    }
+    function gdirClearSelection() {
+        win.gdirSelected = ({})
+        win.gdirSelectedCount = 0
+    }
+    function gdirSelectedPaths() {
+        var items = app.gamesDirItems || []
+        var out = []
+        for (var i = 0; i < items.length; i++) {
+            if (win.gdirSelected[items[i].path]) out.push(items[i].path)
         }
-        Item { id: inner; anchors.fill: parent }
-        Repeater {
-            model: gf.feather
-            Item {
-                id: layer
-                x: gf.rim; y: gf.rim
-                width: gf.fw; height: gf.height - 2 * gf.rim
-                // stacked layers whose edges step down a few pixels: together they reach glossOpacity, and their edge fades
-                opacity: 1 - Math.pow(1 - gf.glossOpacity, 1 / gf.feather)
-                // plain rounded rectangles, not a Shape: no texture to keep per card, and colours follow the theme at once
-                // (Qt 6.12's Shape renderers left the gloss out or kept its old colour after some state changes)
-                readonly property real e: gf.edge - gf.rim + index * 3  // where the curve meets the sides
-                readonly property real b: Math.max(1, gf.bulge)
-                readonly property real big: (width * width / 4 + b * b) / (2 * b)  // the circle whose arc is the curve: width wide, b deep
-                Item {
-                    width: layer.width; height: gf.r
-                    clip: true
-                    Rectangle { width: layer.width; height: 2 * gf.r + 1; radius: gf.r; color: gf.gloss }
+        return out
+    }
+
+    // Typography: Windows 11 Segoe UI Variable (Display + Text) with smooth antialiasing
+    readonly property string fontDisplay: T.display || "Segoe UI Variable Display"
+    readonly property string fontBody:    T.font    || "Segoe UI Variable Text"
+    readonly property string fontMono:    T.mono    || "Cascadia Mono"
+
+    // Exact Mockup Palette: Deep Slate (Dark) & Crisp Daylight Slate (Light) + Wii U Cyan + Nintendo Red + Emerald Status
+    readonly property bool isDark: app.dark
+    readonly property color bgColor:         isDark ? "#0D121C" : "#EEF2F7"
+    readonly property color railColor:       isDark ? "#0B0F18" : "#F8FAFD"
+    readonly property color cardColor:       isDark ? "#141C2A" : "#FFFFFF"
+    readonly property color cardInner:       isDark ? "#192335" : "#F3F6FB"
+    readonly property color inputBg:         isDark ? "#1D283B" : "#EDF2F8"
+    readonly property color borderColor:     isDark ? "#26344B" : "#D4DEEC"
+    readonly property color borderLight:     isDark ? "#344766" : "#BCC9DC"
+    readonly property color textPrimary:     isDark ? "#F5F8FF" : "#111927"
+    readonly property color textMuted:       isDark ? "#91A0BC" : "#55647D"
+    readonly property color cyan:            "#00BCEB"
+    readonly property color cyanBright:      isDark ? "#2AE0FF" : "#0088B0"
+    readonly property color red:             "#E01B24"
+    readonly property color redBright:       isDark ? "#FF3352" : "#C81926"
+    readonly property color emerald:         isDark ? "#22D8AA" : "#0D9470"
+    readonly property color emeraldBorder:   isDark ? "#1B8568" : "#6BCBB0"
+    readonly property color emeraldFill:     isDark ? "#102B28" : "#E6F8F2"
+    readonly property color emeraldBadgeTxt: isDark ? "#D6F5EA" : "#0A664D"
+    readonly property color cyanPillBg:      isDark ? "#102838" : "#E5F6FC"
+    readonly property color cyanPillBorder:  isDark ? "#198DB3" : "#6BC7E5"
+    readonly property color dangerBg:        isDark ? "#2A141B" : "#FDECEF"
+    readonly property color dangerBtnBg:     isDark ? "#22141B" : "#FEF2F4"
+    readonly property color dangerBtnHover:  isDark ? "#321822" : "#FBDCE1"
+    readonly property color dangerBorder:    isDark ? "#8F2A36" : "#E58A96"
+    readonly property color dangerText:      isDark ? "#FF5263" : "#C81E2B"
+    readonly property color softBtnBg:       isDark ? "#1F2A3E" : "#EBF1F8"
+    readonly property color softBtnHover:    isDark ? "#2A3750" : "#DCE6F2"
+    readonly property color pillHoverBg:     isDark ? "#253146" : "#E1EAF5"
+    readonly property color pillActiveBg:    isDark ? "#123244" : "#DCF4FC"
+    readonly property color railHoverBg:     isDark ? "#151D2B" : "#EBF1F8"
+    readonly property color railAct0:        isDark ? "#0D3A4E" : "#D9F3FC"
+    readonly property color railAct1:        isDark ? "#182334" : "#ECF2F9"
+    readonly property color railAct2:        isDark ? "#331624" : "#FCE5E9"
+    readonly property color cardHoverBg:     isDark ? "#1B2840" : "#E9F1FA"
+    readonly property color editingCardBg:   isDark ? "#13293A" : "#E2F5FC"
+    readonly property color faqOpenBg:       isDark ? "#162133" : "#EFF8FC"
+    readonly property color trackBg:         isDark ? "#273347" : "#D9E2EF"
+    readonly property color chipBg:          isDark ? "#1B2940" : "#E5F0FA"
+
+    // Crisp vector icon rendered via Canvas (scaled 28x28 coordinate space, smooth strokes)
+    component NavIcon: Canvas {
+        id: navCanvas
+        property string kind: "build"
+        property color strokeColor: win.textMuted
+        width: 28; height: 28
+        renderStrategy: Canvas.Immediate
+        antialiasing: true
+        smooth: true
+        Component.onCompleted: requestPaint()
+        onAvailableChanged: if (available) requestPaint()
+        onVisibleChanged: if (visible) requestPaint()
+        onWidthChanged: if (width > 0) requestPaint()
+        onHeightChanged: if (height > 0) requestPaint()
+        onStrokeColorChanged: requestPaint()
+        onKindChanged: requestPaint()
+        Connections {
+            target: win
+            function onVisibleChanged() { if (win.visible) navCanvas.requestPaint() }
+        }
+        Timer {
+            interval: 60; running: true; repeat: false
+            onTriggered: navCanvas.requestPaint()
+        }
+        onPaint: {
+            var ctx = getContext("2d");
+            ctx.reset();
+            var sx = width / 24.0;
+            var sy = height / 24.0;
+            ctx.scale(sx, sy);
+            ctx.strokeStyle = strokeColor;
+            ctx.fillStyle = strokeColor;
+            ctx.lineWidth = 1.9;
+            ctx.lineCap = "round";
+            ctx.lineJoin = "round";
+            if (kind === "build") {
+                // Stylized 3D cube + hammer/package build icon
+                ctx.beginPath();
+                ctx.moveTo(12, 3.2); ctx.lineTo(19.6, 7.4); ctx.lineTo(19.6, 16.4);
+                ctx.lineTo(12, 20.6); ctx.lineTo(4.4, 16.4); ctx.lineTo(4.4, 7.4); ctx.closePath();
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(4.4, 7.4); ctx.lineTo(12, 11.6); ctx.lineTo(19.6, 7.4);
+                ctx.moveTo(12, 11.6); ctx.lineTo(12, 20.6);
+                ctx.stroke();
+            } else if (kind === "queue") {
+                // Modern layered queue + badge plus
+                ctx.beginPath();
+                ctx.moveTo(3.5, 6.5); ctx.lineTo(14.5, 6.5);
+                ctx.moveTo(3.5, 12.0); ctx.lineTo(14.5, 12.0);
+                ctx.moveTo(3.5, 17.5); ctx.lineTo(11.5, 17.5);
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.arc(17.5, 15.5, 4.2, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(17.5, 13.5); ctx.lineTo(17.5, 17.5);
+                ctx.moveTo(15.5, 15.5); ctx.lineTo(19.5, 15.5);
+                ctx.stroke();
+            } else if (kind === "settings") {
+                // Smooth precision gear
+                ctx.beginPath(); ctx.arc(12, 12, 3.3, 0, Math.PI * 2); ctx.stroke();
+                ctx.beginPath(); ctx.arc(12, 12, 6.7, 0, Math.PI * 2); ctx.stroke();
+                for (var i = 0; i < 8; i++) {
+                    var a = i * Math.PI / 4;
+                    ctx.beginPath();
+                    ctx.moveTo(12 + Math.cos(a) * 6.7, 12 + Math.sin(a) * 6.7);
+                    ctx.lineTo(12 + Math.cos(a) * 9.3, 12 + Math.sin(a) * 9.3);
+                    ctx.stroke();
                 }
-                Item {
-                    y: gf.r
-                    width: layer.width; height: layer.e + layer.b - gf.r
-                    clip: true
-                    Rectangle { x: layer.width / 2 - layer.big; y: layer.e + layer.b - gf.r - 2 * layer.big; width: 2 * layer.big; height: width; radius: layer.big; color: gf.gloss }
-                }
+            } else if (kind === "compat") {
+                // Wii U GamePad / Console screen icon
+                ctx.beginPath();
+                ctx.roundedRect(2.5, 5.5, 19, 13, 4.0, 4.0);
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.roundedRect(7.2, 8.2, 9.6, 7.6, 1.2, 1.2);
+                ctx.stroke();
+                // D-pad & ABXY dots
+                ctx.beginPath();
+                ctx.moveTo(4.8, 10.6); ctx.lineTo(4.8, 13.4);
+                ctx.moveTo(3.4, 12.0); ctx.lineTo(6.2, 12.0);
+                ctx.stroke();
+                ctx.beginPath(); ctx.arc(19.2, 10.7, 0.85, 0, Math.PI * 2); ctx.fill();
+                ctx.beginPath(); ctx.arc(19.2, 13.3, 0.85, 0, Math.PI * 2); ctx.fill();
+            } else if (kind === "help") {
+                // Question mark in circle
+                ctx.beginPath(); ctx.arc(12, 12, 9.0, 0, Math.PI * 2); ctx.stroke();
+                ctx.beginPath();
+                ctx.arc(12, 9.4, 2.4, Math.PI, Math.PI * 0.25, false);
+                ctx.lineTo(12, 13.6);
+                ctx.stroke();
+                ctx.beginPath(); ctx.arc(12, 16.8, 1.0, 0, Math.PI * 2); ctx.fill();
+            } else if (kind === "trash") {
+                // Crisp vector trash can
+                ctx.beginPath();
+                ctx.moveTo(4, 6); ctx.lineTo(20, 6);
+                ctx.moveTo(9, 6); ctx.lineTo(9, 3.8); ctx.lineTo(15, 3.8); ctx.lineTo(15, 6);
+                ctx.moveTo(6.5, 6); ctx.lineTo(7.5, 19.6); ctx.lineTo(16.5, 19.6); ctx.lineTo(17.5, 6);
+                ctx.moveTo(10, 10); ctx.lineTo(10, 16);
+                ctx.moveTo(14, 10); ctx.lineTo(14, 16);
+                ctx.stroke();
+            } else if (kind === "edit") {
+                // Pencil edit icon
+                ctx.beginPath();
+                ctx.moveTo(4.5, 19.5); ctx.lineTo(8.5, 18.5); ctx.lineTo(18.5, 8.5);
+                ctx.lineTo(15.5, 5.5); ctx.lineTo(5.5, 15.5); ctx.closePath();
+                ctx.stroke();
+            } else if (kind === "info") {
+                // Clean info circle (i)
+                ctx.beginPath(); ctx.arc(12, 12, 9.0, 0, Math.PI * 2); ctx.stroke();
+                ctx.beginPath(); ctx.arc(12, 7.8, 1.0, 0, Math.PI * 2); ctx.fill();
+                ctx.beginPath(); ctx.moveTo(12, 11.2); ctx.lineTo(12, 16.8); ctx.stroke();
+            } else if (kind === "github") {
+                // Crisp GitHub Octocat mark
+                ctx.beginPath();
+                ctx.moveTo(9, 19.5);
+                ctx.bezierCurveTo(4.2, 20.9, 4.2, 17.0, 2.5, 16.5);
+                ctx.moveTo(15, 21.5); ctx.lineTo(15, 17.8);
+                ctx.bezierCurveTo(15.1, 16.6, 14.7, 15.5, 14.0, 14.8);
+                ctx.bezierCurveTo(17.1, 14.4, 20.4, 13.3, 20.4, 8.0);
+                ctx.bezierCurveTo(20.4, 6.6, 19.9, 5.3, 19.0, 4.3);
+                ctx.bezierCurveTo(19.4, 3.1, 19.3, 1.8, 18.7, 0.8);
+                ctx.bezierCurveTo(18.7, 0.8, 17.5, 0.5, 15.0, 2.2);
+                ctx.bezierCurveTo(13.0, 1.7, 11.0, 1.7, 9.0, 2.2);
+                ctx.bezierCurveTo(6.5, 0.5, 5.3, 0.8, 5.3, 0.8);
+                ctx.bezierCurveTo(4.7, 1.8, 4.6, 3.1, 5.0, 4.3);
+                ctx.bezierCurveTo(4.1, 5.3, 3.6, 6.6, 3.6, 8.0);
+                ctx.bezierCurveTo(3.6, 13.3, 6.9, 14.4, 10.0, 14.8);
+                ctx.bezierCurveTo(9.3, 15.5, 8.9, 16.6, 9.0, 17.8);
+                ctx.lineTo(9.0, 21.5);
+                ctx.stroke();
+            } else if (kind === "refresh") {
+                // Balanced dual-arc sync/update icon with two crisp arrowheads
+                ctx.beginPath();
+                ctx.arc(12, 12, 7.6, -Math.PI * 0.85, -Math.PI * 0.12, false);
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(19.2, 6.2); ctx.lineTo(19.6, 10.2); ctx.lineTo(15.6, 9.8);
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.arc(12, 12, 7.6, Math.PI * 0.15, Math.PI * 0.88, false);
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(4.8, 17.8); ctx.lineTo(4.4, 13.8); ctx.lineTo(8.4, 14.2);
+                ctx.stroke();
+            } else if (kind === "recent") {
+                // Clean history / clock icon
+                ctx.beginPath(); ctx.arc(12, 12, 8.6, 0, Math.PI * 2); ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(12, 7.2); ctx.lineTo(12, 12.2); ctx.lineTo(15.8, 14.2);
+                ctx.stroke();
+            } else if (kind === "coffee") {
+                // Stylized warm coffee cup with handle & gentle steam waves
+                ctx.beginPath();
+                ctx.moveTo(4.5, 9.5); ctx.lineTo(16.0, 9.5); ctx.lineTo(15.0, 17.2);
+                ctx.quadraticCurveTo(14.7, 19.2, 12.6, 19.2);
+                ctx.lineTo(7.9, 19.2);
+                ctx.quadraticCurveTo(5.8, 19.2, 5.5, 17.2);
+                ctx.closePath();
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(15.8, 11.2);
+                ctx.bezierCurveTo(19.4, 11.2, 19.4, 15.8, 15.3, 15.8);
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(8.2, 6.8); ctx.quadraticCurveTo(7.4, 5.2, 8.4, 3.8);
+                ctx.moveTo(12.0, 6.8); ctx.quadraticCurveTo(11.2, 5.2, 12.2, 3.8);
+                ctx.stroke();
+            } else if (kind === "transfer") {
+                // Dual transfer arrows (Wii U Transfer Tools)
+                ctx.beginPath();
+                ctx.moveTo(4.5, 8.5); ctx.lineTo(18.5, 8.5);
+                ctx.moveTo(14.8, 5.0); ctx.lineTo(18.8, 8.5); ctx.lineTo(14.8, 12.0);
+                ctx.moveTo(19.5, 15.5); ctx.lineTo(5.5, 15.5);
+                ctx.moveTo(9.2, 12.0); ctx.lineTo(5.2, 15.5); ctx.lineTo(9.2, 19.0);
+                ctx.stroke();
+            } else if (kind === "wifi") {
+                ctx.beginPath(); ctx.arc(12, 17.5, 1.3, 0, Math.PI * 2); ctx.fill();
+                ctx.beginPath(); ctx.arc(12, 17.5, 4.8, -Math.PI * 0.78, -Math.PI * 0.22); ctx.stroke();
+                ctx.beginPath(); ctx.arc(12, 17.5, 8.5, -Math.PI * 0.78, -Math.PI * 0.22); ctx.stroke();
+                ctx.beginPath(); ctx.arc(12, 17.5, 12.0, -Math.PI * 0.75, -Math.PI * 0.25); ctx.stroke();
+            } else if (kind === "usb") {
+                // Clean modern USB flash drive icon
+                ctx.beginPath(); ctx.roundedRect(7.5, 3.0, 9.0, 5.5, 1.2, 1.2); ctx.stroke();
+                ctx.fillRect(9.8, 5.0, 1.4, 1.8);
+                ctx.fillRect(12.8, 5.0, 1.4, 1.8);
+                ctx.beginPath(); ctx.roundedRect(5.8, 8.5, 12.4, 12.2, 2.6, 2.6); ctx.stroke();
+                ctx.beginPath(); ctx.moveTo(9.2, 13.8); ctx.lineTo(14.8, 13.8); ctx.stroke();
+                ctx.beginPath(); ctx.arc(12.0, 17.2, 1.1, 0, Math.PI * 2); ctx.fill();
+            } else if (kind === "sd") {
+                ctx.beginPath();
+                ctx.moveTo(6.5, 3.8); ctx.lineTo(14.5, 3.8); ctx.lineTo(18.2, 7.5);
+                ctx.lineTo(18.2, 20.2); ctx.lineTo(6.5, 20.2); ctx.closePath();
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(9.5, 7.0); ctx.lineTo(9.5, 10.2);
+                ctx.moveTo(12.2, 7.0); ctx.lineTo(12.2, 10.2);
+                ctx.moveTo(14.8, 8.0); ctx.lineTo(14.8, 10.2);
+                ctx.stroke();
+            } else if (kind === "android") {
+                ctx.beginPath(); ctx.roundedRect(7.0, 3.5, 10.0, 17.0, 2.2, 2.2); ctx.stroke();
+                ctx.beginPath(); ctx.moveTo(10.5, 17.8); ctx.lineTo(13.5, 17.8); ctx.stroke();
+            } else if (kind === "issue") {
+                // Crisp feedback / report speech-bubble with exclamation mark
+                ctx.beginPath();
+                ctx.moveTo(4.0, 6.4);
+                ctx.quadraticCurveTo(4.0, 4.0, 6.4, 4.0);
+                ctx.lineTo(17.6, 4.0);
+                ctx.quadraticCurveTo(20.0, 4.0, 20.0, 6.4);
+                ctx.lineTo(20.0, 14.6);
+                ctx.quadraticCurveTo(20.0, 17.0, 17.6, 17.0);
+                ctx.lineTo(9.4, 17.0);
+                ctx.lineTo(5.2, 20.4);
+                ctx.lineTo(5.2, 17.0);
+                ctx.quadraticCurveTo(4.0, 16.8, 4.0, 14.6);
+                ctx.closePath();
+                ctx.stroke();
+                ctx.beginPath(); ctx.moveTo(12.0, 7.6); ctx.lineTo(12.0, 11.4); ctx.stroke();
+                ctx.beginPath(); ctx.arc(12.0, 14.0, 1.0, 0, Math.PI * 2); ctx.fill();
             }
         }
     }
 
-    // what makes a control pressable: the mouse, Tab focus, Return and Space, a cyan ring when it has focus, and a name for screen readers
-    component Hit: MouseArea {
-        id: h
-        property string name
-        property string description
-        property real ringRadius: 14
-        property int role: Accessible.Button
-        property bool checked: false
-        signal activated
-        anchors.fill: parent
-        hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
-        activeFocusOnTab: enabled
-        onClicked: h.activated()
-        Keys.onReturnPressed: h.activated()
-        Keys.onEnterPressed: h.activated()
-        Keys.onSpacePressed: h.activated()
-        Accessible.role: h.role
-        Accessible.name: h.name
-        Accessible.description: h.description
-        Accessible.focusable: true
-        Accessible.checkable: h.role === Accessible.RadioButton || h.role === Accessible.PageTab
-        Accessible.checked: h.checked
-        Accessible.onPressAction: h.activated()
-        Rectangle {
-            anchors.fill: parent
-            anchors.margins: -4
-            radius: h.ringRadius + 4
-            color: "transparent"
-            border.color: pal.lightCyan
-            border.width: 3
-            visible: h.activeFocus
-        }
-    }
-
-    // a themed tooltip
-    component Tip: ToolTip {
-        id: tip
-        delay: 500
-        contentItem: Label { text: tip.text; color: pal.label; font.pixelSize: 14; wrapMode: Text.Wrap }
-        background: Rectangle { radius: 10; color: pal.gloss; border.color: pal.card }
-    }
-
-    // a glossy pill: lighter upper half, darker lower edge; cyan for choosing, red for removing, grey for the rest
-    component Pill: Item {
-        id: p
-        property string text
-        property string tone: "grey"
-        property int fontSize: 17
-        property real letterSpacing: 0.3
-        property string accessibleName: text
-        property string tip
-        readonly property bool hasFocus: ma.activeFocus
-        function focusIn() { ma.forceActiveFocus() }
-        objectName: "pill"  // test_window.py checks every pill has a name
-        readonly property color base: tone === "cyan" ? pal.cyanBase : tone === "red" ? pal.redBase : pal.greyBase
-        property color ink: tone === "cyan" ? pal.cyanText : tone === "red" ? pal.redText : pal.greyText
-        readonly property color fill: ma.pressed ? Qt.darker(base, 1.06) : ma.containsMouse ? Qt.lighter(base, 1.05) : base
-        signal clicked
-        implicitWidth: Math.max(84, ink_.implicitWidth + 24)
-        implicitHeight: 36
-        opacity: enabled || win.blocked ? 1 : 0.45  // under a dialog or a menu the page is out of reach but keeps its look
-        Item {
-            anchors.fill: parent
-            anchors.topMargin: ma.pressed ? 1 : 0
-            anchors.bottomMargin: ma.pressed ? -1 : 0
-            Rectangle { anchors.fill: parent; radius: height / 2; color: Qt.darker(p.fill, 1.14) }
-            Rectangle { anchors.fill: parent; anchors.bottomMargin: Math.max(2, p.height * 0.05); radius: height / 2; color: p.fill }
+    // Top bar glowing status pill (boot9 OK, seeddb OK, otp OK, SysFiles OK) with hover tooltip
+    component TopStatusPill: Rectangle {
+        id: tsp
+        property string name: ""
+        property string tip: ""
+        property bool ok: false
+        property bool cyanStyle: false
+        signal clicked()
+        implicitHeight: 32
+        implicitWidth: pRow.implicitWidth + 26
+        radius: 16
+        color: ok ? (cyanStyle ? win.cyanPillBg : win.emeraldFill) : win.dangerBg
+        border.width: 1.2
+        border.color: ok ? (cyanStyle ? win.cyanPillBorder : win.emeraldBorder) : win.dangerBorder
+        RowLayout {
+            id: pRow
+            anchors.centerIn: parent
+            spacing: 7
             Rectangle {
-                x: p.height * 0.18; y: p.height * 0.08
-                width: parent.width - 2 * x; height: p.height * 0.4
-                radius: height / 2
-                color: Qt.lighter(p.fill, 1.1)
+                width: 8; height: 8; radius: 4
+                color: tsp.ok ? win.emerald : win.redBright
             }
-            Label { id: ink_; anchors.centerIn: parent; anchors.verticalCenterOffset: -1; text: p.text; color: p.ink; font.pixelSize: p.fontSize; font.letterSpacing: p.letterSpacing }
-        }
-        Hit { id: ma; name: p.accessibleName; description: p.tip; ringRadius: p.height / 2; onActivated: p.clicked() }
-        Tip { visible: ma.containsMouse && p.tip.length > 0; text: p.tip }
-    }
-
-    // a line of the Art pill's menu: what it does, and on the right what's chosen now
-    component ArtEntry: Rectangle {
-        id: e
-        property string label
-        property string chosen
-        property bool danger: false
-        signal picked
-        function focusIn() { entryHit.forceActiveFocus() }
-        width: 452; height: 42; radius: 21
-        color: entryHover.hovered ? pal.gloss : "transparent"
-        HoverHandler { id: entryHover }
-        Label {
-            x: 18; anchors.verticalCenter: parent.verticalCenter
-            width: e.chosen.length > 0 ? parent.width - chosenLabel.width - 44 : parent.width - 36
-            elide: Text.ElideRight
-            text: e.label; color: e.danger ? pal.redText : pal.label; font.pixelSize: 16
-        }
-        Label {
-            id: chosenLabel
-            anchors.right: parent.right; anchors.rightMargin: 18; anchors.verticalCenter: parent.verticalCenter
-            width: e.chosen.length > 0 ? 168 : 0; horizontalAlignment: Text.AlignRight; elide: Text.ElideMiddle
-            text: e.chosen; color: pal.subLabel; font.pixelSize: 14
-        }
-        Hit { id: entryHit; ringRadius: 21; name: e.label; description: e.chosen; role: Accessible.MenuItem; onActivated: e.picked() }
-    }
-
-    // a glossy status light in a grey socket ring: red = none or missing, cyan = chosen or found, grey = optional and absent, green = a build's step done
-    component Light: Item {
-        id: l
-        property string tone: "grey"
-        property bool pulse: false
-        readonly property color hue: tone === "red" ? pal.lightRed : tone === "cyan" ? pal.lightCyan : tone === "green" ? pal.lightGreen : pal.lightGrey
-        width: 26; height: 26
-        Rectangle {
-            anchors.fill: parent
-            radius: width / 2
-            gradient: Gradient {
-                GradientStop { position: 0; color: Qt.darker(pal.socket, 1.1) }
-                GradientStop { position: 1; color: Qt.lighter(pal.socket, 1.15) }
-            }
-        }
-        Rectangle {
-            id: ball
-            x: l.width * 0.1; y: l.height * 0.135; width: l.width * 0.8; height: width
-            radius: width / 2
-            gradient: Gradient {
-                GradientStop { position: 0; color: Qt.lighter(l.hue, 1.1) }
-                GradientStop { position: 1; color: Qt.darker(l.hue, 1.15) }
-            }
-            Rectangle { x: parent.width * 0.21; y: parent.height * 0.07; width: parent.width * 0.57; height: parent.height * 0.33; radius: height / 2; color: Qt.lighter(l.hue, 1.45); opacity: 0.7 }
-        }
-        SequentialAnimation {
-            running: l.pulse
-            loops: Animation.Infinite
-            onStopped: ball.opacity = 1
-            NumberAnimation { target: ball; property: "opacity"; to: 0.35; duration: 600; easing.type: Easing.InOutSine }
-            NumberAnimation { target: ball; property: "opacity"; to: 1; duration: 600; easing.type: Easing.InOutSine }
-        }
-    }
-
-    // a card: title, a two-line subtitle, then rows
-    component Card: Item {
-        id: card
-        property string title
-        property string subtitle
-        property color titleColor: pal.title
-        default property alias content: rows.data
-        width: 560
-        height: rows.y + rows.implicitHeight + 18
-        GlassFace { anchors.fill: parent }
-        Label { x: 24; y: 10; text: card.title; color: card.titleColor; font.pixelSize: 25; font.weight: Font.DemiBold; font.letterSpacing: 0.6 }
-        Label {
-            id: sub
-            x: 25; y: 44
-            width: card.width - 50
-            text: card.subtitle
-            textFormat: Text.PlainText  // a release's title comes from GitHub: no markup, so nothing is fetched from elsewhere
-            visible: text.length > 0
-            color: pal.sub
-            font.pixelSize: 15
-            lineHeightMode: Text.ProportionalHeight
-            lineHeight: 1.18
-            wrapMode: Text.WordWrap
-        }
-        Column { id: rows; y: sub.visible ? Math.max(76, sub.y + sub.implicitHeight + 10) : 50; width: card.width; spacing: 2 }
-    }
-
-    // a row in a card: light, label, sub-label, pills on the right
-    component CardRow: Item {
-        id: row
-        property string label
-        property string sub
-        property string light: "grey"
-        property bool pulse: false
-        property bool tappable: false
-        property int role: Accessible.Button
-        property bool checked: false
-        property string description
-        signal tapped
-        default property alias pills: pillRow.data
-        width: parent ? parent.width : 560
-        height: Math.max(54, subLab.visible ? subLab.y + subLab.implicitHeight + 8 : 50)
-        Hit { enabled: row.tappable; visible: row.tappable; anchors.margins: 6; name: row.label; description: row.description; role: row.role; checked: row.checked; onActivated: row.tapped() }
-        Light { x: 24; y: (parent.height - height) / 2; tone: row.light; pulse: row.pulse }
-        Label {
-            id: lab
-            x: 60
-            y: subLab.visible ? 7 : (parent.height - implicitHeight) / 2
-            width: Math.max(110, pillRow.x - 72)
-            text: row.label; color: pal.label; font.pixelSize: 17; font.weight: Font.Medium; elide: Text.ElideRight
-        }
-        Label {
-            id: subLab
-            x: 60; y: 29
-            width: lab.width
-            visible: text.length > 0
-            text: row.sub; color: pal.subLabel; font.pixelSize: 14
-            wrapMode: row.width > 700 ? Text.WordWrap : Text.NoWrap
-            maximumLineCount: row.width > 700 ? 2 : 1
-            elide: Text.ElideRight
-        }
-        Row { id: pillRow; anchors.right: parent.right; anchors.rightMargin: 20; y: (parent.height - height) / 2; spacing: 8 }
-    }
-
-    // a row whose sub-label wraps: compatibility notes, answers
-    component NoteRow: Item {
-        id: nr
-        property string label
-        property string sub
-        property string light: "grey"
-        width: parent ? parent.width : 560
-        height: Math.max(52, col.implicitHeight + 14)
-        Light { x: 24; y: 14; tone: nr.light }
-        Column {
-            id: col
-            x: 60; y: 6
-            width: nr.width - 60 - 24
-            spacing: 2
-            Label { width: parent.width; text: nr.label; color: pal.label; font.pixelSize: 17; font.weight: Font.Medium; wrapMode: Text.WordWrap }
-            Label { width: parent.width; text: nr.sub; color: pal.subLabel; font.pixelSize: 14; wrapMode: Text.WordWrap; visible: text.length > 0 }
-        }
-    }
-
-    // a rail key-cap seen from above: a white face on grey sides, and its darker lower side showing under it
-    component KeyCap: Item {
-        id: kc
-        default property alias glyph: capFace.data
-        property real inset: 10
-        Rectangle { anchors.fill: parent; radius: kc.inset * 1.4; color: pal.keycapSide }
-        Rectangle {
-            width: kc.width; height: kc.height - 0.8 * kc.inset
-            radius: kc.inset * 1.4
-            gradient: Gradient {
-                GradientStop { position: 0; color: Qt.lighter(pal.keycapBase, 1.04) }
-                GradientStop { position: 1; color: Qt.darker(pal.keycapBase, 1.06) }
-            }
-        }
-        Rectangle { x: capFace.x; y: capFace.y + 2; width: capFace.width; height: capFace.height; radius: capFace.radius; color: pal.keycapSide; opacity: 0.6 }
-        Rectangle {
-            id: capFace
-            x: kc.inset; y: kc.inset
-            width: kc.width - 2 * kc.inset; height: kc.height - 2.8 * kc.inset
-            radius: kc.inset
-            gradient: Gradient {
-                GradientStop { position: 0; color: pal.keycap }
-                GradientStop { position: 1; color: Qt.darker(pal.keycap, 1.04) }
-            }
-        }
-    }
-
-    // a word in two tones, lighter above the middle of its letters and darker below
-    component TwoTone: Item {
-        id: tt
-        property string text
-        property color color
-        property real size: 74
-        implicitWidth: upper.implicitWidth
-        implicitHeight: upper.implicitHeight
-        readonly property real split: upper.baselineOffset - size * 0.34
-        Label { id: upper; text: tt.text; color: tt.color; font.family: T.display; font.pixelSize: tt.size; font.weight: Font.DemiBold; font.letterSpacing: 0.5 }
-        Item {
-            y: tt.split
-            width: tt.width; height: tt.height - tt.split
-            clip: true
-            Label { y: -tt.split; text: tt.text; color: Qt.darker(tt.color, 1.22); font: upper.font }
-        }
-    }
-
-    component ProgressPill: Rectangle {
-        property real value: 0
-        height: 18
-        radius: 9
-        color: pal.greyBase
-        Rectangle {
-            width: Math.max(parent.height, parent.width * Math.min(1, parent.value))
-            height: parent.height
-            radius: parent.radius
-            color: pal.lightCyan
-            visible: parent.value > 0
-            Rectangle { x: 5; y: 2; width: parent.width - 10; height: 6; radius: 3; color: Qt.lighter(pal.lightCyan, 1.3); opacity: 0.6 }
-        }
-    }
-
-    component LogPanel: Rectangle {
-        width: parent ? parent.width - 48 : 500
-        x: 24
-        height: 220
-        radius: 18
-        color: pal.logBg
-        ScrollView {
-            anchors.fill: parent
-            anchors.margins: 10
-            ScrollBar.vertical: Thumb { }
-            ScrollBar.horizontal: Thumb { }
-            TextArea {
-                selectionColor: pal.cyanBase
-                selectedTextColor: pal.buildText
-                readOnly: true
-                text: app.log
-                color: pal.logText
-                font.family: T.mono
+            Text {
+                text: tsp.name
+                color: win.textPrimary
+                font.family: win.fontBody
                 font.pixelSize: 13
-                wrapMode: TextEdit.NoWrap
-                background: null
-                selectByMouse: true
-                onTextChanged: cursorPosition = length
+                font.weight: Font.Medium
+            }
+            Text {
+                text: tsp.ok ? app.tr.status_ok : app.tr.status_missing
+                color: tsp.ok ? win.emerald : win.redBright
+                font.family: win.fontBody
+                font.pixelSize: 13
+                font.weight: Font.Bold
             }
         }
-    }
-
-    component Thumb: ScrollBar {
-        id: sb
-        contentItem: Rectangle {
-            implicitWidth: 8; implicitHeight: 8; radius: 4; color: pal.sub
-            opacity: sb.size < 1 && (sb.policy === ScrollBar.AlwaysOn || sb.active) ? 0.6 : 0
-            Behavior on opacity { NumberAnimation { duration: 200 } }
-        }
-        background: null
-    }
-
-    // ---------------------------------------------------------------- the 1280x720 surface
-    Item {
-        id: surface
-        width: 1280
-        height: 720
-        // placed from the window's own size: a hidden window (a check's screenshot) never sizes its content item
-        x: (win.width - width) / 2
-        y: (win.height - height) / 2
-        scale: win.s
-
-        Item {
-        id: pages
-        objectName: "pages"  // test_window.py checks it is out of reach under the menus
-        anchors.fill: parent
-        enabled: !win.blocked  // Tab stays in the dialog or the menu
-
-        // ---- the rail: logo, Build, Games, Help
-        // the rail is rounded on its right: each block that meets a rounded corner is a rounded rectangle with its other corner squared off
-        Rectangle { x: -60; y: -2; width: 250; height: 724; radius: 60; color: pal.rail }
-        Rectangle { x: -60; y: -2; width: 250; height: 168; radius: 60; color: pal.railTop }
-        Rectangle { y: 100; width: 190; height: 66; color: pal.railTop }
-        Rectangle { y: 170; width: 190; height: 186; color: pal.railActive; visible: win.page === "build" }
-        Rectangle { y: 360; width: 190; height: 182; color: pal.railActive; visible: win.page === "games" }
-        Rectangle { y: 166; width: 190; height: 4; color: pal.railLine }
-        Rectangle { y: 356; width: 190; height: 4; color: pal.railLine }
-        Rectangle { x: -60; y: 542; width: 250; height: 180; radius: 60; color: win.page === "help" ? pal.helpActive : pal.help }
-        Rectangle { y: 542; width: 190; height: 70; color: win.page === "help" ? pal.helpActive : pal.help }
-        Rectangle { x: -60; y: -2; width: 250; height: 724; radius: 60; color: "transparent"; border.color: pal.railEdge; border.width: 2 }
-
-        Image { x: 14; y: 4; width: 162; height: 162; source: appIcon; fillMode: Image.PreserveAspectFit; smooth: true; mipmap: true; Accessible.ignored: true }
-
-        Item {
-            y: 170; width: 190; height: 186
-            KeyCap {
-                x: 42; y: 22; width: 100; height: 108
-                Rectangle { anchors.centerIn: parent; width: 60; height: 12; radius: 3; color: pal.keycapGlyph }
-                Rectangle { anchors.centerIn: parent; width: 12; height: 60; radius: 3; color: pal.keycapGlyph }
-            }
-            Label { anchors.horizontalCenter: parent.horizontalCenter; y: 136; text: "Compilar"; color: pal.railText; font.pixelSize: 30 }
-            Hit { anchors.margins: 10; name: "Página Compilar"; role: Accessible.PageTab; checked: win.page === "build"; onActivated: win.page = "build" }
-        }
-        Item {
-            y: 360; width: 190; height: 182
-            Repeater {
-                model: 4
-                KeyCap { x: 42 + (index % 2) * 53; y: 22 + Math.floor(index / 2) * 53; width: 47; height: 52; inset: 5 }
-            }
-            Label { anchors.horizontalCenter: parent.horizontalCenter; y: 136; text: "Juegos"; color: pal.railText; font.pixelSize: 30 }
-            Hit { anchors.margins: 10; name: "Página Juegos"; role: Accessible.PageTab; checked: win.page === "games"; onActivated: win.page = "games" }
-        }
-        Item {
-            y: 542; width: 190; height: 178
-            Rectangle {
-                x: 42; y: 20; width: 104; height: 104; radius: 52; color: pal.helpRing
-                Rectangle {
-                    anchors.centerIn: parent; anchors.verticalCenterOffset: -3
-                    width: 84; height: 84; radius: 42; color: pal.helpFace
-                    Label { anchors.centerIn: parent; text: "?"; color: pal.helpRing; font.pixelSize: 62; font.weight: Font.Bold }
-                }
-            }
-            Label { anchors.horizontalCenter: parent.horizontalCenter; y: 130; text: "Ayuda"; color: pal.helpText; font.pixelSize: 28; font.weight: Font.DemiBold }
-            Hit { anchors.margins: 10; name: "Página Ayuda"; role: Accessible.PageTab; checked: win.page === "help"; onActivated: win.page = "help" }
-        }
-
-        // ---- the title row: 3Dii-U Builder MOD, a 3DS, dots, a GamePad
-        Row {
-            x: 212; y: 10
-            TwoTone { text: "3D"; size: 54; color: pal.red }
-            TwoTone { text: "ii-U"; size: 54; color: pal.cyan }
-            Item { width: 14; height: 1 }
-            TwoTone { text: "Builder"; size: 54; color: pal.builder }
-            Item { width: 14; height: 1 }
-            TwoTone { text: "MOD"; size: 40; y: 10; color: pal.cyan }
-        }
-        Rectangle {
-            x: 800; y: 8; width: 62; height: 84; radius: 5
-            color: pal.ds
-            border.color: Qt.darker(pal.ds, 1.08); border.width: 2
-            Rectangle { x: 8; y: 7; width: 46; height: 32; radius: 2; color: pal.screen }
-            Rectangle { x: 8; y: 46; width: 46; height: 31; radius: 2; color: pal.screen }
-        }
-        Repeater {
-            model: 7
-            Rectangle {
-                readonly property color hue: index < 3 ? win.mix(pal.dotFrom, pal.dotMid, index / 3) : win.mix(pal.dotMid, pal.dotTo, (index - 3) / 3)
-                x: 874 + index * 30; y: 48; width: 18; height: 18; radius: 9
-                color: hue
-                Rectangle { x: 4; y: 2; width: 10; height: 6; radius: 3; color: Qt.lighter(parent.hue, 1.15) }
-            }
-        }
-        Rectangle {
-            x: 1090; y: 8; width: 142; height: 87; radius: 24
-            gradient: Gradient {
-                GradientStop { position: 0; color: Qt.lighter(pal.pad, 1.06) }
-                GradientStop { position: 1; color: Qt.darker(pal.pad, 1.04) }
-            }
-            Rectangle { x: 28; y: 12; width: 86; height: 60; radius: 2; color: pal.screen }
-            Rectangle { x: 6; y: 10; width: 16; height: 16; radius: 8; color: pal.screen }
-            Rectangle { x: 120; y: 10; width: 16; height: 16; radius: 8; color: pal.screen }
-            Rectangle { x: 9; y: 52; width: 12; height: 4; color: pal.screen }
-            Rectangle { x: 13; y: 48; width: 4; height: 12; color: pal.screen }
-            Repeater {
-                model: [[124, 48], [130, 54], [124, 60], [118, 54]]
-                Rectangle { x: modelData[0]; y: modelData[1]; width: 5; height: 5; radius: 2.5; color: pal.screen }
-            }
-            Rectangle { x: 67; y: 76; width: 8; height: 8; radius: 4; color: pal.screen }
-        }
-
-        // ---- the Build page
-        Item {
-            id: buildPage
+        MouseArea {
+            id: tspMa
             anchors.fill: parent
-            Item { id: buildStart }
-            visible: win.page === "build"
-            readonly property string art: app.tileUrl || app.icon
-
-            Rectangle {
-                x: 282; y: 410; width: 304; height: 48; radius: 56
-                gradient: Gradient {
-                    GradientStop { position: 0; color: Qt.alpha(pal.tileBase, 0.25) }
-                    GradientStop { position: 1; color: Qt.alpha(pal.tileBase, 0) }
-                }
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: tsp.clicked()
+        }
+        ToolTip {
+            visible: tspMa.containsMouse && tsp.tip !== ""
+            delay: 220
+            timeout: 6000
+            y: tsp.height + 6
+            contentItem: Text {
+                text: tsp.tip
+                color: win.textPrimary
+                font.family: win.fontBody
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
+                width: Math.min(implicitWidth, 270)
             }
-            GlassFace {
-                id: tile
-                x: 282; y: 98; width: 304; height: 304
-                radius: 56
-                base: pal.tileBase
-                gloss: pal.tileGloss
-                glossOpacity: 0.3
-                glossEdge: 185
-                bulge: 42
-                rim: 11
-                feather: 3
-                shadowOffset: 4
-                Hit { enabled: !win.busy; ringRadius: 68; name: app.hasGame ? "Cambiar juego: " + app.gameName : "Elegir un juego"; onActivated: app.chooseGame() }
-                Item {
-                    anchors.fill: parent
-                    visible: !app.hasGame || buildPage.art === ""
-                    Rectangle { anchors.centerIn: parent; anchors.horizontalCenterOffset: 0; width: 204; height: 42; radius: 21; color: pal.plus }
-                    Rectangle { anchors.centerIn: parent; width: 42; height: 204; radius: 21; color: pal.plus }
-                }
-                Image {
-                    id: artImg
-                    anchors.fill: parent
-                    anchors.margins: 13
-                    source: app.hasGame ? buildPage.art : ""
-                    fillMode: Image.PreserveAspectCrop
-                    smooth: true
-                    mipmap: true
-                    visible: false
-                    layer.enabled: true
-                    layer.textureSize: Qt.size(width * win.px, height * win.px)
-                }
-                Rectangle { id: artMask; anchors.fill: artImg; radius: 46; visible: false; layer.enabled: true; layer.textureSize: Qt.size(width * win.px, height * win.px) }
-                MultiEffect { source: artImg; anchors.fill: artImg; maskEnabled: true; maskSource: artMask; visible: app.hasGame && buildPage.art !== "" }
-                Row {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    anchors.bottom: parent.bottom; anchors.bottomMargin: 16
-                    spacing: 8
-                    visible: app.hasGame && !app.building
-                    enabled: !win.restarting
-                    Pill { text: "Cambiar juego"; fontSize: 16; implicitHeight: 34; onClicked: app.chooseGame() }
-                    Pill { id: artPill; text: "Arte"; fontSize: 16; implicitHeight: 34; accessibleName: "Imagen e icono"; tip: app.artText; onClicked: artMenu.openAt(artPill) }
-                }
-                ProgressPill {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    anchors.bottom: parent.bottom; anchors.bottomMargin: 30
-                    width: 256
-                    value: app.progress
-                    visible: app.building
-                }
-            }
-
-            // under the tile: what to pick, or the game picked
-            Item {
-                x: 224; y: 422; width: 420; height: 180
-                visible: !app.hasGame
-                Label { id: choose; anchors.horizontalCenter: parent.horizontalCenter; y: 6; text: "Elegir un juego"; color: pal.title; font.pixelSize: 40; font.letterSpacing: 1.0 }
-                Item {
-                    x: choose.x; y: choose.y + choose.baselineOffset + 4
-                    width: choose.width; height: 20
-                    clip: true
-                    Label {
-                        y: -choose.baselineOffset - 4 + 20 - 8
-                        text: choose.text; color: pal.title; font: choose.font; opacity: 0.1
-                        transform: Scale { yScale: -1; origin.y: choose.baselineOffset }
-                    }
-                }
-                Label { anchors.horizontalCenter: parent.horizontalCenter; y: 60; text: ".3ds    .cci    .cia    .cxi"; color: pal.sub; font.pixelSize: 19 }
-                Label { anchors.horizontalCenter: parent.horizontalCenter; y: 92; text: "cifrado o descifrado"; color: pal.sub; font.pixelSize: 18 }
-                Label { anchors.horizontalCenter: parent.horizontalCenter; y: 118; text: "Ctrl + O"; color: pal.sub; font.pixelSize: 17 }
-            }
-            Column {
-                x: 218; y: 414; width: 432
-                visible: app.hasGame
-                spacing: 4
-                Label {
-                    width: parent.width; horizontalAlignment: Text.AlignHCenter
-                    text: app.gameName; color: pal.title; font.pixelSize: 27; font.weight: Font.DemiBold
-                    fontSizeMode: Text.HorizontalFit; minimumPixelSize: 18; elide: Text.ElideRight
-                }
-                Row {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    spacing: 8
-                    Light { tone: app.known ? "cyan" : "grey"; width: 16; height: 16; anchors.verticalCenter: parent.verticalCenter }
-                    Label { text: app.badge + (app.maker ? "  ·  " + app.maker : ""); color: pal.label; font.pixelSize: 15 }
-                }
-                Label { width: parent.width; horizontalAlignment: Text.AlignHCenter; text: app.meta; color: pal.sub; font.pixelSize: 14; elide: Text.ElideMiddle }
-                Pill { anchors.horizontalCenter: parent.horizontalCenter; text: "Editar información"; fontSize: 15; implicitHeight: 30; visible: app.hasGame; enabled: !win.busy; onClicked: app.editMetadata() }
-                Label {
-                    width: parent.width; horizontalAlignment: Text.AlignHCenter
-                    text: app.building ? app.detail : app.note
-                    color: pal.sub; font.pixelSize: 14; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
-                    HoverHandler { id: noteHover }
-                    Tip { visible: noteHover.hovered && parent.truncated; text: parent.text; width: 420 }
-                }
-            }
-
-            Pill {
-                x: 230; y: 622; width: 408; height: 68
-                text: "¡Compilar!"
-                fontSize: 34
-                letterSpacing: 1.0
-                ink: pal.buildText
-                enabled: app.view === "form" && !win.restarting  // build() says what is missing; after a build its own card has the buttons
-                onClicked: app.hasGame ? app.build() : app.chooseGame()
-            }
-
-            // the right column: the choices, or the build
-            Flickable {
-                id: column
-                x: 660; y: 100; width: 610; height: 620
-                contentHeight: rightCol.height + 40
-                clip: true
-                boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: Thumb { }
-                Column {
-                    id: rightCol
-                    x: 20; y: 12
-                    spacing: 20
-
-                    Card {
-                        visible: app.view === "form" && app.hasGame
-                        title: "Vista previa"
-                        subtitle: "Pantallas de inicio y menú de Wii U · Haz clic en cualquiera para ampliar"
-                        Row {
-                            x: 24; width: 520; height: 136; spacing: 18
-                            Column {
-                                width: 190; spacing: 6
-                                Label { text: "TV · 1280 × 720"; color: pal.label; font.pixelSize: 14 }
-                                StartupPreview { width: 184; height: 104; kind: "tv"; onActivated: win.showPreview(kind) }
-                            }
-                            Column {
-                                width: 156; spacing: 6
-                                Label { text: "GamePad · 854 × 480"; color: pal.label; font.pixelSize: 14 }
-                                StartupPreview { width: 148; height: 83; kind: "pad"; onActivated: win.showPreview(kind) }
-                            }
-                            Column {
-                                width: 100; spacing: 6
-                                Label { text: "Icono Wii U"; color: pal.label; font.pixelSize: 14 }
-                                StartupPreview { width: 80; height: 80; kind: "icon"; onActivated: win.showPreview(kind) }
-                            }
-                        }
-                    }
-
-                    // a newer release, from its offer to its being ready (gui.py's updater part)
-                    Card {
-                        id: updateCard
-                        readonly property string st: app.updateState
-                        visible: ["available", "downloading", "unpacking", "ready", "restarting", "failed"].indexOf(st) >= 0
-                        title: st === "failed" ? "La actualización se detuvo" : "Hay una nueva versión disponible"
-                        titleColor: st === "failed" ? pal.redText : pal.title
-                        subtitle: app.updateTitle
-                        Column {
-                            x: 25; width: 510
-                            spacing: 8
-                            Label {
-                                width: parent.width
-                                visible: text.length > 0
-                                text: updateCard.st === "available" ? app.updateNotes
-                                    : updateCard.st === "downloading" ? "Descargando... " + app.updateProgress + "%"
-                                    : updateCard.st === "unpacking" ? "Descomprimiendo..."
-                                    : updateCard.st === "ready" ? "Lista. Se abrirá la próxima vez que inicies el programa."
-                                    : app.updateMessage
-                                textFormat: Text.PlainText  // release notes are Markdown from GitHub: shown as text, so no picture is fetched
-                                color: pal.label; font.pixelSize: 16; wrapMode: Text.WordWrap
-                                maximumLineCount: updateCard.st === "available" ? 3 : 8
-                                elide: Text.ElideRight
-                            }
-                            ProgressPill { width: parent.width; value: app.updateProgress / 100; visible: updateCard.st === "downloading" || updateCard.st === "unpacking" }
-                        }
-                        Item {
-                            width: 560; height: 56
-                            visible: updateCard.st !== "unpacking" && updateCard.st !== "restarting"
-                            Row {
-                                anchors.right: parent.right; anchors.rightMargin: 21; y: 10
-                                spacing: 8
-                                Pill { text: "Más tarde"; accessibleName: "Actualizar más tarde"; visible: updateCard.st !== "downloading"; onClicked: app.laterUpdate() }
-                                Pill { text: "Cancelar"; accessibleName: "Cancelar la descarga"; tone: "red"; visible: updateCard.st === "downloading"; onClicked: app.cancelUpdate() }
-                                Pill { text: "Actualizar"; accessibleName: "Descargar la actualización"; tone: "cyan"; visible: updateCard.st === "available"; onClicked: app.startUpdate() }
-                                Pill { text: "Reiniciar ahora"; accessibleName: "Reiniciar con la nueva versión"; tone: "cyan"; visible: updateCard.st === "ready"; enabled: !app.building; onClicked: app.restartForUpdate() }
-                                Pill { text: "Volver a intentar"; accessibleName: "Volver a intentar la actualización"; tone: "cyan"; visible: updateCard.st === "failed"; onClicked: app.startUpdate() }
-                            }
-                        }
-                    }
-
-                    Card {
-                        visible: app.view === "form"
-                        enabled: !win.restarting
-                        title: "Opciones adicionales"
-                        subtitle: "Permite integrar una actualización, DLC, mods o una partida guardada al compilar."
-                        CardRow {
-                            label: "Actualización"; sub: app.hasUpdate ? app.updateText : "Ninguna seleccionada"; light: app.hasUpdate ? "cyan" : "red"
-                            Pill { text: "Seleccionar"; tone: "cyan"; onClicked: app.hasGame ? app.chooseExtra("update") : app.chooseGame() }
-                            Pill { text: "Quitar"; tone: "red"; onClicked: app.removeExtra("update") }
-                        }
-                        CardRow {
-                            label: "DLC"; sub: app.hasDlc ? app.dlcText : "Ninguno seleccionado"; light: app.hasDlc ? "cyan" : "red"
-                            Pill { text: "Seleccionar"; tone: "cyan"; onClicked: app.hasGame ? app.chooseExtra("dlc") : app.chooseGame() }
-                            Pill { text: "Quitar"; tone: "red"; onClicked: app.removeExtra("dlc") }
-                        }
-                        CardRow {
-                            label: "Mod"; sub: app.hasMod ? app.modText : "Ninguno seleccionado"; light: app.hasMod ? "cyan" : "red"
-                            Pill { text: ".zip"; onClicked: app.hasGame ? app.chooseMod("zip") : app.chooseGame() }
-                            Pill { text: "Carpeta"; tone: "cyan"; onClicked: app.hasGame ? app.chooseMod("folder") : app.chooseGame() }
-                            Pill { text: "Quitar"; tone: "red"; onClicked: app.removeExtra("mod") }
-                        }
-                        CardRow {
-                            visible: app.isMk7
-                            label: "Online Pretendo 3DS (MK7)"
-                            sub: app.mk7Online ? "Activo: redirige MK7 a Pretendo 3DS (sin tocar Inkay) y genera un Friend Code único en cada compilación."
-                                               : "Desactivado: modo offline estándar."
-                            light: app.mk7Online ? "cyan" : "red"
-                            Pill { text: "Activado"; tone: app.mk7Online ? "cyan" : "grey"; onClicked: app.setMk7Online(true) }
-                            Pill { text: "Desactivado"; tone: !app.mk7Online ? "cyan" : "grey"; onClicked: app.setMk7Online(false) }
-                        }
-                        CardRow {
-                            label: "Partida de 3DS"; sub: app.saveText; light: app.hasSave ? "cyan" : "grey"
-                            Pill { text: "Seleccionar"; accessibleName: "Seleccionar una partida de 3DS para incluirla"; tone: "cyan"; onClicked: app.hasGame ? app.bringSave() : app.chooseGame() }
-                            Pill { text: "Quitar"; accessibleName: "Quitar la partida de 3DS"; tone: "red"; onClicked: app.removeSave() }
-                        }
-                    }
-
-                    Card {
-                        visible: app.view === "form"
-                        enabled: !win.restarting
-                        title: "Archivos de consola"
-                        subtitle: "Archivos propios de tu 3DS y Wii U. Permanecen en tu PC y nunca se comparten."
-                        CardRow {
-                            label: "Claves de 3DS"; sub: app.keysText; light: app.keysOk ? "cyan" : app.keysNeeded ? "red" : "grey"
-                            Pill { text: "Info"; onClicked: app.explain("keys") }
-                            Pill { text: "Carpeta"; tone: "cyan"; onClicked: app.chooseKeys() }
-                        }
-                        CardRow {
-                            label: "otp.bin de Wii U"; sub: app.otpText; light: app.otpOk ? "cyan" : "red"
-                            Pill { text: "Info"; onClicked: app.explain("otp") }
-                            Pill { text: "Archivo"; tone: "cyan"; onClicked: app.chooseOtp() }
-                        }
-                        CardRow {
-                            label: "Archivos del sistema 3DS"; sub: app.sysText; light: app.sysOk ? "cyan" : "red"
-                            Pill { text: "Info"; onClicked: app.explain("system") }
-                            Pill { text: "Carpeta"; tone: "cyan"; onClicked: app.chooseSystem() }
-                        }
-                    }
-
-                    Card {
-                        visible: app.view === "form"
-                        enabled: !win.restarting
-                        title: "Destino"
-                        subtitle: "Elige dónde guardar el paquete WUP listo para instalar: en tu tarjeta SD o en una carpeta."
-                        CardRow {
-                            label: "Tarjeta SD"; sub: app.target === "card" ? app.destText : "Guardar directamente en la tarjeta SD de la Wii U"
-                            light: app.target === "card" ? "cyan" : "grey"
-                            tappable: true; role: Accessible.RadioButton; checked: app.target === "card"; onTapped: app.setTarget("card")
-                            Pill { text: "Actualizar"; accessibleName: "Volver a buscar tarjetas SD"; onClicked: app.refreshCards() }
-                            Pill { id: cardsPill; text: "Seleccionar"; accessibleName: "Seleccionar una tarjeta SD"; tone: "cyan"; onClicked: cardMenu.openAt(cardsPill) }
-                        }
-                        CardRow {
-                            label: "Carpeta en PC"; sub: app.target === "folder" ? app.destText : "Guardar en una carpeta de este equipo"
-                            light: app.target === "folder" ? "cyan" : "grey"
-                            tappable: true; role: Accessible.RadioButton; checked: app.target === "folder"; onTapped: app.setTarget("folder")
-                            Pill { text: "Carpeta"; tone: "cyan"; onClicked: app.chooseFolder() }
-                        }
-                    }
-
-                    Card {
-                        visible: app.view === "building" || app.view === "failed"
-                        title: app.view === "failed" ? "La compilación se detuvo" : "Compilando"
-                        subtitle: app.view === "failed" ? app.resultText : app.gameName
-                        titleColor: app.view === "failed" ? pal.redText : pal.title
-                        Repeater {
-                            model: app.stages
-                            CardRow { label: modelData; light: win.stageTone(index); pulse: index === app.stage && app.building }
-                        }
-                        Item {
-                            width: 560; height: 44
-                            visible: app.view === "building"
-                            ProgressPill { x: 26; y: 6; width: 448; value: app.progress }
-                            Label { x: 482; y: 3; width: 52; text: Math.round(app.progress * 100) + "%"; horizontalAlignment: Text.AlignRight; color: pal.label; font.pixelSize: 17 }
-                            Label { x: 26; y: 26; width: 508; text: app.detail; color: pal.subLabel; font.pixelSize: 15; elide: Text.ElideRight }
-                        }
-                        Item {
-                            width: 560; height: 58
-                            Row {
-                                anchors.right: parent.right; anchors.rightMargin: 21; y: 8
-                                spacing: 8
-                                Pill { text: win.showLog ? "Ocultar detalles" : "Detalles"; onClicked: win.showLog = !win.showLog }
-                                Pill { text: "Cancelar"; tone: "red"; visible: app.view === "building"; enabled: app.building; onClicked: app.cancel() }
-                                Pill { text: "Volver"; tone: "cyan"; visible: app.view === "failed"; onClicked: app.back() }
-                            }
-                        }
-                        LogPanel { visible: win.showLog }
-                    }
-
-                    Card {
-                        visible: app.view === "done"
-                        title: "¡Listo para instalar!"
-                        subtitle: app.resultText
-                        Item {
-                            width: 560; height: 58
-                            Row {
-                                anchors.right: parent.right; anchors.rightMargin: 21; y: 8
-                                spacing: 8
-                                Pill { text: "Abrir carpeta"; tone: "cyan"; onClicked: app.openFolder() }
-                                Pill { text: "Compilar otro"; onClicked: app.back() }
-                            }
-                        }
-                    }
-                }
+            background: Rectangle {
+                radius: 8
+                color: win.cardColor
+                border.width: 1
+                border.color: win.cyan
             }
         }
+    }
 
-        // ---- the Games page: your library, then what plays where
-        Flickable {
-            id: gamesPage
-            Item { id: gamesStart }
-            x: 190; y: 100; width: 1090; height: 620
-            visible: win.page === "games"
-            contentHeight: gamesCol.height + 40
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: Thumb { }
-            Column {
-                id: gamesCol
-                x: 20; y: 12
-                spacing: 34
-                Card {
-                    width: 1030
-                    title: "Tus juegos"
-                    subtitle: app.library.length ? "Los juegos que seleccionaste anteriormente. Selecciona uno para abrirlo en la página Compilar." : "Todavía no hay juegos: los que selecciones en Compilar aparecerán aquí."
-                    Flow {
-                        x: 24; width: 1030 - 48
-                        spacing: 14
-                        bottomPadding: 6
-                        Repeater {
-                            model: app.library
-                            FocusScope {
-                                id: libTile
-                                width: 140; height: 184
-                                HoverHandler { id: libHover }
-                                // hover, focus or being the open game shows Remove, so touch screens and keyboards reach it too
-                                readonly property bool showRemove: (libHover.hovered || libTile.activeFocus || modelData.current) && !win.busy
-                                KeyCap {
-                                    x: 10; y: 4; width: 120; height: 130; inset: 8
-                                    Image {
-                                        anchors.fill: parent; anchors.margins: 4
-                                        source: modelData.cover || modelData.icon
-                                        fillMode: Image.PreserveAspectCrop
-                                        smooth: true; mipmap: true
+    // Dark/Light adaptive outlined pill button
+    component ActionPill: Rectangle {
+        id: ap
+        property string label: ""
+        property bool active: false
+        property bool primary: false
+        property bool dangerOutline: false
+        property bool enabledBtn: true
+        signal clicked()
+        implicitHeight: 36
+        implicitWidth: apTxt.implicitWidth + 28
+        radius: primary ? 10 : 18
+        opacity: enabledBtn ? 1.0 : 0.45
+        color: primary ? (apMa.containsMouse ? "#22D3FF" : win.cyan)
+             : dangerOutline ? (apMa.containsMouse ? win.dangerBtnHover : win.dangerBtnBg)
+             : active ? win.pillActiveBg
+             : (apMa.containsMouse ? win.pillHoverBg : win.inputBg)
+        border.width: primary ? 0 : 1
+        border.color: dangerOutline ? win.dangerBorder : (active ? win.cyan : win.borderLight)
+
+        // Soft outer cyan glow on primary "Compilar ahora" button
+        Rectangle {
+            visible: ap.primary && ap.enabledBtn
+            anchors.fill: parent
+            anchors.margins: -3
+            z: -1
+            radius: ap.radius + 3
+            color: "transparent"
+            border.width: 3
+            border.color: Qt.rgba(0, 0.74, 0.92, apMa.containsMouse ? 0.42 : 0.25)
+        }
+
+        Text {
+            id: apTxt
+            anchors.centerIn: parent
+            text: ap.label
+            color: ap.primary ? "#07131A" : (ap.dangerOutline ? win.dangerText : (ap.active ? win.cyanBright : win.textPrimary))
+            font.family: win.fontBody
+            font.pixelSize: 14
+            font.weight: ap.primary ? Font.Bold : Font.Medium
+        }
+        MouseArea {
+            id: apMa
+            anchors.fill: parent
+            hoverEnabled: true
+            enabled: ap.enabledBtn
+            cursorShape: Qt.PointingHandCursor
+            onClicked: ap.clicked()
+        }
+    }
+
+    // Rectangular flat adaptive button (e.g. "Cambiar")
+    component SoftButton: Rectangle {
+        id: sb
+        property string label: ""
+        property bool primary: false
+        property bool enabledBtn: true
+        signal clicked()
+        implicitHeight: 34
+        implicitWidth: sbTxt.implicitWidth + 26
+        radius: 8
+        opacity: enabledBtn ? 1.0 : 0.45
+        color: primary ? (sbMa.containsMouse ? "#22D3FF" : win.cyan)
+                       : (sbMa.containsMouse ? win.softBtnHover : win.softBtnBg)
+        border.width: primary ? 0 : 1
+        border.color: win.borderLight
+        Text {
+            id: sbTxt
+            anchors.centerIn: parent
+            text: sb.label
+            color: sb.primary ? "#07131A" : win.textPrimary
+            font.family: win.fontBody
+            font.pixelSize: 13
+            font.weight: sb.primary ? Font.Bold : Font.Medium
+        }
+        MouseArea {
+            id: sbMa
+            anchors.fill: parent
+            hoverEnabled: true
+            enabled: sb.enabledBtn
+            cursorShape: Qt.PointingHandCursor
+            onClicked: sb.clicked()
+        }
+    }
+
+    // Custom Nintendo Red Toggle Switch (for Online Play - Experimental Mode)
+    component RedSwitch: Rectangle {
+        id: rs
+        property bool checked: false
+        property bool switchEnabled: true
+        signal toggled(bool value)
+        width: 46; height: 24; radius: 12
+        opacity: switchEnabled ? 1.0 : 0.45
+        color: (checked && switchEnabled) ? win.red : win.trackBg
+        border.width: 1
+        border.color: (checked && switchEnabled) ? win.redBright : win.borderLight
+        Behavior on color { ColorAnimation { duration: 140 } }
+        Rectangle {
+            width: 18; height: 18; radius: 9
+            y: 3
+            x: (rs.checked && rs.switchEnabled) ? parent.width - width - 3 : 3
+            color: "#FFFFFF"
+            Behavior on x { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+        }
+        MouseArea {
+            anchors.fill: parent
+            enabled: rs.switchEnabled
+            cursorShape: rs.switchEnabled ? Qt.PointingHandCursor : Qt.ForbiddenCursor
+            onClicked: if (rs.switchEnabled) rs.toggled(!rs.checked)
+        }
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        // ==================== TOP BAR (62 px, crisp typography & emblem) ====================
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 62
+            color: win.railColor
+            Rectangle {
+                anchors.bottom: parent.bottom; width: parent.width; height: 1
+                color: win.borderColor
+            }
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 18
+                anchors.rightMargin: 20
+                spacing: 12
+
+                // Left Logo + Title + Red MOD Pill
+                RowLayout {
+                    spacing: 12
+                    Image {
+                        source: app.newLogoUrl || appIcon
+                        Layout.preferredWidth: 40; Layout.preferredHeight: 40
+                        fillMode: Image.PreserveAspectFit; smooth: true; mipmap: true
+                    }
+                    Text {
+                        text: "3Dii-U Builder"
+                        color: win.textPrimary
+                        font.family: win.fontDisplay
+                        font.pixelSize: 21
+                        font.weight: Font.DemiBold
+                        font.letterSpacing: 0.3
+                    }
+                    Rectangle {
+                        implicitHeight: 24
+                        implicitWidth: modTxt.implicitWidth + 18
+                        radius: 12
+                        color: win.red
+                        Text {
+                            id: modTxt; anchors.centerIn: parent
+                            text: "MOD"; color: "#FFFFFF"
+                            font.family: win.fontDisplay
+                            font.pixelSize: 12; font.weight: Font.Bold; font.letterSpacing: 0.6
+                        }
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                // 4 Status Pills with brief hover tooltips
+                RowLayout {
+                    spacing: 8
+                    TopStatusPill {
+                        name: "boot9"; ok: app.boot9Ok; cyanStyle: true; onClicked: app.chooseKeys()
+                        tip: app.tr.tip_boot9
+                    }
+                    TopStatusPill {
+                        name: "seeddb"; ok: app.seeddbOk; onClicked: app.chooseKeys()
+                        tip: app.tr.tip_seeddb
+                    }
+                    TopStatusPill {
+                        name: "otp"; ok: app.otpOk; onClicked: app.chooseOtp()
+                        tip: app.tr.tip_otp
+                    }
+                    TopStatusPill {
+                        name: "SysFiles"; ok: app.sysOk; onClicked: app.chooseSystem()
+                        tip: app.tr.tip_sys
+                    }
+                }
+
+                Item { Layout.preferredWidth: 8 }
+
+                // Direct Report / Issues button (report bugs, errors, suggestions)
+                Rectangle {
+                    id: topIssueBtn
+                    implicitHeight: 30; implicitWidth: topIssueRow.implicitWidth + 22; radius: 15
+                    color: topIssueMa.containsMouse ? win.pillActiveBg : win.inputBg
+                    border.width: 1; border.color: topIssueMa.containsMouse ? win.cyan : win.borderLight
+                    Behavior on color { ColorAnimation { duration: 120 } }
+                    Behavior on border.color { ColorAnimation { duration: 120 } }
+                    RowLayout {
+                        id: topIssueRow
+                        anchors.centerIn: parent; spacing: 6
+                        NavIcon { width: 15; height: 15; kind: "issue"; strokeColor: topIssueMa.containsMouse ? win.cyanBright : win.cyan }
+                        Text {
+                            text: app.tr.btn_issues_short
+                            color: topIssueMa.containsMouse ? win.cyanBright : win.textPrimary
+                            font.family: win.fontBody; font.pixelSize: 11; font.weight: Font.DemiBold
+                        }
+                    }
+                    MouseArea {
+                        id: topIssueMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: Qt.openUrlExternally("https://github.com/supermafari007/3Dii-U-Builder-MOD/issues/new")
+                    }
+                    ToolTip {
+                        visible: topIssueMa.containsMouse
+                        delay: 220; timeout: 5000
+                        y: topIssueBtn.height + 6
+                        contentItem: Text {
+                            text: app.tr.tip_issues
+                            color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 12
+                            wrapMode: Text.WordWrap; width: Math.min(implicitWidth, 260)
+                        }
+                        background: Rectangle { radius: 8; color: win.cardColor; border.width: 1; border.color: win.cyan }
+                    }
+                }
+
+                Item { Layout.preferredWidth: 6 }
+
+                // Compact 8-Language Selector Dropdown
+                Rectangle {
+                    id: topLangBtn
+                    implicitHeight: 30; implicitWidth: topLangRow.implicitWidth + 20; radius: 15
+                    color: topLangMa.containsMouse || topLangPopup.opened ? win.pillHoverBg : win.inputBg
+                    border.width: 1; border.color: topLangPopup.opened ? win.cyan : win.borderLight
+                    RowLayout {
+                        id: topLangRow
+                        anchors.centerIn: parent; spacing: 6
+                        Text { text: "🌐"; font.pixelSize: 12 }
+                        Text {
+                            text: win.langShort(app.uiLang)
+                            color: win.cyanBright; font.family: win.fontBody; font.pixelSize: 11; font.weight: Font.Bold
+                        }
+                        Text { text: topLangPopup.opened ? "▴" : "▾"; color: win.textMuted; font.pixelSize: 11 }
+                    }
+                    MouseArea {
+                        id: topLangMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: topLangPopup.opened ? topLangPopup.close() : topLangPopup.open()
+                    }
+                    Popup {
+                        id: topLangPopup
+                        x: topLangBtn.width - width
+                        y: topLangBtn.height + 6
+                        width: 224
+                        padding: 6
+                        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+                        background: Rectangle {
+                            radius: 12; color: win.cardColor; border.width: 1; border.color: win.borderLight
+                        }
+                        contentItem: ColumnLayout {
+                            spacing: 3
+                            // Auto (System)
+                            Rectangle {
+                                id: topAutoOpt
+                                Layout.fillWidth: true; implicitHeight: 32; radius: 7
+                                property bool sel: app.uiLangPref === "auto"
+                                color: topAutoOpt.sel ? win.pillActiveBg : (tlAutoMa.containsMouse ? win.pillHoverBg : "transparent")
+                                RowLayout {
+                                    anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; spacing: 8
+                                    Text {
+                                        text: "OS"
+                                        color: topAutoOpt.sel ? win.cyanBright : win.textMuted
+                                        font.family: win.fontMono; font.pixelSize: 11; font.weight: Font.Bold
+                                        Layout.preferredWidth: 24
+                                    }
+                                    Text {
+                                        text: app.tr.lang_auto
+                                        color: topAutoOpt.sel ? win.cyanBright : win.textPrimary
+                                        font.family: win.fontBody; font.pixelSize: 12; font.weight: topAutoOpt.sel ? Font.DemiBold : Font.Normal
+                                        Layout.fillWidth: true; elide: Text.ElideRight
+                                    }
+                                    Text { visible: topAutoOpt.sel; text: "✓"; color: win.cyanBright; font.pixelSize: 12; font.weight: Font.Bold }
+                                }
+                                MouseArea {
+                                    id: tlAutoMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: { app.setUiLanguage("auto"); topLangPopup.close() }
+                                }
+                            }
+                            Rectangle { Layout.fillWidth: true; height: 1; color: win.borderColor }
+                            Repeater {
+                                model: app.languages
+                                delegate: Rectangle {
+                                    id: topLangOpt
+                                    Layout.fillWidth: true; implicitHeight: 30; radius: 7
+                                    property bool sel: app.uiLangPref === modelData.code
+                                    color: topLangOpt.sel ? win.pillActiveBg : (tlOptMa.containsMouse ? win.pillHoverBg : "transparent")
+                                    RowLayout {
+                                        anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; spacing: 8
+                                        Text {
+                                            text: modelData.short
+                                            color: topLangOpt.sel ? win.cyanBright : win.textMuted
+                                            font.family: win.fontMono; font.pixelSize: 11; font.weight: Font.Bold
+                                            Layout.preferredWidth: 24
+                                        }
+                                        Text {
+                                            text: modelData.native
+                                            color: topLangOpt.sel ? win.cyanBright : win.textPrimary
+                                            font.family: win.fontBody; font.pixelSize: 12; font.weight: topLangOpt.sel ? Font.DemiBold : Font.Normal
+                                            Layout.fillWidth: true
+                                        }
+                                        Text { visible: topLangOpt.sel; text: "✓"; color: win.cyanBright; font.pixelSize: 12; font.weight: Font.Bold }
+                                    }
+                                    MouseArea {
+                                        id: tlOptMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        onClicked: { app.setUiLanguage(modelData.code); topLangPopup.close() }
                                     }
                                 }
-                                Rectangle { x: 10; y: 4; width: 120; height: 130; radius: 11; color: "transparent"; border.color: pal.lightCyan; border.width: 3; visible: modelData.current }
-                                Label {
-                                    y: 138; width: 140
-                                    text: modelData.name; color: pal.label; font.pixelSize: 15
-                                    horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
-                                }
-                                Hit {
-                                    id: libHit
-                                    enabled: !win.busy
-                                    name: "Open " + modelData.name
-                                    onActivated: { app.openRecent(modelData.path); win.page = "build" }
-                                }
-                                Pill {
-                                    id: forget
-                                    x: 66; y: 0; width: 72; height: 30; fontSize: 15
-                                    text: "Quitar"; accessibleName: "Quitar " + modelData.name + " de tus juegos"; tone: "red"
-                                    opacity: libTile.showRemove ? 1 : 0
-                                    enabled: libTile.showRemove  // a hidden one takes no click; focus on the tile shows it, so Tab reaches it next
-                                    onClicked: app.forgetGame(modelData.path)
-                                }
                             }
                         }
                     }
                 }
-                Repeater {
-                    model: [
-                        { title: "Completados", sub: "Confirmados como terminados en una Wii U real.", list: app.games.filter(g => g.status === "Complete"), light: "cyan" },
-                        { title: "Jugables", sub: "Probados en una Wii U real, sin sus actualizaciones.", list: app.games.filter(g => g.status === "Plays"), light: "grey" },
-                        { title: "Funcionan en Cemu", sub: "Compilados con Builder y ejecutados en el emulador Cemu, todavía no en una Wii U real.", list: app.others, light: "grey" }
-                    ]
-                    Card {
-                        id: tier
-                        readonly property string tierLight: modelData.light
-                        width: 1030
-                        visible: modelData.list.length > 0
-                        title: modelData.title
-                        titleColor: modelData.light === "cyan" ? pal.cyanText : pal.title
-                        subtitle: modelData.sub
-                        Repeater {
-                            model: modelData.list
-                            NoteRow { label: modelData.name; sub: modelData.note; light: tier.tierLight }
-                        }
-                    }
-                }
             }
         }
 
-        // ---- the Help page: questions and answers, about, the theme
-        Flickable {
-            id: helpPage
-            Item { id: helpStart }
-            x: 190; y: 100; width: 1090; height: 620
-            visible: win.page === "help"
-            contentHeight: helpCol.height + 40
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: Thumb { }
-            Column {
-                id: helpCol
-                x: 20; y: 12
-                spacing: 34
-                Card {
-                    width: 1030
-                    title: "Preguntas y respuestas"
-                    subtitle: app.faq.length ? "Selecciona una pregunta para ver su respuesta." : "Esta copia de Builder no incluye preguntas y respuestas."
-                    Repeater {
-                        model: app.faq
-                        Column {
-                            width: 1030
-                            CardRow {
-                                label: modelData.q
-                                light: win.openFaq === index ? "cyan" : "grey"
-                                tappable: true
-                                description: win.openFaq === index ? modelData.a : ""
-                                onTapped: win.openFaq = win.openFaq === index ? -1 : index
-                                Label { text: win.openFaq === index ? "−" : "+"; color: pal.title; font.pixelSize: 30; width: 30; horizontalAlignment: Text.AlignHCenter }
-                            }
-                            Label {
-                                x: 64; width: 1030 - 64 - 40
-                                visible: win.openFaq === index
-                                text: modelData.a; color: pal.label; font.pixelSize: 17; wrapMode: Text.WordWrap
-                                bottomPadding: 14
-                            }
-                        }
-                    }
-                }
-                Card {
-                    width: 1030
-                    title: "Imagen y sonido"
-                    subtitle: "Lo que muestran y reproducen tus juegos en la Wii U al iniciarse."
-                    CardRow {
-                        label: "Banners e iconos"
-                        sub: app.artKeySet ? "Desde SteamGridDB con tu clave. Las portadas de GameTDB completan lo que no esté disponible."
-                                           : "Portadas de GameTDB. Con una clave gratuita de SteamGridDB (steamgriddb.com, Preferences > API), cada juego obtiene allí un banner y un icono."
-                        Pill { text: app.artKeySet ? "Cambiar clave" : "Agregar clave"; accessibleName: "Clave de SteamGridDB"; tone: "cyan"; onClicked: app.setArtKey() }
-                    }
-                    CardRow {
-                        label: "Pantallas de inicio"
-                        sub: app.artStyle === "console" ? "Como la Consola Virtual de Wii U presenta un juego: imagen, nombre y año de lanzamiento antes de mostrar una ilustración de 3DS."
-                                                        : "Solo la imagen del juego, ocupando toda la pantalla."
-                        Pill { text: "Arte"; accessibleName: "Solo la imagen"; tone: app.artStyle === "picture" ? "cyan" : "grey"; onClicked: app.setArtStyle("picture") }
-                        Pill { text: "Consola virtual"; accessibleName: "Como la Consola Virtual presenta un juego"; tone: app.artStyle === "console" ? "cyan" : "grey"; onClicked: app.setArtStyle("console") }
-                    }
-                    CardRow {
-                        label: "Sonido de inicio"
-                        sub: app.soundCustom ? "Tu WAV reemplaza el sonido base en los juegos que compiles." : "Sonido Virtual Console incluido; se usa mientras carga el juego si no asignas uno propio."
-                        Pill { text: "Seleccionar"; accessibleName: "Seleccionar el sonido de inicio"; tone: "cyan"; onClicked: app.chooseSound() }
-                        Pill { text: "Quitar"; accessibleName: "Quitar el sonido personalizado"; tone: "red"; visible: app.soundCustom; onClicked: app.removeSound() }
-                    }
-                }
-                Card {
-                    width: 1030
-                    title: "Acerca de"
-                    subtitle: "3Dii-U Builder MOD " + app.version
-                    CardRow {
-                        label: "Versión " + app.version; sub: "Software libre y de código abierto: licencias y componentes incluidos."
-                        Pill { text: "Acerca del proyecto y licencias"; onClicked: app.about() }
-                    }
-                    CardRow {
-                        label: "Interfaz"; sub: "Esta ventana moderna o una vista compacta con pestañas y rutas de archivos."
-                        Pill { text: "Moderna"; accessibleName: "Mantener esta ventana"; tone: "cyan" }
-                        Pill { text: "Compacta"; accessibleName: "Cambiar a la ventana sencilla"; enabled: !app.building; onClicked: app.setLayout("simple") }
-                    }
-                    CardRow {
-                        id: updatesRow
-                        readonly property string st: app.updateState
-                        readonly property bool offered: ["available", "downloading", "unpacking", "ready", "restarting", "failed"].indexOf(st) >= 0
-                        label: app.releaseTag ? "Versión " + app.releaseTag : "Compilación personalizada (MOD)"
-                        sub: st === "checking" ? "Buscando actualizaciones..." : st === "none" ? "No se encontró ninguna versión más reciente."
-                            : st === "downloading" || st === "unpacking" ? "Descargando una versión más reciente."
-                            : st === "ready" || st === "restarting" ? "Hay una nueva versión lista para iniciar."
-                            : offered ? "Hay una versión más reciente disponible." : ""
-                        Pill { text: "Mostrar"; accessibleName: "Mostrar la actualización en la página Compilar"; tone: "cyan"; visible: updatesRow.offered; onClicked: win.page = "build" }
-                        Pill { text: "Buscar actualizaciones"; enabled: app.updateState !== "checking"; onClicked: app.checkUpdate() }
-                    }
-                    Label {
-                        x: 60; width: 1030 - 60 - 40
-                        visible: app.updateSetAside
-                        text: "Una actualización anterior no pudo iniciarse en este equipo y se descartó. Puedes buscar actualizaciones para intentarlo de nuevo."
-                        color: pal.subLabel; font.pixelSize: 15; wrapMode: Text.WordWrap
-                        bottomPadding: 10
-                    }
-                    CardRow {
-                        label: "Apariencia"; sub: "Sigue automáticamente el modo claro u oscuro de Windows, o elígelo manualmente."
-                        Pill { text: "Sistema"; accessibleName: "Tema del sistema"; tone: app.themeMode === "system" ? "cyan" : "grey"; onClicked: app.setThemeMode("system") }
-                        Pill { text: "Claro"; accessibleName: "Tema claro"; tone: app.themeMode === "light" ? "cyan" : "grey"; onClicked: app.setThemeMode("light") }
-                        Pill { text: "Oscuro"; accessibleName: "Tema oscuro"; tone: app.themeMode === "dark" ? "cyan" : "grey"; onClicked: app.setThemeMode("dark") }
-                    }
-                }
-            }
-        }
-
-        }
-
-        // ---- the SD cards to choose from, under the Choose pill
-        Item {
-            id: cardMenu
-            objectName: "cardMenu"  // test_window.py opens it
-            anchors.fill: parent
-            visible: false
-            property point at
-            function openAt(item) { at = item.mapToItem(surface, item.width, item.height + 6); visible = true; lookAgain.forceActiveFocus() }
-            MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onClicked: cardMenu.visible = false; onWheel: (wheel) => wheel.accepted = true }
-            Item {
-                x: Math.max(10, Math.min(cardMenu.at.x - width, 1270 - width)); y: Math.max(10, Math.min(cardMenu.at.y, 710 - height))
-                width: 440; height: menuCol.height + 24
-                GlassFace { anchors.fill: parent; radius: 24; glossEdge: 40; bulge: 14 }
-                Column {
-                    id: menuCol
-                    x: 12; y: 12; width: 416
-                    Repeater {
-                        model: app.cards
-                        Rectangle {
-                            width: 416; height: 42; radius: 21
-                            color: pickHover.hovered ? pal.gloss : "transparent"
-                            HoverHandler { id: pickHover }
-                            Label { x: 18; width: parent.width - 36; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter; text: modelData.label; color: pal.label; font.pixelSize: 16 }
-                            Hit { ringRadius: 21; name: modelData.label; role: Accessible.MenuItem; onActivated: { cardMenu.visible = false; app.pickCard(modelData.path) } }
-                        }
-                    }
-                    Label { x: 18; width: 380; height: 42; verticalAlignment: Text.AlignVCenter; visible: app.cards.length === 0; text: "No se detectó ninguna tarjeta SD"; color: pal.subLabel; font.pixelSize: 16 }
-                    Rectangle {
-                        width: 416; height: 42; radius: 21
-                        color: againHover.hovered ? pal.gloss : "transparent"
-                        HoverHandler { id: againHover }
-                        Label { x: 18; width: parent.width - 36; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter; text: "Volver a buscar tarjetas SD"; color: pal.cyanText; font.pixelSize: 16 }
-                        Hit { id: lookAgain; ringRadius: 21; name: "Volver a buscar tarjetas SD"; role: Accessible.MenuItem; onActivated: app.refreshCards() }
-                    }
-                }
-            }
-        }
-
-        // ---- the game's pictures and sound, under the Art pill: the start-up screens' (the GamePad's can have a picture of its own), the Wii
-        // U Menu icon's, the game's start-up sound and the GamePad's bezel
-        Item {
-            id: artMenu
-            objectName: "artMenu"  // test_window.py opens it
-            anchors.fill: parent
-            visible: false
-            property point at
-            function openAt(item) { at = item.mapToItem(surface, item.width, item.height + 6); visible = true; artFirst.focusIn() }
-            MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onClicked: artMenu.visible = false; onWheel: (wheel) => wheel.accepted = true }
-            Item {
-                x: Math.max(204, Math.min(artMenu.at.x - width / 2, 1266 - width)); y: Math.max(10, Math.min(artMenu.at.y, 710 - height))
-                width: 476; height: artCol.height + 24
-                GlassFace { anchors.fill: parent; radius: 24; glossEdge: 40; bulge: 14 }
-                Column {
-                    id: artCol
-                    x: 12; y: 12; width: 452
-                    ArtEntry { id: artFirst; label: "Imagen de inicio..."; chosen: app.artText; onPicked: { artMenu.visible = false; app.chooseArt() } }
-                    ArtEntry { label: "Icono del menú de Wii U..."; chosen: app.iconText; onPicked: { artMenu.visible = false; app.chooseIcon() } }
-                    ArtEntry { label: "Pantalla de inicio del GamePad..."; chosen: app.padArtText; onPicked: { artMenu.visible = false; app.choosePadArt() } }
-                    ArtEntry { label: "Sonido de inicio del juego..."; chosen: app.gameSoundText; onPicked: { artMenu.visible = false; app.chooseGameSound() } }
-                    ArtEntry { label: "Marco del GamePad..."; chosen: app.bezelText; onPicked: { artMenu.visible = false; app.chooseBezel() } }
-                    ArtEntry { label: "Quitar marco del GamePad"; danger: true; visible: app.hasBezel; onPicked: { artMenu.visible = false; app.removeBezel() } }
-                    ArtEntry { label: "Quitar sonido del juego"; danger: true; visible: app.hasGameSound; onPicked: { artMenu.visible = false; app.removeGameSound() } }
-                    ArtEntry { label: "Quitar imagen del GamePad"; danger: true; visible: app.hasPadArt; onPicked: { artMenu.visible = false; app.removePadArt() } }
-                    ArtEntry { label: "Quitar icono personalizado"; danger: true; visible: app.hasIconArt; onPicked: { artMenu.visible = false; app.removeIcon() } }
-                    ArtEntry { label: "Restaurar imagen e icono originales"; danger: true; visible: app.hasArt; onPicked: { artMenu.visible = false; app.removeArt() } }
-                }
-            }
-        }
-    }
-
-    Item {
-        id: previewDialog
-        width: win.width
-        height: win.height
-        visible: false
+        // ==================== STARTUP UPDATE NOTIFICATION BANNER ====================
         Rectangle {
-            anchors.fill: parent
-            color: pal.dim
-            MouseArea { anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.AllButtons; onClicked: previewDialog.visible = false; onWheel: (wheel) => wheel.accepted = true }
-        }
-        Item {
-            width: 1280; height: 720
-            x: (win.width - width) / 2
-            y: (win.height - height) / 2
-            scale: win.s
-            Item {
-                width: 1020
-                height: 656
-                anchors.centerIn: parent
-                GlassFace { anchors.fill: parent }
-                Light { x: 26; y: 18; tone: "cyan" }
-                Label {
-                    x: 62; y: 14
-                    text: win.previewKind === "tv" ? "Pantalla TV · 1280 × 720" : win.previewKind === "pad" ? "Pantalla GamePad · 854 × 480" : "Icono del menú de Wii U · 128 × 128"
-                    color: pal.title; font.pixelSize: 24; font.weight: Font.DemiBold
+            visible: app.updateState === "available" || app.updateState === "ready"
+            Layout.fillWidth: true
+            Layout.preferredHeight: 44
+            color: win.cyanPillBg
+            Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: win.cyanPillBorder }
+            RowLayout {
+                anchors.fill: parent; anchors.leftMargin: 20; anchors.rightMargin: 18; spacing: 12
+                NavIcon { width: 18; height: 18; kind: "refresh"; strokeColor: win.cyanBright }
+                Text {
+                    text: app.updateState === "ready"
+                        ? (app.tr.upd_ready_banner + " " + (app.updateTitle || ""))
+                        : (app.tr.upd_avail_banner + " " + (app.updateTitle || "3Dii-U Builder MOD"))
+                    color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 13; font.weight: Font.DemiBold
+                    Layout.fillWidth: true; elide: Text.ElideRight
                 }
-                Pill {
-                    id: closePreviewPill
-                    anchors.right: parent.right; anchors.rightMargin: 24
-                    y: 12
-                    text: "Cerrar"
-                    tone: "cyan"
-                    onClicked: previewDialog.visible = false
+                ActionPill {
+                    implicitHeight: 30; primary: true
+                    label: app.updateState === "ready" ? app.tr.btn_restart_now : app.tr.btn_install_update
+                    onClicked: app.updateState === "ready" ? app.restartForUpdate() : app.startUpdate()
                 }
-                StartupPreview {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    y: 58
-                    kind: win.previewKind
-                    enlarged: true
-                    width: win.previewKind === "icon" ? 540 : 960
-                    height: 540
+                Text {
+                    text: "✕"; color: win.textMuted; font.pixelSize: 14; font.weight: Font.Bold
+                    MouseArea { anchors.fill: parent; anchors.margins: -6; cursorShape: Qt.PointingHandCursor; onClicked: app.laterUpdate() }
                 }
             }
         }
-    }
 
-    // ---------------------------------------------------------------- a question or a message, over the dimmed window
-    Item {
-        id: dialogLayer
-        objectName: "dialog"  // test_window.py looks for it
-        width: win.width
-        height: win.height
-        visible: !!app.dialog
-        onDChanged: if (app.dialog) Qt.callLater(yesPill.focusIn)  // each question, not just the first, starts on yes
-        readonly property var d: app.dialog || ({ title: "", message: "", yes: "OK", no: "", tone: "info" })
-        Rectangle {
-            anchors.fill: parent
-            color: pal.dim
-            MouseArea { anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.AllButtons; onWheel: (wheel) => wheel.accepted = true }
-        }
-        Item {
-            width: 1280; height: 720
-            x: (win.width - width) / 2
-            y: (win.height - height) / 2
-            scale: win.s
-            Item {
-                id: ask
-                width: 700
-                // never more than 80% of the window: a long message scrolls and the buttons stay in sight
-                height: Math.min(576, msgView.y + message.implicitHeight + 92)
-                anchors.centerIn: parent
-                GlassFace { anchors.fill: parent }
-                Light { x: 26; y: 24; tone: dialogLayer.d.tone === "warn" || dialogLayer.d.tone === "error" ? "red" : "cyan" }
-                Label {
-                    id: askTitle
-                    x: 64; y: 12; width: ask.width - 88
-                    text: dialogLayer.d.title; color: pal.title; font.pixelSize: 30; wrapMode: Text.WordWrap
+        // ==================== BODY ====================
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 0
+
+            // ==================== LEFT ICON RAIL (108 px compact, 32px bold icons, readable labels) ====================
+            Rectangle {
+                Layout.preferredWidth: 108
+                Layout.fillHeight: true
+                color: win.railColor
+                clip: true
+                Rectangle {
+                    anchors.right: parent.right; width: 1; height: parent.height
+                    color: win.borderColor
                 }
-                Flickable {
-                    id: msgView
-                    x: 28; y: askTitle.y + askTitle.height + 14; width: ask.width - 46
-                    height: ask.height - y - 88
-                    contentHeight: message.implicitHeight
-                    clip: true
-                    boundsBehavior: Flickable.StopAtBounds
-                    ScrollBar.vertical: Thumb { policy: msgView.contentHeight > msgView.height ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded }
-                    Label { id: message; width: msgView.width - 16; text: dialogLayer.d.message; color: pal.label; font.pixelSize: 18; wrapMode: Text.Wrap }
-                }
-                Row {
-                    anchors.right: parent.right; anchors.rightMargin: 24
-                    anchors.bottom: parent.bottom; anchors.bottomMargin: 24
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.topMargin: 16
+                    anchors.bottomMargin: 12
                     spacing: 8
-                    Pill { id: noPill; visible: dialogLayer.d.no.length > 0; text: dialogLayer.d.no; onClicked: app.answer(false) }
-                    Pill { id: yesPill; text: dialogLayer.d.yes; tone: "cyan"; onClicked: app.answer(true) }
+
+                    Repeater {
+                        model: [
+                            { id: "build",    icon: "build",    label: app.tr.nav_build },
+                            { id: "recent",   icon: "recent",   label: app.tr.nav_recent },
+                            { id: "transfer", icon: "transfer", label: app.tr.nav_transfer },
+                            { id: "settings", icon: "settings", label: app.tr.nav_settings },
+                            { id: "compat",   icon: "compat",   label: app.tr.nav_compat }
+                        ]
+                        delegate: Item {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 80
+                            property bool isActive: win.page === modelData.id
+
+                            // Cyan-left to Red-right glowing active background
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.leftMargin: 4; anchors.rightMargin: 4
+                                radius: 12
+                                visible: isActive || navMa.containsMouse
+                                gradient: Gradient {
+                                    orientation: Gradient.Horizontal
+                                    GradientStop { position: 0.0; color: isActive ? win.railAct0 : win.railHoverBg }
+                                    GradientStop { position: 0.6; color: isActive ? win.railAct1 : win.railHoverBg }
+                                    GradientStop { position: 1.0; color: isActive ? win.railAct2 : win.railHoverBg }
+                                }
+                            }
+                            // Left Cyan accent bar
+                            Rectangle {
+                                visible: isActive
+                                width: 3.5; height: 48; radius: 2
+                                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                color: win.cyan
+                            }
+                            // Right Red accent bar
+                            Rectangle {
+                                visible: isActive
+                                width: 3.5; height: 48; radius: 2
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                color: win.red
+                            }
+
+                            ColumnLayout {
+                                anchors.centerIn: parent
+                                spacing: 7
+                                NavIcon {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    width: 32; height: 32
+                                    kind: modelData.icon
+                                    strokeColor: isActive ? win.cyanBright : win.textMuted
+                                }
+                                Text {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    Layout.preferredWidth: 98
+                                    text: modelData.label
+                                    color: isActive ? win.cyanBright : win.textMuted
+                                    font.family: win.fontBody
+                                    font.pixelSize: modelData.label.length > 14 ? 11 : 13
+                                    lineHeight: 1.08
+                                    wrapMode: Text.WordWrap
+                                    maximumLineCount: 2
+                                    font.weight: isActive ? Font.Bold : Font.DemiBold
+                                    horizontalAlignment: Text.AlignHCenter
+                                }
+                            }
+                            MouseArea {
+                                id: navMa
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: win.page = modelData.id
+                            }
+                        }
+                    }
+
+                    Item { Layout.fillHeight: true }
+
+                    // Ayuda & Acerca de pinned cleanly at the bottom
+                    Repeater {
+                        model: [
+                            { id: "help",  icon: "help", label: app.tr.nav_help },
+                            { id: "about", icon: "info", label: app.tr.nav_about }
+                        ]
+                        delegate: Item {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 68
+                            property bool isActive: win.page === modelData.id
+
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.leftMargin: 4; anchors.rightMargin: 4
+                                radius: 12
+                                visible: isActive || botMa.containsMouse
+                                gradient: Gradient {
+                                    orientation: Gradient.Horizontal
+                                    GradientStop { position: 0.0; color: isActive ? win.railAct0 : win.railHoverBg }
+                                    GradientStop { position: 0.6; color: isActive ? win.railAct1 : win.railHoverBg }
+                                    GradientStop { position: 1.0; color: isActive ? win.railAct2 : win.railHoverBg }
+                                }
+                            }
+                            Rectangle {
+                                visible: isActive; width: 3.5; height: 40; radius: 2
+                                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; color: win.cyan
+                            }
+                            Rectangle {
+                                visible: isActive; width: 3.5; height: 40; radius: 2
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; color: win.red
+                            }
+                            ColumnLayout {
+                                anchors.centerIn: parent; spacing: 5
+                                NavIcon {
+                                    Layout.alignment: Qt.AlignHCenter; width: 28; height: 28
+                                    kind: modelData.icon
+                                    strokeColor: isActive ? win.cyanBright : win.textMuted
+                                }
+                                Text {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    Layout.preferredWidth: 100
+                                    text: modelData.label
+                                    color: isActive ? win.cyanBright : win.textMuted
+                                    font.family: win.fontBody; font.pixelSize: 12
+                                    font.weight: isActive ? Font.Bold : Font.DemiBold
+                                    horizontalAlignment: Text.AlignHCenter
+                                }
+                            }
+                            MouseArea {
+                                id: botMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: win.page = modelData.id
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ==================== CENTER + RIGHT WORKSPACE ====================
+            Item {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+
+                // ==================== PAGE 1: BUILD (EXACT MOCKUP 1) ====================
+                RowLayout {
+                    visible: win.page === "build"
+                    anchors.fill: parent
+                    anchors.margins: 18
+                    spacing: 16
+
+                    // CENTER 3-CARD STACK
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        spacing: 14
+
+                        // ---- CARD 1: SELECTED GAME HEADER ----
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: app.hasGame ? 148 : 185
+                            radius: 14
+                            color: win.cardColor
+                            border.width: 1
+                            border.color: app.hasGame ? win.borderColor : Qt.rgba(0, 0.74, 0.92, 0.45)
+
+                            // Empty state (no game selected yet)
+                            ColumnLayout {
+                                visible: !app.hasGame
+                                anchors.centerIn: parent
+                                spacing: 10
+                                Rectangle {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    width: 48; height: 48; radius: 24
+                                    color: "#102838"; border.width: 1.5; border.color: win.cyan
+                                    Text { anchors.centerIn: parent; text: "+"; color: win.cyanBright; font.pixelSize: 28; font.weight: Font.Bold }
+                                }
+                                Text {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    text: app.tr.select_game_title
+                                    color: win.textPrimary; font.pixelSize: 17; font.weight: Font.Bold
+                                }
+                                Text {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    text: app.tr.select_game_sub
+                                    color: win.textMuted; font.pixelSize: 12
+                                }
+                                RowLayout {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    spacing: 10
+                                    ActionPill {
+                                        label: app.tr.btn_choose_game
+                                        primary: true
+                                        onClicked: app.chooseGame()
+                                    }
+                                    SoftButton {
+                                        label: app.tr.btn_games_dir
+                                        implicitHeight: 34
+                                        onClicked: app.openGamesDirectory()
+                                    }
+                                }
+                            }
+
+                            // Selected game (exact mockup 1)
+                            RowLayout {
+                                visible: app.hasGame
+                                anchors.fill: parent
+                                anchors.margins: 16
+                                spacing: 18
+
+                                // 3DS Cover / Icon thumbnail
+                                Rectangle {
+                                    Layout.preferredWidth: 114
+                                    Layout.preferredHeight: 114
+                                    radius: 10
+                                    color: win.cardInner
+                                    border.width: 1; border.color: win.borderLight
+                                    clip: true
+                                    Image {
+                                        anchors.fill: parent
+                                        source: app.tileUrl || app.iconArtUrl || app.icon
+                                        fillMode: Image.PreserveAspectCrop; smooth: true
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                        onClicked: app.chooseGame()
+                                    }
+                                }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    spacing: 10
+
+                                    // Game Title + Change button
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 10
+                                        Text {
+                                            text: app.gameName
+                                            color: win.textPrimary
+                                            font.family: win.fontDisplay
+                                            font.pixelSize: 27
+                                            font.weight: Font.Bold
+                                            font.letterSpacing: 0.2
+                                            elide: Text.ElideRight
+                                            Layout.fillWidth: true
+                                        }
+                                        Rectangle {
+                                            visible: app.editingQueueIndex >= 0
+                                            implicitHeight: 26; implicitWidth: edTag.implicitWidth + 18; radius: 13
+                                            color: "#103344"; border.width: 1; border.color: win.cyan
+                                            Text {
+                                                id: edTag; anchors.centerIn: parent
+                                                text: app.tr.queue_editing_badge + " #" + (app.editingQueueIndex + 1)
+                                                color: win.cyanBright; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.Bold
+                                            }
+                                        }
+                                        SoftButton { label: app.tr.btn_change_game; implicitHeight: 30; onClicked: app.chooseGame() }
+                                        ActionPill {
+                                            label: app.tr.btn_games_dir
+                                            implicitHeight: 30
+                                            active: app.gamesDir !== ""
+                                            onClicked: app.openGamesDirectory()
+                                        }
+                                    }
+
+                                    // 3 Colored Badges: Region (Cyan) · TitleID (Green) · Status (Red)
+                                    RowLayout {
+                                        spacing: 8
+                                        Rectangle {
+                                            implicitHeight: 24; implicitWidth: rTxt.implicitWidth + 18; radius: 12
+                                            color: "#1AA3D6"
+                                            Text { id: rTxt; anchors.centerIn: parent; text: app.meta.split("·")[0].trim() || "3DS"; color: "#FFFFFF"; font.pixelSize: 12; font.weight: Font.Bold }
+                                        }
+                                        Rectangle {
+                                            visible: app.meta.indexOf("·") >= 0
+                                            implicitHeight: 24; implicitWidth: idTxt.implicitWidth + 18; radius: 12
+                                            color: win.emeraldFill; border.width: 1; border.color: win.emeraldBorder
+                                            Text { id: idTxt; anchors.centerIn: parent; text: app.meta.indexOf("·") >= 0 ? app.meta.split("·")[1].trim() : ""; color: win.emeraldBadgeTxt; font.pixelSize: 12; font.family: win.fontMono }
+                                        }
+                                        Rectangle {
+                                            visible: app.badge !== ""
+                                            implicitHeight: 24; implicitWidth: stTxt.implicitWidth + 18; radius: 12
+                                            color: app.known ? win.emeraldFill : win.red
+                                            border.width: app.known ? 1 : 0; border.color: win.emeraldBorder
+                                            Text { id: stTxt; anchors.centerIn: parent; text: app.badge; color: app.known ? win.emeraldBadgeTxt : "#FFFFFF"; font.pixelSize: 12; font.weight: Font.DemiBold }
+                                        }
+                                    }
+
+                                    // 4 Quick Extra Pills: + Actualización · + DLC · + Mod · + Partida 3DS
+                                    RowLayout {
+                                        spacing: 8
+                                        ActionPill {
+                                            implicitHeight: 30
+                                            label: "+ " + app.tr.btn_update + (app.hasUpdate ? " ✓" : "")
+                                            active: app.hasUpdate
+                                            onClicked: app.hasUpdate ? app.removeExtra("update") : app.chooseExtra("update")
+                                        }
+                                        ActionPill {
+                                            implicitHeight: 30
+                                            label: "+ " + app.tr.btn_dlc + (app.hasDlc ? " ✓" : "")
+                                            active: app.hasDlc
+                                            onClicked: app.hasDlc ? app.removeExtra("dlc") : app.chooseExtra("dlc")
+                                        }
+                                        ActionPill {
+                                            implicitHeight: 30
+                                            label: "+ " + app.tr.btn_mod + (app.hasMod ? " ✓" : "")
+                                            active: app.hasMod
+                                            onClicked: app.hasMod ? app.removeExtra("mod") : app.chooseMod("folder")
+                                        }
+                                        ActionPill {
+                                            implicitHeight: 30
+                                            label: "+ " + app.tr.btn_save + (app.hasSave ? " ✓" : "")
+                                            active: app.hasSave
+                                            onClicked: app.hasSave ? app.removeSave() : app.bringSave()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ---- CARD 2: PREVISUALIZACIÓN DE ARTE WII U (EXACT WII U VC TEMPLATE 16:9 + ICON) ----
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            radius: 14
+                            color: win.cardColor
+                            border.width: 1
+                            border.color: win.borderColor
+
+                            ColumnLayout {
+                                anchors.fill: parent
+                                anchors.margins: 18
+                                spacing: 12
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Text {
+                                        text: app.tr.art_preview_title
+                                        color: win.textPrimary
+                                        font.family: win.fontDisplay
+                                        font.pixelSize: 19
+                                        font.weight: Font.DemiBold
+                                        Layout.fillWidth: true
+                                    }
+
+                                    // Compact 3-way Boot Sound Slider (Virtual Console | Jingle ROM | Personalizado)
+                                    RowLayout {
+                                        spacing: 8
+                                        Text {
+                                            text: app.tr.boot_sound_label
+                                            color: win.textPrimary
+                                            font.family: win.fontDisplay; font.pixelSize: 13; font.weight: Font.DemiBold
+                                        }
+                                        Rectangle {
+                                            id: soundSlider
+                                            readonly property int activeIdx: app.bootSoundMode === "jingle" ? 1 : (app.bootSoundMode === "custom" ? 2 : 0)
+                                            readonly property real segW: 108
+                                            implicitHeight: 30; implicitWidth: segW * 3 + 6; radius: 15
+                                            color: win.inputBg; border.width: 1; border.color: win.borderLight
+                                            Rectangle {
+                                                y: 3
+                                                x: 3 + soundSlider.activeIdx * soundSlider.segW
+                                                width: soundSlider.segW
+                                                height: parent.height - 6
+                                                radius: 12
+                                                color: win.cyan
+                                                Behavior on x { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+                                            }
+                                            RowLayout {
+                                                anchors.fill: parent; anchors.margins: 3; spacing: 0
+                                                Repeater {
+                                                    model: [
+                                                        { id: "vc",     label: app.tr.boot_sound_vc },
+                                                        { id: "jingle", label: app.tr.boot_sound_jingle },
+                                                        { id: "custom", label: app.tr.boot_sound_custom }
+                                                    ]
+                                                    delegate: Item {
+                                                        Layout.preferredWidth: soundSlider.segW; Layout.fillHeight: true
+                                                        property bool sel: app.bootSoundMode === modelData.id
+                                                        Text {
+                                                            anchors.centerIn: parent
+                                                            width: parent.width - 8
+                                                            text: modelData.label
+                                                            elide: Text.ElideRight
+                                                            horizontalAlignment: Text.AlignHCenter
+                                                            color: sel ? "#07131A" : win.textMuted
+                                                            font.family: win.fontBody; font.pixelSize: 11; font.weight: Font.Bold
+                                                        }
+                                                        MouseArea {
+                                                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                            onClicked: app.setBootSoundMode(modelData.id)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            MouseArea {
+                                                id: soundTipMa; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton
+                                            }
+                                            ToolTip {
+                                                visible: soundTipMa.containsMouse
+                                                delay: 280; timeout: 6000
+                                                y: soundSlider.height + 6
+                                                contentItem: Text {
+                                                    text: app.tr.boot_sound_tip
+                                                    color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 12
+                                                    wrapMode: Text.WordWrap; width: Math.min(implicitWidth, 280)
+                                                }
+                                                background: Rectangle { radius: 8; color: win.cardColor; border.width: 1; border.color: win.cyan }
+                                            }
+                                        }
+                                        SoftButton {
+                                            visible: app.bootSoundMode === "custom"
+                                            implicitHeight: 30
+                                            enabledBtn: app.hasGame
+                                            label: app.hasGameSound ? ("✓ " + app.tr.btn_change) : ".wav / .btsnd"
+                                            onClicked: app.chooseGameSound()
+                                        }
+                                    }
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    spacing: 14
+
+                                    // 1. Pantalla TV (Clean sub-card with header + 16:9 VC preview + action row)
+                                    Rectangle {
+                                        Layout.fillWidth: true; Layout.fillHeight: true; Layout.preferredWidth: 1
+                                        radius: 12; color: win.cardInner; border.width: 1; border.color: win.borderColor
+                                        ColumnLayout {
+                                            anchors.fill: parent; anchors.margins: 12; spacing: 10
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                Text { text: app.tr.preview_tv; color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 13; font.weight: Font.DemiBold; Layout.fillWidth: true }
+                                                Text { text: "16:9"; color: win.textMuted; font.family: win.fontMono; font.pixelSize: 10; font.weight: Font.Bold }
+                                            }
+                                            Item {
+                                                Layout.fillWidth: true; Layout.fillHeight: true
+                                                Rectangle {
+                                                    id: tvBox
+                                                    readonly property real wFit: Math.min(parent.width, parent.height * 16 / 9)
+                                                    width: Math.max(120, wFit)
+                                                    height: width * 9 / 16
+                                                    anchors.centerIn: parent
+                                                    radius: 9
+                                                    color: win.bgColor
+                                                    border.width: 1; border.color: win.borderLight
+                                                    clip: true
+                                                    StartupPreview {
+                                                        anchors.fill: parent
+                                                        kind: "tv"
+                                                        visible: app.hasGame
+                                                        onActivated: function(k) { win.zoomKind = k }
+                                                    }
+                                                    Image {
+                                                        anchors.fill: parent; visible: !app.hasGame
+                                                        source: app.templateUrl; fillMode: Image.PreserveAspectFit; opacity: 0.32; smooth: true
+                                                    }
+                                                }
+                                            }
+                                            RowLayout {
+                                                Layout.alignment: Qt.AlignHCenter; spacing: 6
+                                                SoftButton { label: app.tr.btn_change; implicitHeight: 30; enabledBtn: app.hasGame; onClicked: app.chooseArt() }
+                                                SoftButton { visible: app.hasArt; label: app.tr.btn_remove; implicitHeight: 30; enabledBtn: app.hasGame; onClicked: app.removeArt() }
+                                            }
+                                        }
+                                    }
+
+                                    // 2. Pantalla GamePad (Clean sub-card with header + 16:9 VC preview + action row)
+                                    Rectangle {
+                                        Layout.fillWidth: true; Layout.fillHeight: true; Layout.preferredWidth: 1
+                                        radius: 12; color: win.cardInner; border.width: 1; border.color: win.borderColor
+                                        ColumnLayout {
+                                            anchors.fill: parent; anchors.margins: 12; spacing: 10
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                Text { text: app.tr.preview_gamepad; color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 13; font.weight: Font.DemiBold; Layout.fillWidth: true }
+                                                Text { text: "16:9"; color: win.textMuted; font.family: win.fontMono; font.pixelSize: 10; font.weight: Font.Bold }
+                                            }
+                                            Item {
+                                                Layout.fillWidth: true; Layout.fillHeight: true
+                                                Rectangle {
+                                                    id: padBox
+                                                    readonly property real wFit: Math.min(parent.width, parent.height * 16 / 9)
+                                                    width: Math.max(120, wFit)
+                                                    height: width * 9 / 16
+                                                    anchors.centerIn: parent
+                                                    radius: 9
+                                                    color: win.bgColor
+                                                    border.width: 1; border.color: win.borderLight
+                                                    clip: true
+                                                    StartupPreview {
+                                                        anchors.fill: parent
+                                                        kind: "pad"
+                                                        visible: app.hasGame
+                                                        onActivated: function(k) { win.zoomKind = k }
+                                                    }
+                                                    Image {
+                                                        anchors.fill: parent; visible: !app.hasGame
+                                                        source: app.templateUrl; fillMode: Image.PreserveAspectFit; opacity: 0.32; smooth: true
+                                                    }
+                                                }
+                                            }
+                                            RowLayout {
+                                                Layout.alignment: Qt.AlignHCenter; spacing: 6
+                                                SoftButton { label: app.tr.btn_change; implicitHeight: 30; enabledBtn: app.hasGame; onClicked: app.choosePadArt() }
+                                                SoftButton { visible: app.hasPadArt; label: app.tr.btn_remove; implicitHeight: 30; enabledBtn: app.hasGame; onClicked: app.removePadArt() }
+                                            }
+                                        }
+                                    }
+
+                                    // 3. Icono Wii U (Clean sub-card with header + 1:1 VC frame + ROM/Portada slider)
+                                    Rectangle {
+                                        Layout.fillWidth: false; Layout.fillHeight: true
+                                        Layout.preferredWidth: 214; Layout.minimumWidth: 204; Layout.maximumWidth: 224
+                                        radius: 12; color: win.cardInner; border.width: 1; border.color: win.borderColor
+                                        ColumnLayout {
+                                            anchors.fill: parent; anchors.margins: 12; spacing: 10
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                Text { text: app.tr.preview_icon; color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 13; font.weight: Font.DemiBold; Layout.fillWidth: true }
+                                                Text { text: "1:1"; color: win.textMuted; font.family: win.fontMono; font.pixelSize: 10; font.weight: Font.Bold }
+                                            }
+                                            Item {
+                                                Layout.fillWidth: true; Layout.fillHeight: true
+                                                Rectangle {
+                                                    id: vcFrame
+                                                    width: Math.min(parent.width - 12, parent.height - 6, 146)
+                                                    height: width
+                                                    anchors.centerIn: parent
+                                                    radius: width * 0.16
+                                                    gradient: Gradient {
+                                                        GradientStop { position: 0.0; color: "#D6ECFA" }
+                                                        GradientStop { position: 0.5; color: "#A9CBE2" }
+                                                        GradientStop { position: 1.0; color: "#88B0CE" }
+                                                    }
+                                                    Rectangle {
+                                                        anchors.fill: parent; anchors.margins: 6
+                                                        radius: parent.radius - 5; color: win.bgColor; clip: true
+                                                        Image {
+                                                            anchors.fill: parent
+                                                            source: app.hasGame ? (app.iconFromRom ? app.icon : (app.iconArtUrl || app.artUrl || app.icon)) : app.newLogoUrl
+                                                            fillMode: app.hasGame ? Image.PreserveAspectCrop : Image.PreserveAspectFit
+                                                            smooth: true; mipmap: true
+                                                            opacity: app.hasGame ? 1.0 : 0.40
+                                                        }
+                                                        MouseArea {
+                                                            anchors.fill: parent; enabled: app.hasGame; cursorShape: Qt.PointingHandCursor
+                                                            onClicked: win.zoomKind = "icon"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            RowLayout {
+                                                Layout.alignment: Qt.AlignHCenter; spacing: 6
+                                                Rectangle {
+                                                    implicitHeight: 30; implicitWidth: 106; radius: 15
+                                                    opacity: app.hasGame ? 1.0 : 0.45
+                                                    color: win.inputBg; border.width: 1; border.color: win.borderLight
+                                                    Rectangle {
+                                                        y: 3
+                                                        x: app.iconFromRom ? 3 : parent.width / 2
+                                                        width: parent.width / 2 - 3
+                                                        height: parent.height - 6
+                                                        radius: 12
+                                                        color: win.cyan
+                                                        Behavior on x { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+                                                    }
+                                                    RowLayout {
+                                                        anchors.fill: parent; anchors.margins: 3; spacing: 0
+                                                        Item {
+                                                            Layout.fillWidth: true; Layout.fillHeight: true
+                                                            Text {
+                                                                anchors.centerIn: parent; text: app.tr.icon_mode_rom
+                                                                color: app.iconFromRom ? "#07131A" : win.textMuted
+                                                                font.family: win.fontBody; font.pixelSize: 11; font.weight: Font.Bold
+                                                            }
+                                                            MouseArea { anchors.fill: parent; enabled: app.hasGame; cursorShape: Qt.PointingHandCursor; onClicked: app.setIconFromRom(true) }
+                                                        }
+                                                        Item {
+                                                            Layout.fillWidth: true; Layout.fillHeight: true
+                                                            Text {
+                                                                anchors.centerIn: parent; text: app.tr.icon_mode_art
+                                                                color: !app.iconFromRom ? "#07131A" : win.textMuted
+                                                                font.family: win.fontBody; font.pixelSize: 11; font.weight: Font.Bold
+                                                            }
+                                                            MouseArea { anchors.fill: parent; enabled: app.hasGame; cursorShape: Qt.PointingHandCursor; onClicked: app.setIconFromRom(false) }
+                                                        }
+                                                    }
+                                                }
+                                                SoftButton { label: app.tr.btn_change; implicitHeight: 30; enabledBtn: app.hasGame; onClicked: app.chooseIcon() }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ---- CARD 3: BOTTOM ACTION BAR (EXACT MOCKUP 1) ----
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: app.building || app.view === "done" || app.view === "failed" ? 110 : 66
+                            radius: 14
+                            color: win.cardColor
+                            border.width: 1
+                            border.color: win.borderColor
+
+                            ColumnLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 16; anchors.rightMargin: 16
+                                anchors.topMargin: 10; anchors.bottomMargin: 10
+                                spacing: 8
+
+                                // Live build progress strip when compiling directly
+                                ColumnLayout {
+                                    visible: app.building || app.view === "done" || app.view === "failed"
+                                    Layout.fillWidth: true; spacing: 4
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Text {
+                                            text: app.building
+                                                ? ((app.stage >= 0 && app.stage < app.stages.length ? app.stages[app.stage] : app.tr.build_in_progress) + " · " + Math.round(app.progress * 100) + "%")
+                                                : (app.view === "done" ? app.tr.build_done_title : app.tr.build_failed_title)
+                                            color: app.view === "failed" ? win.redBright : (app.view === "done" ? win.emerald : win.cyanBright)
+                                            font.pixelSize: 12; font.weight: Font.Bold; Layout.fillWidth: true
+                                        }
+                                        Text { text: app.detail; color: win.textMuted; font.pixelSize: 11; elide: Text.ElideRight; Layout.maximumWidth: 280 }
+                                    }
+                                    Rectangle {
+                                        Layout.fillWidth: true; height: 8; radius: 4; color: win.inputBg; clip: true
+                                        Rectangle {
+                                            height: parent.height; radius: 4
+                                            width: parent.width * Math.max(0.03, Math.min(1, app.progress))
+                                            gradient: Gradient {
+                                                orientation: Gradient.Horizontal
+                                                GradientStop { position: 0.0; color: win.cyanBright }
+                                                GradientStop { position: 0.65; color: win.cyan }
+                                                GradientStop { position: 1.0; color: win.redBright }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 12
+
+                                    // Destino dropdown pill (expanded for longer paths)
+                                    Rectangle {
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 235
+                                        Layout.maximumWidth: 365
+                                        implicitHeight: 38; radius: 9
+                                        color: win.inputBg; border.width: 1; border.color: win.borderLight
+                                        RowLayout {
+                                            anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 10
+                                            Text {
+                                                text: app.tr.dest_label + " " + (app.target === "card" ? app.tr.dest_sd : (app.destText || app.tr.dest_folder))
+                                                color: win.textPrimary; font.pixelSize: 12; elide: Text.ElideMiddle; Layout.fillWidth: true
+                                            }
+                                            Text { text: "▾"; color: win.textMuted; font.pixelSize: 12 }
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                            onClicked: { app.setTarget("folder"); app.chooseFolder() }
+                                        }
+                                    }
+
+                                    // Compact Output Format Slider: WUP (Installable) | Homebrew (.wuhb, no otp.bin)
+                                    Rectangle {
+                                        id: fmtSlider
+                                        implicitHeight: 36; implicitWidth: 164; radius: 18
+                                        color: win.inputBg; border.width: 1; border.color: win.borderLight
+                                        Rectangle {
+                                            y: 3
+                                            x: app.outputFormat === "homebrew" ? parent.width / 2 : 3
+                                            width: parent.width / 2 - 3
+                                            height: parent.height - 6
+                                            radius: 15
+                                            color: win.cyan
+                                            Behavior on x { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+                                        }
+                                        RowLayout {
+                                            anchors.fill: parent; anchors.margins: 3; spacing: 0
+                                            Item {
+                                                Layout.fillWidth: true; Layout.fillHeight: true
+                                                Text {
+                                                    anchors.centerIn: parent; text: app.tr.fmt_wup
+                                                    color: app.outputFormat !== "homebrew" ? "#07131A" : win.textMuted
+                                                    font.family: win.fontBody; font.pixelSize: 11; font.weight: Font.Bold
+                                                }
+                                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: app.setOutputFormat("wup") }
+                                            }
+                                            Item {
+                                                Layout.fillWidth: true; Layout.fillHeight: true
+                                                Text {
+                                                    anchors.centerIn: parent; text: app.tr.fmt_homebrew
+                                                    color: app.outputFormat === "homebrew" ? "#07131A" : win.textMuted
+                                                    font.family: win.fontBody; font.pixelSize: 11; font.weight: Font.Bold
+                                                }
+                                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: app.setOutputFormat("homebrew") }
+                                            }
+                                        }
+                                        MouseArea { id: fmtTipMa; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
+                                        ToolTip {
+                                            visible: fmtTipMa.containsMouse
+                                            delay: 280; timeout: 6000
+                                            y: -height - 8
+                                            contentItem: Text {
+                                                text: app.tr.fmt_tip
+                                                color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 12
+                                                wrapMode: Text.WordWrap; width: Math.min(implicitWidth, 290)
+                                            }
+                                            background: Rectangle { radius: 8; color: win.cardColor; border.width: 1; border.color: win.cyan }
+                                        }
+                                    }
+
+                                    // Online Play Switch (MK7, Tri Force Heroes, Smash 3DS, Mario Maker 3DS)
+                                    RowLayout {
+                                        visible: app.isMk7
+                                        spacing: 8
+                                        RedSwitch {
+                                            checked: app.onlinePlayAvailable && app.mk7Online
+                                            switchEnabled: app.onlinePlayAvailable
+                                            onToggled: function(v) { app.setMk7Online(v) }
+                                        }
+                                        ColumnLayout {
+                                            spacing: 0
+                                            Text {
+                                                text: app.tr.online_play_title || "Juego en Línea"
+                                                color: app.onlinePlayAvailable ? win.textPrimary : win.textMuted
+                                                font.pixelSize: 12
+                                                font.weight: Font.DemiBold
+                                            }
+                                            Text {
+                                                text: !app.onlinePlayAvailable
+                                                    ? (app.tr.online_play_experimental || "Modo Experimental · Desactivado temporalmente")
+                                                    : ((app.mk7Online && app.mk7NeedUpdate)
+                                                        ? ("⚠ " + (app.tr.mk7_need_update || "Requiere Actualización v1.2"))
+                                                        : (app.mk7Online ? (app.tr.mk7_ready_hint || "(FC único en menú 3Dii U)") : "Modo Experimental"))
+                                                color: !app.onlinePlayAvailable
+                                                    ? win.textMuted
+                                                    : ((app.mk7Online && app.mk7NeedUpdate) ? "#F59E0B" : (app.mk7Online ? "#34D399" : win.textMuted))
+                                                font.pixelSize: 10
+                                                font.weight: (app.onlinePlayAvailable && app.mk7Online && app.mk7NeedUpdate) ? Font.DemiBold : Font.Normal
+                                            }
+                                        }
+                                    }
+
+                                    Item { Layout.fillWidth: true }
+
+                                    SoftButton {
+                                        visible: app.view === "done" && !app.building
+                                        label: app.tr.btn_open_folder; implicitHeight: 38
+                                        onClicked: app.openFolder()
+                                    }
+                                    ActionPill {
+                                        visible: app.building
+                                        label: app.tr.btn_cancel; dangerOutline: true; implicitHeight: 38
+                                        onClicked: app.cancel()
+                                    }
+                                    SoftButton {
+                                        visible: !app.building && app.editingQueueIndex >= 0
+                                        label: app.tr.btn_cancel_edit
+                                        implicitHeight: 38
+                                        onClicked: app.cancelQueueEdit()
+                                    }
+                                    ActionPill {
+                                        visible: !app.building && app.editingQueueIndex >= 0
+                                        label: app.tr.btn_save_queue_edit
+                                        primary: true
+                                        implicitHeight: 38
+                                        enabledBtn: app.hasGame && !app.mk7NeedUpdate
+                                        onClicked: app.saveQueueEdit()
+                                    }
+                                    SoftButton {
+                                        visible: !app.building && app.editingQueueIndex < 0
+                                        label: app.tr.btn_add_queue
+                                        implicitHeight: 38
+                                        enabledBtn: app.hasGame && !app.mk7NeedUpdate
+                                        onClicked: app.addToQueue()
+                                    }
+                                    ActionPill {
+                                        visible: !app.building && app.editingQueueIndex < 0
+                                        label: app.tr.btn_build_now
+                                        primary: true
+                                        implicitHeight: 40
+                                        implicitWidth: Math.max(152, implicitWidth)
+                                        enabledBtn: app.hasWaitingQueue || (app.hasGame && !app.mk7NeedUpdate)
+                                        onClicked: app.build()
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ==================== RIGHT DOCKED QUEUE PANEL (305 px, EXACT MOCKUP 1) ====================
+                    Rectangle {
+                        Layout.preferredWidth: 305
+                        Layout.minimumWidth: 285
+                        Layout.maximumWidth: 315
+                        Layout.fillHeight: true
+                        radius: 14
+                        color: win.cardColor
+                        border.width: 1
+                        border.color: win.borderColor
+                        clip: true
+
+                        ColumnLayout {
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 12
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Text {
+                                    text: app.tr.queue_title + (app.queueCount > 0 ? " (" + app.queueCount + ")" : "")
+                                    color: win.textPrimary
+                                    font.family: win.fontDisplay
+                                    font.pixelSize: 18
+                                    font.weight: Font.DemiBold
+                                    Layout.fillWidth: true
+                                }
+                                Text {
+                                    visible: app.queueCount > 0 && !app.building
+                                    text: app.tr.btn_clear_queue
+                                    color: win.textMuted; font.family: win.fontBody; font.pixelSize: 11; font.weight: Font.Medium
+                                    MouseArea { anchors.fill: parent; anchors.margins: -4; cursorShape: Qt.PointingHandCursor; onClicked: app.clearQueue() }
+                                }
+                            }
+
+                            Item {
+                                visible: app.queueCount === 0
+                                Layout.fillWidth: true; Layout.fillHeight: true
+                                Text {
+                                    anchors.centerIn: parent; width: parent.width - 16
+                                    text: app.tr.queue_empty
+                                    color: win.textMuted; font.family: win.fontBody; font.pixelSize: 13
+                                    horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                                }
+                            }
+
+                            ListView {
+                                id: queueList
+                                visible: app.queueCount > 0
+                                Layout.fillWidth: true; Layout.fillHeight: true
+                                clip: true; spacing: 10
+                                boundsBehavior: Flickable.StopAtBounds
+                                flickDeceleration: 2400
+                                property real savedY: 0
+                                property bool restoringY: false
+                                onContentYChanged: {
+                                    if (!restoringY && contentHeight > height) {
+                                        savedY = contentY
+                                    }
+                                }
+                                onModelChanged: {
+                                    if (savedY > 0) {
+                                        restoringY = true
+                                        Qt.callLater(function() {
+                                            if (queueList.contentHeight > queueList.height) {
+                                                var maxY = Math.max(0, queueList.contentHeight - queueList.height)
+                                                queueList.contentY = Math.min(queueList.savedY, maxY)
+                                            }
+                                            queueList.restoringY = false
+                                        })
+                                    }
+                                }
+                                ScrollBar.vertical: ScrollBar {
+                                    policy: ScrollBar.AsNeeded
+                                    width: 7
+                                    contentItem: Rectangle {
+                                        implicitWidth: 6; radius: 3
+                                        color: parent.pressed ? win.cyan : (parent.hovered ? win.borderLight : win.borderColor)
+                                    }
+                                }
+                                model: app.queueItems
+                                delegate: Rectangle {
+                                    id: qCard
+                                    width: ListView.view.width - (queueList.contentHeight > queueList.height ? 10 : 0)
+                                    implicitHeight: qc.implicitHeight + 22
+                                    radius: 12
+                                    property bool isEditable: modelData.status === "waiting" && !app.building
+                                    property bool isEditing: !!modelData.editing
+                                    color: isEditing ? win.editingCardBg : (qCardMa.containsMouse && isEditable ? win.cardHoverBg : win.cardInner)
+                                    border.width: isEditing ? 1.5 : 1
+                                    border.color: isEditing ? win.cyan : (modelData.status === "running" ? win.cyanPillBorder : (qCardMa.containsMouse && isEditable ? win.borderLight : win.borderColor))
+
+                                    MouseArea {
+                                        id: qCardMa
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        enabled: qCard.isEditable
+                                        cursorShape: qCard.isEditable ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                        onClicked: app.editQueueItem(index)
+                                    }
+
+                                    RowLayout {
+                                        id: qc
+                                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                                        anchors.margins: 10; spacing: 10
+
+                                        // Game thumbnail (48x48 rounded square)
+                                        Rectangle {
+                                            Layout.preferredWidth: 48
+                                            Layout.preferredHeight: 48
+                                            Layout.alignment: Qt.AlignTop
+                                            radius: 9
+                                            color: win.bgColor
+                                            border.width: 1; border.color: qCard.isEditing ? win.cyan : win.borderLight
+                                            clip: true
+                                            Image {
+                                                anchors.fill: parent
+                                                source: modelData.thumb || modelData.icon || app.newLogoUrl
+                                                fillMode: Image.PreserveAspectCrop
+                                                smooth: true; mipmap: true
+                                            }
+                                        }
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true; spacing: 5
+
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 6
+                                                Text { text: "#" + (index + 1); color: qCard.isEditing ? win.cyanBright : win.textMuted; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold }
+                                                Rectangle {
+                                                    visible: qCard.isEditing
+                                                    implicitHeight: 18; implicitWidth: qEdTxt.implicitWidth + 12; radius: 9
+                                                    color: win.cyanPillBg; border.width: 1; border.color: win.cyan
+                                                    Text { id: qEdTxt; anchors.centerIn: parent; text: app.tr.queue_editing_badge; color: win.cyanBright; font.pixelSize: 10; font.weight: Font.Bold }
+                                                }
+                                                Item { Layout.fillWidth: true }
+                                                RowLayout {
+                                                    visible: modelData.status === "waiting"
+                                                    spacing: 7
+                                                    NavIcon {
+                                                        kind: "edit"; width: 15; height: 15
+                                                        strokeColor: qCard.isEditing ? win.cyanBright : win.textMuted
+                                                        MouseArea { anchors.fill: parent; anchors.margins: -3; cursorShape: Qt.PointingHandCursor; onClicked: app.editQueueItem(index) }
+                                                    }
+                                                    Text {
+                                                        text: "↑"; color: win.textMuted; font.pixelSize: 14
+                                                        MouseArea { anchors.fill: parent; anchors.margins: -3; cursorShape: Qt.PointingHandCursor; onClicked: app.moveQueueItem(index, -1) }
+                                                    }
+                                                    Text {
+                                                        text: "↓"; color: win.textMuted; font.pixelSize: 14
+                                                        MouseArea { anchors.fill: parent; anchors.margins: -3; cursorShape: Qt.PointingHandCursor; onClicked: app.moveQueueItem(index, 1) }
+                                                    }
+                                                    Text {
+                                                        text: "✕"; color: win.redBright; font.pixelSize: 13
+                                                        MouseArea { anchors.fill: parent; anchors.margins: -3; cursorShape: Qt.PointingHandCursor; onClicked: app.removeFromQueue(index) }
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: modelData.name
+                                                color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 14; font.weight: Font.DemiBold
+                                                elide: Text.ElideRight; Layout.fillWidth: true
+                                            }
+
+                                            // Small pills for attached extras (Upd, DLC, Mod, Save, Online)
+                                            Flow {
+                                                visible: modelData.extras && modelData.extras.length > 0
+                                                Layout.fillWidth: true; spacing: 5
+                                                Repeater {
+                                                    model: modelData.extras || []
+                                                    delegate: Rectangle {
+                                                        implicitHeight: 18; implicitWidth: exTxt.implicitWidth + 10; radius: 9
+                                                        color: win.chipBg; border.width: 1; border.color: win.borderLight
+                                                        Text { id: exTxt; anchors.centerIn: parent; text: modelData; color: win.cyanBright; font.family: win.fontBody; font.pixelSize: 10; font.weight: Font.Medium }
+                                                    }
+                                                }
+                                            }
+
+                                            // Thick Cyan -> Red gradient progress bar for running item
+                                            Rectangle {
+                                                visible: modelData.status === "running"
+                                                Layout.fillWidth: true; height: 9; radius: 5; color: win.trackBg; clip: true
+                                                Rectangle {
+                                                    height: parent.height; radius: 5
+                                                    width: parent.width * Math.max(0.05, Math.min(1, modelData.progress))
+                                                    gradient: Gradient {
+                                                        orientation: Gradient.Horizontal
+                                                        GradientStop { position: 0.0; color: win.cyanBright }
+                                                        GradientStop { position: 0.65; color: win.cyan }
+                                                        GradientStop { position: 1.0; color: win.redBright }
+                                                    }
+                                                }
+                                            }
+
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                Text {
+                                                    text: modelData.status === "running"
+                                                        ? ((modelData.stageText || app.tr.queue_running) + " · " + Math.round(modelData.progress * 100) + "%")
+                                                        : (modelData.status === "done" ? "✓ " + app.tr.queue_done
+                                                           : (modelData.status === "failed" ? "✕ " + app.tr.queue_failed : app.tr.queue_waiting))
+                                                    color: modelData.status === "done" ? win.emerald : (modelData.status === "failed" ? win.redBright : (qCard.isEditing ? win.cyanBright : win.textMuted))
+                                                    font.family: win.fontBody; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight
+                                                }
+                                                Rectangle {
+                                                    visible: modelData.status === "running"
+                                                    width: 22; height: 22; radius: 11; color: win.softBtnBg; border.width: 1; border.color: win.borderLight
+                                                    Text { anchors.centerIn: parent; text: "✕"; color: win.textPrimary; font.pixelSize: 10 }
+                                                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: app.cancel() }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Always-expanded Build Log panel cleanly docked below the queue
+                            Rectangle { Layout.fillWidth: true; height: 1; color: win.borderColor }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 3
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+                                    Rectangle {
+                                        width: 7; height: 7; radius: 4
+                                        color: app.building ? win.cyanBright : (app.view === "failed" ? win.redBright : win.emerald)
+                                    }
+                                    Text {
+                                        text: app.tr.btn_show_log
+                                        color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 13; font.weight: Font.DemiBold
+                                        Layout.fillWidth: true; elide: Text.ElideRight
+                                    }
+                                }
+                                Text {
+                                    visible: !logFlick.autoFollow && app.log !== ""
+                                    Layout.fillWidth: true
+                                    text: "⏸ " + app.tr.log_paused_hint
+                                    color: win.cyanBright; font.family: win.fontBody; font.pixelSize: 10; font.weight: Font.Medium
+                                    elide: Text.ElideRight
+                                    MouseArea {
+                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                        onClicked: { logResumeTimer.stop(); logFlick.autoFollow = true; logFlick.scrollToBottom() }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 168
+                                Layout.minimumHeight: 120
+                                radius: 10
+                                color: win.railColor
+                                border.width: 1; border.color: win.borderColor
+
+                                Timer {
+                                    id: logResumeTimer
+                                    interval: 4000
+                                    repeat: false
+                                    onTriggered: {
+                                        logFlick.autoFollow = true
+                                        logFlick.scrollToBottom()
+                                    }
+                                }
+
+                                Flickable {
+                                    id: logFlick
+                                    anchors.fill: parent; anchors.margins: 8
+                                    clip: true
+                                    contentWidth: width - 10
+                                    contentHeight: logEdit.implicitHeight
+                                    boundsBehavior: Flickable.StopAtBounds
+                                    property bool autoFollow: true
+                                    property bool programmaticScroll: false
+
+                                    function scrollToBottom() {
+                                        var maxY = Math.max(0, contentHeight - height)
+                                        programmaticScroll = true
+                                        contentY = maxY
+                                        programmaticScroll = false
+                                    }
+
+                                    onContentHeightChanged: {
+                                        if (autoFollow) Qt.callLater(scrollToBottom)
+                                    }
+                                    onHeightChanged: {
+                                        if (autoFollow) Qt.callLater(scrollToBottom)
+                                    }
+                                    onContentYChanged: {
+                                        if (programmaticScroll) return
+                                        var maxY = Math.max(0, contentHeight - height)
+                                        if (maxY - contentY > 18) {
+                                            autoFollow = false
+                                            logResumeTimer.restart()
+                                        } else {
+                                            autoFollow = true
+                                            logResumeTimer.stop()
+                                        }
+                                    }
+                                    onMovementStarted: {
+                                        var maxY = Math.max(0, contentHeight - height)
+                                        if (maxY - contentY > 18) {
+                                            autoFollow = false
+                                            logResumeTimer.restart()
+                                        }
+                                    }
+
+                                    ScrollBar.vertical: ScrollBar {
+                                        id: logVBar
+                                        policy: ScrollBar.AsNeeded
+                                        width: 7
+                                        contentItem: Rectangle {
+                                            implicitWidth: 6; radius: 3
+                                            color: parent.pressed ? win.cyan : (parent.hovered ? win.borderLight : win.borderColor)
+                                        }
+                                        onPressedChanged: {
+                                            if (pressed) {
+                                                logFlick.autoFollow = false
+                                                logResumeTimer.stop()
+                                            } else {
+                                                var maxY = Math.max(0, logFlick.contentHeight - logFlick.height)
+                                                if (maxY - logFlick.contentY > 18) logResumeTimer.restart()
+                                                else logFlick.autoFollow = true
+                                            }
+                                        }
+                                    }
+
+                                    TextEdit {
+                                        id: logEdit
+                                        width: logFlick.width - 10
+                                        readOnly: true
+                                        selectByMouse: true
+                                        text: app.log || app.tr.log_empty
+                                        color: app.log ? win.textPrimary : win.textMuted
+                                        font.family: win.fontMono; font.pixelSize: 11
+                                        wrapMode: TextEdit.Wrap
+                                        onTextChanged: {
+                                            if (logFlick.autoFollow) Qt.callLater(logFlick.scrollToBottom)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ==================== PAGE 2: RECIENTES (ORIGINAL app.library LOGIC) ====================
+                Loader {
+                    active: win.page === "recent"
+                    visible: active
+                    anchors.fill: parent
+                    sourceComponent: ColumnLayout {
+                        anchors.fill: parent; anchors.margins: 24; spacing: 14
+
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 12
+                            Text {
+                                text: app.tr.recent_games
+                                color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 26; font.weight: Font.Bold
+                                Layout.fillWidth: true
+                            }
+                            Text {
+                                visible: app.library.length > 0
+                                text: app.library.length + " " + app.tr.saved_games_count
+                                color: win.textMuted; font.family: win.fontBody; font.pixelSize: 13
+                            }
+                            ActionPill {
+                                label: app.tr.btn_choose_game; primary: true; implicitHeight: 34
+                                onClicked: { app.chooseGame(); win.page = "build" }
+                            }
+                        }
+
+                        // Empty state
+                        Rectangle {
+                            visible: app.library.length === 0
+                            Layout.fillWidth: true; Layout.fillHeight: true
+                            radius: 14; color: win.cardColor; border.width: 1; border.color: win.borderColor
+                            ColumnLayout {
+                                anchors.centerIn: parent; spacing: 10
+                                NavIcon { Layout.alignment: Qt.AlignHCenter; width: 42; height: 42; kind: "recent"; strokeColor: win.textMuted }
+                                Text {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    text: app.tr.recent_empty_title
+                                    color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 17; font.weight: Font.DemiBold
+                                }
+                                Text {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    text: app.tr.recent_empty_sub
+                                    color: win.textMuted; font.family: win.fontBody; font.pixelSize: 13
+                                }
+                            }
+                        }
+
+                        // Responsive GridView of recent games (newest first)
+                        GridView {
+                            visible: app.library.length > 0
+                            Layout.fillWidth: true; Layout.fillHeight: true
+                            clip: true
+                            cellWidth: 196
+                            cellHeight: 226
+                            model: app.library.slice().reverse()
+                            delegate: Item {
+                                width: GridView.view.cellWidth
+                                height: GridView.view.cellHeight
+                                Rectangle {
+                                    anchors.fill: parent; anchors.margins: 7
+                                    radius: 13
+                                    color: recMa.containsMouse ? win.cardHoverBg : win.cardColor
+                                    border.width: modelData.current ? 1.6 : 1
+                                    border.color: modelData.current ? win.cyan : (recMa.containsMouse ? win.borderLight : win.borderColor)
+
+                                    MouseArea {
+                                        id: recMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        onClicked: { app.openRecent(modelData.path); win.page = "build" }
+                                    }
+
+                                    ColumnLayout {
+                                        anchors.fill: parent; anchors.margins: 10; spacing: 8
+                                        Rectangle {
+                                            Layout.fillWidth: true; Layout.fillHeight: true
+                                            radius: 10; color: win.cardInner; border.width: 1; border.color: win.borderColor; clip: true
+                                            Image {
+                                                anchors.fill: parent
+                                                source: modelData.cover || modelData.icon || app.newLogoUrl
+                                                fillMode: Image.PreserveAspectCrop; smooth: true; mipmap: true
+                                            }
+                                            // Current active game pill
+                                            Rectangle {
+                                                visible: !!modelData.current
+                                                anchors.left: parent.left; anchors.top: parent.top; anchors.margins: 6
+                                                implicitHeight: 20; implicitWidth: curTxt.implicitWidth + 12; radius: 10
+                                                color: win.cyan
+                                                Text {
+                                                    id: curTxt; anchors.centerIn: parent
+                                                    text: app.tr.recent_open
+                                                    color: "#07131A"; font.family: win.fontBody; font.pixelSize: 10; font.weight: Font.Bold
+                                                }
+                                            }
+                                            // Forget button on hover
+                                            Rectangle {
+                                                visible: recMa.containsMouse || fgMa.containsMouse
+                                                anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 6
+                                                width: 24; height: 24; radius: 12
+                                                color: Qt.rgba(0, 0, 0, 0.72); border.width: 1; border.color: win.borderLight
+                                                Text { anchors.centerIn: parent; text: "✕"; color: "#FFFFFF"; font.pixelSize: 11; font.weight: Font.Bold }
+                                                MouseArea {
+                                                    id: fgMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                    onClicked: app.forgetGame(modelData.path)
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: modelData.name || ""
+                                            color: modelData.current ? win.cyanBright : win.textPrimary
+                                            font.family: win.fontDisplay; font.pixelSize: 13; font.weight: Font.DemiBold
+                                            elide: Text.ElideRight; maximumLineCount: 2; wrapMode: Text.WordWrap
+                                            Layout.fillWidth: true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ==================== PAGE 3: AJUSTES (EXACT MOCKUP 2) ====================
+                Loader {
+                    active: win.page === "settings"
+                    visible: active
+                    anchors.fill: parent
+                    sourceComponent: ScrollView {
+                        clip: true; contentWidth: availableWidth
+                        ColumnLayout {
+                            width: parent.width; spacing: 16
+                            Text {
+                                Layout.leftMargin: 28; Layout.topMargin: 20
+                                text: app.tr.settings_title
+                                color: win.textPrimary; font.pixelSize: 28; font.weight: Font.Bold
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true; Layout.leftMargin: 28; Layout.rightMargin: 28
+                                spacing: 18
+
+                                // LEFT COLUMN (3 CARDS)
+                                ColumnLayout {
+                                    Layout.fillWidth: true; Layout.preferredWidth: 50; Layout.alignment: Qt.AlignTop
+                                    spacing: 16
+
+                                    // Card 1: Idioma y Tema
+                                    Rectangle {
+                                        Layout.fillWidth: true; implicitHeight: st1.implicitHeight + 32
+                                        radius: 14; color: win.cardColor; border.width: 1; border.color: win.borderColor
+                                        ColumnLayout {
+                                            id: st1; anchors.fill: parent; anchors.margins: 16; spacing: 12
+                                            Text { text: app.tr.card_lang_theme; color: win.textPrimary; font.pixelSize: 16; font.weight: Font.Bold }
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 12
+                                                Text { text: app.tr.lbl_language; color: win.textMuted; font.family: win.fontBody; font.pixelSize: 13; Layout.preferredWidth: 110 }
+                                                ColumnLayout {
+                                                    Layout.fillWidth: true; spacing: 4
+                                                    Rectangle {
+                                                        id: langCombo
+                                                        Layout.fillWidth: true; implicitHeight: 36; radius: 8
+                                                        color: langMa.containsMouse || langPopup.opened ? win.pillHoverBg : win.inputBg
+                                                        border.width: 1; border.color: langPopup.opened ? win.cyan : win.borderLight
+                                                        RowLayout {
+                                                            anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12
+                                                            Text {
+                                                                text: app.uiLangPref === "auto"
+                                                                    ? (app.tr.lang_auto + " — " + win.langNative(app.uiLang))
+                                                                    : win.langNative(app.uiLangPref)
+                                                                color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 13; Layout.fillWidth: true; elide: Text.ElideRight
+                                                            }
+                                                            Text { text: langPopup.opened ? "▴" : "▾"; color: win.textMuted; font.pixelSize: 13 }
+                                                        }
+                                                        MouseArea {
+                                                            id: langMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                            onClicked: langPopup.opened ? langPopup.close() : langPopup.open()
+                                                        }
+                                                        Popup {
+                                                            id: langPopup
+                                                            y: langCombo.height + 4
+                                                            width: langCombo.width
+                                                            padding: 5
+                                                            closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+                                                            background: Rectangle {
+                                                                radius: 10
+                                                                color: win.cardColor
+                                                                border.width: 1; border.color: win.borderLight
+                                                            }
+                                                            contentItem: ColumnLayout {
+                                                                spacing: 3
+                                                                // Auto (System)
+                                                                Rectangle {
+                                                                    id: setAutoOpt
+                                                                    Layout.fillWidth: true; implicitHeight: 32; radius: 7
+                                                                    property bool sel: app.uiLangPref === "auto"
+                                                                    color: setAutoOpt.sel ? win.pillActiveBg : (optAutoMa.containsMouse ? win.pillHoverBg : "transparent")
+                                                                    RowLayout {
+                                                                        anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; spacing: 8
+                                                                        Text {
+                                                                            text: "OS"
+                                                                            color: setAutoOpt.sel ? win.cyanBright : win.textMuted
+                                                                            font.family: win.fontMono; font.pixelSize: 11; font.weight: Font.Bold
+                                                                            Layout.preferredWidth: 26
+                                                                        }
+                                                                        Text {
+                                                                            text: app.tr.lang_auto + " (" + win.langNative(app.uiLang) + ")"
+                                                                            color: setAutoOpt.sel ? win.cyanBright : win.textPrimary
+                                                                            font.family: win.fontBody; font.pixelSize: 13
+                                                                            font.weight: setAutoOpt.sel ? Font.DemiBold : Font.Normal
+                                                                            Layout.fillWidth: true; elide: Text.ElideRight
+                                                                        }
+                                                                        Text { visible: setAutoOpt.sel; text: "✓"; color: win.cyanBright; font.pixelSize: 13; font.weight: Font.Bold }
+                                                                    }
+                                                                    MouseArea {
+                                                                        id: optAutoMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                                        onClicked: { app.setUiLanguage("auto"); langPopup.close() }
+                                                                    }
+                                                                }
+                                                                Rectangle { Layout.fillWidth: true; height: 1; color: win.borderColor }
+                                                                Repeater {
+                                                                    model: app.languages
+                                                                    delegate: Rectangle {
+                                                                        id: setLangOpt
+                                                                        Layout.fillWidth: true; implicitHeight: 30; radius: 7
+                                                                        property bool sel: app.uiLangPref === modelData.code
+                                                                        color: setLangOpt.sel ? win.pillActiveBg : (optMa.containsMouse ? win.pillHoverBg : "transparent")
+                                                                        RowLayout {
+                                                                            anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; spacing: 8
+                                                                            Text {
+                                                                                text: modelData.short
+                                                                                color: setLangOpt.sel ? win.cyanBright : win.textMuted
+                                                                                font.family: win.fontMono; font.pixelSize: 11; font.weight: Font.Bold
+                                                                                Layout.preferredWidth: 26
+                                                                            }
+                                                                            Text {
+                                                                                text: modelData.native
+                                                                                color: setLangOpt.sel ? win.cyanBright : win.textPrimary
+                                                                                font.family: win.fontBody; font.pixelSize: 13
+                                                                                font.weight: setLangOpt.sel ? Font.DemiBold : Font.Normal
+                                                                                Layout.fillWidth: true
+                                                                            }
+                                                                            Text {
+                                                                                visible: setLangOpt.sel; text: "✓"
+                                                                                color: win.cyanBright; font.pixelSize: 13; font.weight: Font.Bold
+                                                                            }
+                                                                        }
+                                                                        MouseArea {
+                                                                            id: optMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                                            onClicked: { app.setUiLanguage(modelData.code); langPopup.close() }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 12
+                                                Text { text: app.tr.lbl_theme; color: win.textMuted; font.pixelSize: 13; Layout.preferredWidth: 110 }
+                                                Rectangle {
+                                                    Layout.fillWidth: true; implicitHeight: 34; radius: 8
+                                                    color: win.inputBg; border.width: 1; border.color: win.borderLight
+                                                    RowLayout {
+                                                        anchors.fill: parent; anchors.margins: 3; spacing: 3
+                                                        Repeater {
+                                                            model: [
+                                                                { k: "dark",   l: app.tr.theme_dark },
+                                                                { k: "light",  l: app.tr.theme_light },
+                                                                { k: "system", l: app.tr.theme_system }
+                                                            ]
+                                                            delegate: Rectangle {
+                                                                Layout.fillWidth: true; Layout.fillHeight: true; radius: 6
+                                                                color: app.themeMode === modelData.k ? win.cyan : "transparent"
+                                                                Text {
+                                                                    anchors.centerIn: parent; text: modelData.l
+                                                                    color: app.themeMode === modelData.k ? "#07131A" : win.textPrimary
+                                                                    font.pixelSize: 12; font.weight: app.themeMode === modelData.k ? Font.Bold : Font.Medium
+                                                                }
+                                                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: app.setThemeMode(modelData.k) }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Card 2: Salida y Consola Wii U
+                                    Rectangle {
+                                        Layout.fillWidth: true; implicitHeight: st2.implicitHeight + 32
+                                        radius: 14; color: win.cardColor; border.width: 1; border.color: win.borderColor
+                                        ColumnLayout {
+                                            id: st2; anchors.fill: parent; anchors.margins: 16; spacing: 12
+                                            Text { text: app.tr.card_output; color: win.textPrimary; font.pixelSize: 16; font.weight: Font.Bold }
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 10
+                                                Text { text: app.tr.lbl_output_folder; color: win.textMuted; font.pixelSize: 12; Layout.preferredWidth: 145 }
+                                                Rectangle {
+                                                    Layout.fillWidth: true; implicitHeight: 32; radius: 7
+                                                    color: win.inputBg; border.width: 1; border.color: win.borderColor
+                                                    Text { anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; verticalAlignment: Text.AlignVCenter; text: app.destText || "-"; color: win.textPrimary; font.pixelSize: 12; elide: Text.ElideMiddle }
+                                                }
+                                                SoftButton { label: app.tr.btn_change; onClicked: { app.setTarget("folder"); app.chooseFolder() } }
+                                            }
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 10
+                                                Text { text: app.tr.lbl_games_dir; color: win.textMuted; font.pixelSize: 12; Layout.preferredWidth: 145; wrapMode: Text.WordWrap }
+                                                Rectangle {
+                                                    Layout.fillWidth: true; implicitHeight: 32; radius: 7
+                                                    color: win.inputBg; border.width: 1; border.color: win.borderColor
+                                                    Text {
+                                                        anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10
+                                                        verticalAlignment: Text.AlignVCenter
+                                                        text: app.gamesDir || app.tr.games_dir_unset
+                                                        color: app.gamesDir ? win.textPrimary : win.textMuted
+                                                        font.pixelSize: 12; elide: Text.ElideMiddle
+                                                    }
+                                                }
+                                                SoftButton { label: app.tr.btn_change; onClicked: app.chooseGamesDirectoryFromSettings() }
+                                                SoftButton { visible: app.gamesDir !== ""; label: app.tr.btn_remove; onClicked: app.clearGamesDirectory() }
+                                            }
+                                            Rectangle {
+                                                Layout.fillWidth: true; implicitHeight: 36; radius: 9
+                                                opacity: !app.building ? 1.0 : 0.45
+                                                color: clrMa.containsMouse ? win.dangerBtnHover : win.dangerBtnBg
+                                                border.width: 1; border.color: win.dangerBorder
+                                                RowLayout {
+                                                    anchors.centerIn: parent; spacing: 8
+                                                    NavIcon { kind: "trash"; width: 16; height: 16; strokeColor: win.dangerText }
+                                                    Text {
+                                                        text: app.tr.btn_clear_cache + " (" + app.cacheSizeText + ")"
+                                                        color: win.dangerText; font.family: win.fontBody; font.pixelSize: 13; font.weight: Font.Medium
+                                                    }
+                                                }
+                                                MouseArea {
+                                                    id: clrMa; anchors.fill: parent; hoverEnabled: true; enabled: !app.building
+                                                    cursorShape: Qt.PointingHandCursor; onClicked: app.clearCache()
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Card 3: Arte y Sonido por defecto
+                                    Rectangle {
+                                        Layout.fillWidth: true; implicitHeight: st3.implicitHeight + 32
+                                        radius: 14; color: win.cardColor; border.width: 1; border.color: win.borderColor
+                                        ColumnLayout {
+                                            id: st3; anchors.fill: parent; anchors.margins: 16; spacing: 12
+                                            Text { text: app.tr.card_art_sound; color: win.textPrimary; font.pixelSize: 16; font.weight: Font.Bold }
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 10
+                                                Text { text: app.tr.lbl_sgdb; color: win.textMuted; font.pixelSize: 12; Layout.preferredWidth: 145 }
+                                                Rectangle {
+                                                    Layout.fillWidth: true; implicitHeight: 32; radius: 7
+                                                    color: win.inputBg; border.width: 1; border.color: win.borderColor
+                                                    Text { anchors.fill: parent; anchors.leftMargin: 10; verticalAlignment: Text.AlignVCenter; text: app.artKeySet ? "sgdb_••••••••••••••" : app.tr.sgdb_unset; color: win.textPrimary; font.pixelSize: 12 }
+                                                }
+                                                SoftButton { label: app.tr.btn_configure; onClicked: app.setArtKey() }
+                                            }
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 10
+                                                Text { text: app.tr.lbl_boot_sound; color: win.textMuted; font.pixelSize: 12; Layout.preferredWidth: 145; wrapMode: Text.WordWrap }
+                                                Rectangle {
+                                                    Layout.fillWidth: true; implicitHeight: 32; radius: 7
+                                                    color: win.inputBg; border.width: 1; border.color: win.borderColor
+                                                    Text { anchors.fill: parent; anchors.leftMargin: 10; verticalAlignment: Text.AlignVCenter; text: app.soundCustom ? app.tr.sound_custom : app.tr.sound_default; color: win.textPrimary; font.pixelSize: 12 }
+                                                }
+                                                SoftButton { label: app.tr.btn_change; onClicked: app.chooseSound() }
+                                            }
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 10
+                                                Text { text: app.tr.lbl_art_style; color: win.textMuted; font.pixelSize: 12; Layout.preferredWidth: 145 }
+                                                Rectangle {
+                                                    Layout.fillWidth: true; implicitHeight: 34; radius: 8
+                                                    color: win.inputBg; border.width: 1; border.color: win.borderLight
+                                                    RowLayout {
+                                                        anchors.fill: parent; anchors.margins: 3; spacing: 3
+                                                        Rectangle {
+                                                            Layout.fillWidth: true; Layout.fillHeight: true; radius: 6
+                                                            color: app.artStyle === "console" ? win.cyan : "transparent"
+                                                            Text { anchors.centerIn: parent; text: app.tr.art_console; color: app.artStyle === "console" ? "#07131A" : win.textPrimary; font.pixelSize: 12; font.weight: Font.Bold }
+                                                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: app.setArtStyle("console") }
+                                                        }
+                                                        Rectangle {
+                                                            Layout.fillWidth: true; Layout.fillHeight: true; radius: 6
+                                                            color: app.artStyle === "picture" ? win.cyan : "transparent"
+                                                            Text { anchors.centerIn: parent; text: app.tr.art_banner; color: app.artStyle === "picture" ? "#07131A" : win.textPrimary; font.pixelSize: 12; font.weight: Font.Bold }
+                                                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: app.setArtStyle("picture") }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // RIGHT COLUMN (3 CARDS)
+                                ColumnLayout {
+                                    Layout.fillWidth: true; Layout.preferredWidth: 50; Layout.alignment: Qt.AlignTop
+                                    spacing: 16
+
+                                    // Card 4: Archivos y Llaves (3DS / Wii U)
+                                    Rectangle {
+                                        Layout.fillWidth: true; implicitHeight: st4.implicitHeight + 32
+                                        radius: 14; color: win.cardColor; border.width: 1; border.color: win.borderColor
+                                        ColumnLayout {
+                                            id: st4; anchors.fill: parent; anchors.margins: 16; spacing: 10
+                                            Text { text: app.tr.card_files; color: win.textPrimary; font.pixelSize: 16; font.weight: Font.Bold }
+
+                                            Repeater {
+                                                model: [
+                                                    { label: "boot9.bin",           ok: app.boot9Ok,  kind: "keys",   fn: "keys" },
+                                                    { label: "seeddb.bin",          ok: app.seeddbOk, kind: "keys",   fn: "keys" },
+                                                    { label: app.tr.file_otp,       ok: app.otpOk,    kind: "otp",    fn: "otp" },
+                                                    { label: app.tr.file_sys,       ok: app.sysOk,    kind: "system", fn: "sys" }
+                                                ]
+                                                delegate: ColumnLayout {
+                                                    Layout.fillWidth: true; spacing: 10
+                                                    Rectangle { visible: index > 0; Layout.fillWidth: true; height: 1; color: win.borderColor }
+                                                    RowLayout {
+                                                        Layout.fillWidth: true; spacing: 10
+                                                        Text { text: modelData.label; color: win.textPrimary; font.pixelSize: 13; Layout.fillWidth: true }
+                                                        Rectangle {
+                                                            implicitHeight: 26; implicitWidth: fRow.implicitWidth + 18; radius: 13
+                                                            color: modelData.ok ? win.emeraldFill : win.dangerBg
+                                                            border.width: 1; border.color: modelData.ok ? win.emeraldBorder : win.dangerBorder
+                                                            RowLayout {
+                                                                id: fRow; anchors.centerIn: parent; spacing: 6
+                                                                Rectangle { width: 7; height: 7; radius: 4; color: modelData.ok ? win.emerald : win.redBright }
+                                                                Text {
+                                                                    text: modelData.ok ? app.tr.file_found : app.tr.file_missing
+                                                                    color: modelData.ok ? win.emeraldBadgeTxt : win.redBright; font.family: win.fontBody; font.pixelSize: 11; font.weight: Font.Medium
+                                                                }
+                                                            }
+                                                        }
+                                                        SoftButton {
+                                                            label: app.tr.btn_change; implicitHeight: 28
+                                                            onClicked: modelData.fn === "keys" ? app.chooseKeys() : (modelData.fn === "otp" ? app.chooseOtp() : app.chooseSystem())
+                                                        }
+                                                        Text {
+                                                            text: app.tr.btn_info; color: win.cyanBright; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold
+                                                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: app.explain(modelData.kind) }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Card 5: Rendimiento del Compilador (Dedicated CPU card)
+                                    Rectangle {
+                                        Layout.fillWidth: true; implicitHeight: stPerf.implicitHeight + 32
+                                        radius: 14; color: win.cardColor; border.width: 1; border.color: win.borderColor
+                                        ColumnLayout {
+                                            id: stPerf; anchors.fill: parent; anchors.margins: 16; spacing: 12
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 10
+                                                Text {
+                                                    text: app.tr.card_perf
+                                                    color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 16; font.weight: Font.Bold
+                                                    Layout.fillWidth: true
+                                                }
+                                                Rectangle {
+                                                    implicitHeight: 26; implicitWidth: perfBadgeRow.implicitWidth + 18; radius: 13
+                                                    color: win.cyanPillBg; border.width: 1; border.color: win.cyanPillBorder
+                                                    RowLayout {
+                                                        id: perfBadgeRow; anchors.centerIn: parent; spacing: 6
+                                                        Rectangle { width: 7; height: 7; radius: 4; color: win.cyan }
+                                                        Text {
+                                                            text: app.perfJobs + " / " + app.perfMaxJobs + " " + app.tr.perf_threads_unit
+                                                            color: win.cyanBright; font.family: win.fontBody; font.pixelSize: 11; font.weight: Font.DemiBold
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Rectangle {
+                                                Layout.fillWidth: true; implicitHeight: 36; radius: 8
+                                                color: win.inputBg; border.width: 1; border.color: win.borderLight
+                                                RowLayout {
+                                                    anchors.fill: parent; anchors.margins: 3; spacing: 3
+                                                    Rectangle {
+                                                        Layout.fillWidth: true; Layout.fillHeight: true; radius: 6
+                                                        color: app.perfMode === "conservative" ? win.cyan : "transparent"
+                                                        Text { anchors.centerIn: parent; text: app.tr.perf_conservative; color: app.perfMode === "conservative" ? "#07131A" : win.textPrimary; font.pixelSize: 12; font.weight: Font.Bold }
+                                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: app.setPerfMode("conservative") }
+                                                    }
+                                                    Rectangle {
+                                                        Layout.fillWidth: true; Layout.fillHeight: true; radius: 6
+                                                        color: app.perfMode === "balanced" ? win.cyan : "transparent"
+                                                        Text { anchors.centerIn: parent; text: app.tr.perf_balanced; color: app.perfMode === "balanced" ? "#07131A" : win.textPrimary; font.pixelSize: 12; font.weight: Font.Bold }
+                                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: app.setPerfMode("balanced") }
+                                                    }
+                                                    Rectangle {
+                                                        Layout.fillWidth: true; Layout.fillHeight: true; radius: 6
+                                                        color: app.perfMode === "max" ? win.cyan : "transparent"
+                                                        Text { anchors.centerIn: parent; text: app.tr.perf_max; color: app.perfMode === "max" ? "#07131A" : win.textPrimary; font.pixelSize: 12; font.weight: Font.Bold }
+                                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: app.setPerfMode("max") }
+                                                    }
+                                                }
+                                            }
+                                            Text {
+                                                text: app.tr.perf_desc
+                                                color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                            }
+                                        }
+                                    }
+
+                                    // Card 6: Actualizaciones (Styled with top gradient accent, icon badge & status pill)
+                                    Rectangle {
+                                        Layout.fillWidth: true; implicitHeight: st5.implicitHeight + 34
+                                        radius: 14; color: win.cardColor; border.width: 1; border.color: win.borderColor
+                                        clip: true
+                                        Rectangle {
+                                            anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right
+                                            height: 3
+                                            gradient: Gradient {
+                                                orientation: Gradient.Horizontal
+                                                GradientStop { position: 0.0; color: win.cyan }
+                                                GradientStop { position: 1.0; color: win.redBright }
+                                            }
+                                        }
+                                        ColumnLayout {
+                                            id: st5; anchors.fill: parent; anchors.margins: 18; spacing: 14
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 12
+                                                Rectangle {
+                                                    width: 42; height: 42; radius: 11
+                                                    color: win.cyanPillBg; border.width: 1; border.color: win.cyanPillBorder
+                                                    NavIcon { anchors.centerIn: parent; width: 22; height: 22; kind: "refresh"; strokeColor: win.cyanBright }
+                                                }
+                                                ColumnLayout {
+                                                    Layout.fillWidth: true; spacing: 2
+                                                    Text {
+                                                        text: app.tr.card_updates
+                                                        color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 16; font.weight: Font.Bold
+                                                    }
+                                                    Text {
+                                                        text: "3Dii-U Builder " + (app.version.indexOf("MOD") >= 0 ? "v" + app.version : "MOD v" + app.version)
+                                                        color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12
+                                                    }
+                                                }
+                                                Rectangle {
+                                                    implicitHeight: 26; implicitWidth: upRow.implicitWidth + 18; radius: 13
+                                                    color: app.updateState === "available" ? win.cyanPillBg : win.emeraldFill
+                                                    border.width: 1; border.color: app.updateState === "available" ? win.cyan : win.emeraldBorder
+                                                    RowLayout {
+                                                        id: upRow; anchors.centerIn: parent; spacing: 6
+                                                        Rectangle { width: 7; height: 7; radius: 4; color: app.updateState === "available" ? win.cyan : win.emerald }
+                                                        Text {
+                                                            text: app.updateState === "available" ? app.tr.upd_new
+                                                                : (app.updateState === "checking" ? app.tr.upd_checking : app.tr.upd_latest)
+                                                            color: app.updateState === "available" ? win.cyanBright : win.emeraldBadgeTxt
+                                                            font.family: win.fontBody; font.pixelSize: 11; font.weight: Font.DemiBold
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Text {
+                                                text: app.updateMessage !== "" ? app.updateMessage : app.tr.upd_desc
+                                                color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                            }
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 10
+                                                ActionPill {
+                                                    label: app.updateState === "available" ? app.tr.btn_install_update : app.tr.btn_check_updates
+                                                    primary: true; implicitHeight: 36
+                                                    onClicked: app.updateState === "available" ? app.startUpdate() : app.checkUpdate()
+                                                }
+                                                Item { Layout.fillWidth: true }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Item { height: 20 }
+                        }
+                    }
+                }
+
+                // ==================== PAGE 4: COMPATIBILIDAD ====================
+                Loader {
+                    active: win.page === "compat"
+                    visible: active
+                    anchors.fill: parent
+                    sourceComponent: ColumnLayout {
+                        id: compatRoot
+                        anchors.fill: parent; anchors.margins: 24; spacing: 14
+
+                        Component.onCompleted: app.setCompatFilter(win.compatTab, win.compatSearch)
+
+                        Timer {
+                            id: compatSearchTimer
+                            interval: 150
+                            repeat: false
+                            onTriggered: {
+                                app.setCompatFilter(win.compatTab, win.compatSearch)
+                                compatList.contentY = 0
+                            }
+                        }
+
+                        function selectTab(t) {
+                            win.compatTab = t
+                            compatSearchTimer.stop()
+                            app.setCompatFilter(t, win.compatSearch)
+                            compatList.contentY = 0
+                        }
+
+                        function statusLabel(st) {
+                            if (st === "Complete") return app.tr.compat_status_complete
+                            if (st === "Limited") return app.tr.compat_status_limited
+                            return app.tr.compat_status_plays
+                        }
+
+                        // Header
+                        ColumnLayout {
+                            Layout.fillWidth: true; spacing: 2
+                            Text {
+                                text: app.tr.compat_title
+                                color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 26; font.weight: Font.Bold
+                            }
+                            Text {
+                                text: app.tr.compat_sub
+                                color: win.textMuted; font.family: win.fontBody; font.pixelSize: 13
+                            }
+                        }
+
+                        // 3 Summary Stat Cards (interactive quick filters)
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 12
+                            // Stat 1: Wii U Verified
+                            Rectangle {
+                                Layout.fillWidth: true; Layout.preferredWidth: 1; implicitHeight: 68; radius: 12
+                                color: win.compatTab === "wiiu" ? win.pillActiveBg : win.cardColor
+                                border.width: win.compatTab === "wiiu" ? 1.5 : 1
+                                border.color: win.compatTab === "wiiu" ? win.cyan : win.borderColor
+                                RowLayout {
+                                    anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 16; spacing: 12
+                                    Rectangle { width: 10; height: 10; radius: 5; color: win.cyan }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true; spacing: 1
+                                        Text { text: app.compatWiiuCount; color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 22; font.weight: Font.Bold }
+                                        Text { text: app.tr.compat_stat_wiiu; color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true }
+                                    }
+                                }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: compatRoot.selectTab("wiiu") }
+                            }
+                            // Stat 2: Cemu Tested
+                            Rectangle {
+                                Layout.fillWidth: true; Layout.preferredWidth: 1; implicitHeight: 68; radius: 12
+                                color: win.compatTab === "cemu" ? win.pillActiveBg : win.cardColor
+                                border.width: win.compatTab === "cemu" ? 1.5 : 1
+                                border.color: win.compatTab === "cemu" ? win.cyan : win.borderColor
+                                RowLayout {
+                                    anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 16; spacing: 12
+                                    Rectangle { width: 10; height: 10; radius: 5; color: win.emerald }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true; spacing: 1
+                                        Text { text: app.compatCemuCount; color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 22; font.weight: Font.Bold }
+                                        Text { text: app.tr.compat_stat_cemu; color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true }
+                                    }
+                                }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: compatRoot.selectTab("cemu") }
+                            }
+                            // Stat 3: Limited / 3DS Catalog
+                            Rectangle {
+                                Layout.fillWidth: true; Layout.preferredWidth: 1; implicitHeight: 68; radius: 12
+                                color: win.compatTab === "limited" ? win.pillActiveBg : win.cardColor
+                                border.width: win.compatTab === "limited" ? 1.5 : 1
+                                border.color: win.compatTab === "limited" ? "#F59E0B" : win.borderColor
+                                RowLayout {
+                                    anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 16; spacing: 12
+                                    Rectangle { width: 10; height: 10; radius: 5; color: "#F59E0B" }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true; spacing: 1
+                                        Text { text: app.compatLimitedCount; color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 22; font.weight: Font.Bold }
+                                        Text { text: app.tr.compat_stat_limited; color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true }
+                                    }
+                                }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: compatRoot.selectTab("limited") }
+                            }
+                        }
+
+                        // Filter & Search bar
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 8
+                            TextField {
+                                Layout.fillWidth: true; implicitHeight: 36
+                                placeholderText: app.tr.compat_search
+                                text: win.compatSearch
+                                onTextChanged: {
+                                    win.compatSearch = text
+                                    compatSearchTimer.restart()
+                                }
+                                color: win.textPrimary; placeholderTextColor: win.textMuted
+                                font.family: win.fontBody; font.pixelSize: 13
+                                background: Rectangle { radius: 9; color: win.cardColor; border.width: 1; border.color: parent.activeFocus ? win.cyan : win.borderLight }
+                            }
+                            ActionPill { implicitHeight: 34; label: app.tr.compat_wiiu + " (" + app.compatWiiuCount + ")"; active: win.compatTab === "wiiu"; onClicked: compatRoot.selectTab("wiiu") }
+                            ActionPill { implicitHeight: 34; label: app.tr.compat_cemu + " (" + app.compatCemuCount + ")"; active: win.compatTab === "cemu"; onClicked: compatRoot.selectTab("cemu") }
+                            ActionPill { implicitHeight: 34; label: app.tr.compat_status_limited + " (" + app.compatLimitedCount + ")"; active: win.compatTab === "limited"; onClicked: compatRoot.selectTab("limited") }
+                            ActionPill { implicitHeight: 34; label: app.tr.compat_all + " (" + app.compatTotalCount + ")"; active: win.compatTab === "all"; onClicked: compatRoot.selectTab("all") }
+                        }
+
+                        // Results list (paginated & virtualized in Python for zero lag)
+                        Rectangle {
+                            Layout.fillWidth: true; Layout.fillHeight: true
+                            radius: 14; color: win.railColor; border.width: 1; border.color: win.borderColor
+                            clip: true
+
+                            Text {
+                                visible: app.compatMatchCount === 0
+                                anchors.centerIn: parent; width: parent.width - 48
+                                text: app.tr.compat_no_results
+                                color: win.textMuted; font.family: win.fontBody; font.pixelSize: 13
+                                horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                            }
+
+                            ListView {
+                                id: compatList
+                                anchors.fill: parent; anchors.margins: 10
+                                spacing: 8; clip: true
+                                cacheBuffer: 200
+                                boundsBehavior: Flickable.StopAtBounds
+                                model: app.compatItems
+                                ScrollBar.vertical: ScrollBar {
+                                    policy: ScrollBar.AsNeeded; width: 7
+                                    contentItem: Rectangle {
+                                        implicitWidth: 6; radius: 3
+                                        color: parent.pressed ? win.cyan : (parent.hovered ? win.borderLight : win.borderColor)
+                                    }
+                                }
+                                footer: Item {
+                                    width: compatList.width
+                                    height: app.compatHasMore ? 52 : 0
+                                    visible: app.compatHasMore
+                                    ActionPill {
+                                        anchors.centerIn: parent
+                                        implicitHeight: 34
+                                        label: app.tr.btn_load_more + " (" + app.compatItems.length + " / " + app.compatMatchCount + ")"
+                                        onClicked: {
+                                            var keepY = compatList.contentY
+                                            app.loadMoreCompat()
+                                            Qt.callLater(function() { compatList.contentY = keepY })
+                                        }
+                                    }
+                                }
+                                delegate: Rectangle {
+                                    id: cCard
+                                    width: compatList.width - (compatList.contentHeight > compatList.height ? 12 : 0)
+                                    implicitHeight: cg.implicitHeight + 22
+                                    radius: 11
+                                    color: win.cardColor; border.width: 1; border.color: win.borderColor
+                                    clip: true
+                                    property bool isLimited: modelData.status === "Limited"
+                                    property bool isWiiU: modelData.platform === "wiiu"
+
+                                    // Left accent bar
+                                    Rectangle {
+                                        anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+                                        width: 4
+                                        color: cCard.isLimited ? "#F59E0B" : (cCard.isWiiU ? win.emerald : win.cyan)
+                                    }
+
+                                    RowLayout {
+                                        id: cg
+                                        anchors.fill: parent; anchors.leftMargin: 14; anchors.rightMargin: 14; anchors.topMargin: 10; anchors.bottomMargin: 10
+                                        spacing: 12
+
+                                        // Game Cover Thumbnail (48x48 rounded square, async GameTDB / local cache with region fallback)
+                                        Rectangle {
+                                            Layout.preferredWidth: 48; Layout.preferredHeight: 48
+                                            Layout.alignment: Qt.AlignTop
+                                            radius: 8; color: win.bgColor; border.width: 1; border.color: win.borderLight; clip: true
+                                            Image {
+                                                id: cThumb
+                                                anchors.fill: parent
+                                                property bool triedFallback: false
+                                                source: modelData.thumb || app.newLogoUrl
+                                                asynchronous: true; cache: true
+                                                sourceSize.width: 64; sourceSize.height: 64
+                                                fillMode: Image.PreserveAspectCrop; smooth: true
+                                                onStatusChanged: {
+                                                    if (status === Image.Error) {
+                                                        if (!triedFallback && modelData.thumbFallback && source !== modelData.thumbFallback) {
+                                                            triedFallback = true
+                                                            source = modelData.thumbFallback
+                                                        } else if (source !== app.newLogoUrl) {
+                                                            source = app.newLogoUrl
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true; spacing: 5
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 8
+                                                Text {
+                                                    text: modelData.name || ""
+                                                    color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 14; font.weight: Font.Bold
+                                                    elide: Text.ElideRight; Layout.fillWidth: true
+                                                }
+                                                // Optional edition pill
+                                                Rectangle {
+                                                    visible: (modelData.edition || "") !== ""
+                                                    implicitHeight: 20; implicitWidth: edLabel.implicitWidth + 12; radius: 10
+                                                    color: win.inputBg; border.width: 1; border.color: win.borderLight
+                                                    Text { id: edLabel; anchors.centerIn: parent; text: modelData.edition || ""; color: win.textMuted; font.family: win.fontBody; font.pixelSize: 10; font.weight: Font.Medium }
+                                                }
+                                                // 3DS Program ID or GameTDB code
+                                                Rectangle {
+                                                    visible: (modelData.id || "") !== ""
+                                                    implicitHeight: 20; implicitWidth: pidLabel.implicitWidth + 12; radius: 10
+                                                    color: win.cardInner; border.width: 1; border.color: win.borderColor
+                                                    Text { id: pidLabel; anchors.centerIn: parent; text: modelData.id || ""; color: win.textMuted; font.family: win.fontMono; font.pixelSize: 10 }
+                                                }
+                                                // Platform pill
+                                                Rectangle {
+                                                    implicitHeight: 22; implicitWidth: platLabel.implicitWidth + 14; radius: 11
+                                                    color: cCard.isWiiU ? win.cyanPillBg : win.inputBg
+                                                    border.width: 1; border.color: cCard.isWiiU ? win.cyanPillBorder : win.borderLight
+                                                    Text {
+                                                        id: platLabel; anchors.centerIn: parent
+                                                        text: cCard.isWiiU ? "Wii U" : (modelData.platform === "cemu" ? "Cemu" : app.tr.compat_catalog_badge)
+                                                        color: cCard.isWiiU ? win.cyanBright : win.textPrimary
+                                                        font.family: win.fontBody; font.pixelSize: 10; font.weight: Font.Bold
+                                                    }
+                                                }
+                                                // Status pill
+                                                Rectangle {
+                                                    implicitHeight: 22; implicitWidth: stLabel.implicitWidth + 14; radius: 11
+                                                    color: cCard.isLimited ? Qt.rgba(0.96, 0.62, 0.04, 0.16) : win.emeraldFill
+                                                    border.width: 1; border.color: cCard.isLimited ? "#F59E0B" : win.emeraldBorder
+                                                    Text {
+                                                        id: stLabel; anchors.centerIn: parent
+                                                        text: compatRoot.statusLabel(modelData.status)
+                                                        color: cCard.isLimited ? "#F59E0B" : win.emeraldBadgeTxt
+                                                        font.family: win.fontBody; font.pixelSize: 10; font.weight: Font.Bold
+                                                    }
+                                                }
+                                            }
+                                            Text {
+                                                visible: (modelData.note || "") !== ""
+                                                text: modelData.note || ""
+                                                color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12
+                                                wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ==================== PAGE 5: AYUDA (CLEAN 3-STEP GUIDE + QUICK CARDS + ACCORDION FAQ) ====================
+                Loader {
+                    active: win.page === "help"
+                    visible: active
+                    anchors.fill: parent
+                    sourceComponent: ColumnLayout {
+                        id: helpRoot
+                        anchors.fill: parent; anchors.margins: 24; spacing: 14
+                        property string helpQuery: ""
+                        property int openFaq: 0
+
+                        // Header + Search + About
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 12
+                            Text {
+                                text: app.tr.help_title
+                                color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 26; font.weight: Font.Bold
+                                Layout.fillWidth: true
+                            }
+                            TextField {
+                                Layout.preferredWidth: 280; implicitHeight: 34
+                                placeholderText: app.tr.help_search
+                                text: helpRoot.helpQuery; onTextChanged: helpRoot.helpQuery = text
+                                color: win.textPrimary; placeholderTextColor: win.textMuted; font.family: win.fontBody; font.pixelSize: 13
+                                background: Rectangle { radius: 9; color: win.cardColor; border.width: 1; border.color: win.borderLight }
+                            }
+                        }
+
+                        // 3-Step Visual Quick Start Strip
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 12
+                            Repeater {
+                                model: [
+                                    { n: "1", t: app.tr.help_step1_t, d: app.tr.help_step1_d },
+                                    { n: "2", t: app.tr.help_step2_t, d: app.tr.help_step2_d },
+                                    { n: "3", t: app.tr.help_step3_t, d: app.tr.help_step3_d }
+                                ]
+                                delegate: Rectangle {
+                                    Layout.fillWidth: true; Layout.preferredWidth: 1; implicitHeight: stepCol.implicitHeight + 24
+                                    radius: 12; color: win.cardColor; border.width: 1; border.color: win.borderColor
+                                    RowLayout {
+                                        id: stepCol; anchors.fill: parent; anchors.margins: 12; spacing: 10
+                                        Rectangle {
+                                            Layout.alignment: Qt.AlignTop
+                                            width: 28; height: 28; radius: 14; color: win.cyanPillBg; border.width: 1.2; border.color: win.cyan
+                                            Text { anchors.centerIn: parent; text: modelData.n; color: win.cyanBright; font.family: win.fontDisplay; font.pixelSize: 13; font.weight: Font.Bold }
+                                        }
+                                        ColumnLayout {
+                                            Layout.fillWidth: true; spacing: 3
+                                            Text { text: modelData.t; color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 14; font.weight: Font.DemiBold; Layout.fillWidth: true }
+                                            Text { text: modelData.d; color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Quick Guides for Required Console Files (1-click concise dialogs)
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 10
+                            Text {
+                                text: app.tr.help_quick_guides
+                                color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold
+                            }
+                            ActionPill {
+                                implicitHeight: 32
+                                label: app.tr.help_guide_keys
+                                onClicked: app.explain("keys")
+                            }
+                            ActionPill {
+                                implicitHeight: 32
+                                label: app.tr.help_guide_otp
+                                onClicked: app.explain("otp")
+                            }
+                            ActionPill {
+                                implicitHeight: 32
+                                label: app.tr.help_guide_sys
+                                onClicked: app.explain("system")
+                            }
+                            Item { Layout.fillWidth: true }
+                            Rectangle {
+                                implicitHeight: 32; implicitWidth: helpIssueRow.implicitWidth + 24; radius: 16
+                                color: helpIssueMa.containsMouse ? win.pillActiveBg : win.inputBg
+                                border.width: 1; border.color: helpIssueMa.containsMouse ? win.cyan : win.borderLight
+                                Behavior on color { ColorAnimation { duration: 120 } }
+                                Behavior on border.color { ColorAnimation { duration: 120 } }
+                                RowLayout {
+                                    id: helpIssueRow; anchors.centerIn: parent; spacing: 7
+                                    NavIcon { width: 16; height: 16; kind: "issue"; strokeColor: helpIssueMa.containsMouse ? win.cyanBright : win.cyan }
+                                    Text {
+                                        text: app.tr.btn_report_issue
+                                        color: helpIssueMa.containsMouse ? win.cyanBright : win.textPrimary
+                                        font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold
+                                    }
+                                    Text { text: "↗"; color: helpIssueMa.containsMouse ? win.cyanBright : win.textMuted; font.pixelSize: 12; font.weight: Font.Bold }
+                                }
+                                MouseArea {
+                                    id: helpIssueMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: Qt.openUrlExternally("https://github.com/supermafari007/3Dii-U-Builder-MOD/issues/new")
+                                }
+                            }
+                        }
+
+                        // Collapsible Accordion FAQ (scannable, clean, zero wall of text)
+                        ListView {
+                            Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 8
+                            model: app.faq.filter(function(item) {
+                                var q = helpRoot.helpQuery.trim().toLowerCase();
+                                if (!q) return true;
+                                return (item.q || "").toLowerCase().indexOf(q) >= 0 || (item.a || "").toLowerCase().indexOf(q) >= 0;
+                            })
+                            delegate: Rectangle {
+                                id: faqCard
+                                width: ListView.view.width
+                                property bool expanded: helpRoot.openFaq === index || helpRoot.helpQuery.trim() !== ""
+                                implicitHeight: fc.implicitHeight + 24
+                                radius: 12
+                                color: expanded ? win.faqOpenBg : win.cardColor
+                                border.width: 1
+                                border.color: expanded ? win.cyan : win.borderColor
+                                ColumnLayout {
+                                    id: fc; anchors.fill: parent; anchors.margins: 12; spacing: 8
+                                    RowLayout {
+                                        Layout.fillWidth: true; spacing: 10
+                                        Text {
+                                            text: faqCard.expanded ? "▾" : "▸"
+                                            color: faqCard.expanded ? win.cyanBright : win.textMuted
+                                            font.pixelSize: 14; font.weight: Font.Bold
+                                        }
+                                        Text {
+                                            text: modelData.q
+                                            color: faqCard.expanded ? win.cyanBright : win.textPrimary
+                                            font.family: win.fontDisplay; font.pixelSize: 14; font.weight: Font.DemiBold
+                                            wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                        }
+                                    }
+                                    Text {
+                                        visible: faqCard.expanded
+                                        Layout.leftMargin: 20
+                                        text: modelData.a
+                                        color: win.textMuted; font.family: win.fontBody; font.pixelSize: 13
+                                        lineHeight: 1.35
+                                        wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                    }
+                                }
+                                MouseArea {
+                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    onClicked: helpRoot.openFaq = (helpRoot.openFaq === index ? -1 : index)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ==================== PAGE 6: ACERCA DE (POLISHED ABOUT + GITHUB CARDS) ====================
+                Loader {
+                    active: win.page === "about"
+                    visible: active
+                    anchors.fill: parent
+                    sourceComponent: ScrollView {
+                        clip: true; contentWidth: availableWidth
+                        ColumnLayout {
+                            width: parent.width
+                            spacing: 16
+
+                            // Hero Header Card
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 28; Layout.rightMargin: 28; Layout.topMargin: 24
+                                implicitHeight: heroRow.implicitHeight + 44
+                                radius: 16
+                                color: win.cardColor
+                                border.width: 1; border.color: win.borderColor
+                                clip: true
+
+                                // Top cyan -> red gradient accent line
+                                Rectangle {
+                                    anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right
+                                    height: 3
+                                    gradient: Gradient {
+                                        orientation: Gradient.Horizontal
+                                        GradientStop { position: 0.0; color: win.cyanBright }
+                                        GradientStop { position: 0.55; color: win.cyan }
+                                        GradientStop { position: 1.0; color: win.redBright }
+                                    }
+                                }
+
+                                RowLayout {
+                                    id: heroRow
+                                    anchors.fill: parent; anchors.margins: 22; spacing: 20
+
+                                    Rectangle {
+                                        Layout.preferredWidth: 80; Layout.preferredHeight: 80; radius: 18
+                                        color: win.cardInner; border.width: 1; border.color: win.borderLight
+                                        Image {
+                                            anchors.centerIn: parent; width: 62; height: 62
+                                            source: app.newLogoUrl || appIcon
+                                            fillMode: Image.PreserveAspectFit; smooth: true; mipmap: true
+                                        }
+                                    }
+
+                                    ColumnLayout {
+                                        Layout.fillWidth: true; spacing: 6
+                                        RowLayout {
+                                            spacing: 10
+                                            Text {
+                                                text: "3Dii-U Builder"
+                                                color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 28; font.weight: Font.Bold
+                                            }
+                                            Rectangle {
+                                                implicitHeight: 24; implicitWidth: abMod.implicitWidth + 18; radius: 12; color: win.red
+                                                Text { id: abMod; anchors.centerIn: parent; text: "MOD"; color: "#FFFFFF"; font.family: win.fontDisplay; font.pixelSize: 12; font.weight: Font.Bold }
+                                            }
+                                            Rectangle {
+                                                implicitHeight: 24; implicitWidth: abVer.implicitWidth + 18; radius: 12
+                                                color: win.cyanPillBg; border.width: 1; border.color: win.cyan
+                                                Text { id: abVer; anchors.centerIn: parent; text: "v" + app.version; color: win.cyanBright; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold }
+                                            }
+                                            Rectangle {
+                                                implicitHeight: 24; implicitWidth: abLic.implicitWidth + 16; radius: 12
+                                                color: win.emeraldFill; border.width: 1; border.color: win.emeraldBorder
+                                                Text { id: abLic; anchors.centerIn: parent; text: "EUPL-1.2"; color: win.emerald; font.family: win.fontMono; font.pixelSize: 11; font.weight: Font.Bold }
+                                            }
+                                        }
+                                        Text {
+                                            text: app.tr.about_desc
+                                            color: win.textMuted; font.family: win.fontBody; font.pixelSize: 14
+                                            wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                        }
+                                    }
+
+                                    // Subtle stylized "Buy me a coffee" button
+                                    Rectangle {
+                                        Layout.alignment: Qt.AlignVCenter
+                                        implicitHeight: 36; implicitWidth: coffeeRow.implicitWidth + 24; radius: 18
+                                        color: coffeeMa.containsMouse ? Qt.rgba(0.96, 0.62, 0.04, 0.20) : Qt.rgba(0.96, 0.62, 0.04, 0.09)
+                                        border.width: 1; border.color: coffeeMa.containsMouse ? "#F59E0B" : Qt.rgba(0.96, 0.62, 0.04, 0.36)
+                                        RowLayout {
+                                            id: coffeeRow; anchors.centerIn: parent; spacing: 8
+                                            NavIcon {
+                                                width: 17; height: 17; kind: "coffee"
+                                                strokeColor: win.isDark ? "#FCD34D" : "#B45309"
+                                            }
+                                            Text {
+                                                text: app.tr.btn_buy_coffee
+                                                color: win.isDark ? "#FCD34D" : "#B45309"
+                                                font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold
+                                            }
+                                        }
+                                        MouseArea {
+                                            id: coffeeMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                            onClicked: Qt.openUrlExternally("https://www.paypal.com/ncp/payment/UVUJNYCRBZU3E")
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 2 Clickable GitHub Repository Cards
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 28; Layout.rightMargin: 28
+                                spacing: 16
+
+                                Repeater {
+                                    model: [
+                                        {
+                                            title: "3Dii-U Builder MOD",
+                                            sub: app.tr.about_repo_mod,
+                                            url: app.sourceUrl || "https://github.com/supermafari007/3Dii-U-Builder-MOD",
+                                            accent: win.cyan
+                                        },
+                                        {
+                                            title: "3Dii-U (Original)",
+                                            sub: app.tr.about_repo_orig,
+                                            url: app.originalUrl || "https://github.com/J-Glitch2502/3dii-u",
+                                            accent: win.redBright
+                                        }
+                                    ]
+                                    delegate: Rectangle {
+                                        Layout.fillWidth: true; Layout.preferredWidth: 1
+                                        implicitHeight: ghRow.implicitHeight + 28
+                                        radius: 14
+                                        color: ghMa.containsMouse ? win.cardHoverBg : win.cardColor
+                                        border.width: 1
+                                        border.color: ghMa.containsMouse ? modelData.accent : win.borderColor
+                                        RowLayout {
+                                            id: ghRow; anchors.fill: parent; anchors.margins: 14; spacing: 14
+                                            Rectangle {
+                                                width: 46; height: 46; radius: 12
+                                                color: win.cardInner; border.width: 1; border.color: win.borderLight
+                                                NavIcon { anchors.centerIn: parent; width: 26; height: 26; kind: "github"; strokeColor: win.textPrimary }
+                                            }
+                                            ColumnLayout {
+                                                Layout.fillWidth: true; spacing: 2
+                                                Text { text: modelData.title; color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 15; font.weight: Font.Bold }
+                                                Text { text: modelData.sub; color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true }
+                                                Text { text: modelData.url.replace("https://", ""); color: modelData.accent; font.family: win.fontMono; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
+                                            }
+                                            Text { text: "↗"; color: modelData.accent; font.pixelSize: 18; font.weight: Font.Bold }
+                                        }
+                                        MouseArea {
+                                            id: ghMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                            onClicked: Qt.openUrlExternally(modelData.url)
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 2-Column Credits & Base Technologies (with clickable GitHub profiles & repos)
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 28; Layout.rightMargin: 28
+                                spacing: 16
+
+                                // Left: Updated Credits & License (supermafari007 highlighted, only verified GitHub links show icon)
+                                Rectangle {
+                                    Layout.fillWidth: true; Layout.preferredWidth: 42; Layout.alignment: Qt.AlignTop
+                                    implicitHeight: crCol.implicitHeight + 32
+                                    radius: 14; color: win.cardColor; border.width: 1; border.color: win.borderColor
+                                    ColumnLayout {
+                                        id: crCol; anchors.fill: parent; anchors.margins: 16; spacing: 9
+                                        Text {
+                                            text: app.tr.about_credits_title
+                                            color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 16; font.weight: Font.Bold
+                                        }
+
+                                        // Equal-standing author cards: Original Author (J-Glitch2502) & MOD Maintainer (supermafari007)
+                                        Repeater {
+                                            model: [
+                                                {
+                                                    name: "J-Glitch2502",
+                                                    tag: app.tr.about_tag_upstream,
+                                                    tagColor: win.red,
+                                                    bg: win.dangerBtnBg,
+                                                    border: win.dangerBorder,
+                                                    accent: win.redBright,
+                                                    desc: app.tr.about_jglitch_desc,
+                                                    url: "https://github.com/J-Glitch2502"
+                                                },
+                                                {
+                                                    name: "supermafari007",
+                                                    tag: "MOD",
+                                                    tagColor: win.cyan,
+                                                    bg: win.cyanPillBg,
+                                                    border: win.cyanPillBorder,
+                                                    accent: win.cyanBright,
+                                                    desc: app.tr.about_mod_desc,
+                                                    url: "https://github.com/supermafari007"
+                                                }
+                                            ]
+                                            delegate: Rectangle {
+                                                Layout.fillWidth: true; implicitHeight: auRow.implicitHeight + 16; radius: 10
+                                                color: auMa.containsMouse ? win.cardHoverBg : modelData.bg
+                                                border.width: 1; border.color: auMa.containsMouse ? modelData.accent : modelData.border
+                                                RowLayout {
+                                                    id: auRow; anchors.fill: parent; anchors.margins: 9; spacing: 10
+                                                    Rectangle {
+                                                        width: 32; height: 32; radius: 8; color: win.cardColor; border.width: 1; border.color: modelData.border
+                                                        NavIcon { anchors.centerIn: parent; width: 18; height: 18; kind: "github"; strokeColor: modelData.accent }
+                                                    }
+                                                    ColumnLayout {
+                                                        Layout.fillWidth: true; spacing: 1
+                                                        RowLayout {
+                                                            spacing: 6
+                                                            Text { text: modelData.name; color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 13; font.weight: Font.Bold }
+                                                            Rectangle {
+                                                                implicitHeight: 16; implicitWidth: aTag.implicitWidth + 10; radius: 8; color: modelData.tagColor
+                                                                Text { id: aTag; anchors.centerIn: parent; text: modelData.tag; color: modelData.tag === "MOD" ? "#07131A" : "#FFFFFF"; font.pixelSize: 9; font.weight: Font.Bold }
+                                                            }
+                                                        }
+                                                        Text {
+                                                            text: modelData.desc
+                                                            color: win.textMuted; font.family: win.fontBody; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                                        }
+                                                    }
+                                                    Text { text: "↗"; color: modelData.accent; font.pixelSize: 13; font.weight: Font.Bold }
+                                                }
+                                                MouseArea {
+                                                    id: auMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                    onClicked: Qt.openUrlExternally(modelData.url)
+                                                }
+                                            }
+                                        }
+
+                                        Repeater {
+                                            model: [
+                                                {
+                                                    role: app.tr.about_role_recomp,
+                                                    name: "Nathan Soufflet (nathsou)",
+                                                    url: "https://github.com/nathsou"
+                                                },
+                                                {
+                                                    role: app.tr.about_role_code,
+                                                    name: "sennecaelen",
+                                                    url: "https://github.com/sennecaelen"
+                                                },
+                                                {
+                                                    role: app.tr.about_role_code,
+                                                    name: "Clone-34242342",
+                                                    url: "https://github.com/Clone-34242342"
+                                                },
+                                                {
+                                                    role: app.tr.about_role_ui,
+                                                    name: "syntcity",
+                                                    url: ""
+                                                }
+                                            ]
+                                            delegate: Rectangle {
+                                                property bool hasGh: modelData.url !== ""
+                                                Layout.fillWidth: true; implicitHeight: 34; radius: 9
+                                                color: (hasGh && crMa.containsMouse) ? win.cardHoverBg : win.cardInner
+                                                border.width: 1; border.color: (hasGh && crMa.containsMouse) ? win.cyan : win.borderColor
+                                                RowLayout {
+                                                    anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; spacing: 8
+                                                    NavIcon { visible: hasGh; width: 16; height: 16; kind: "github"; strokeColor: crMa.containsMouse ? win.cyanBright : win.textMuted }
+                                                    Text { text: modelData.name; color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold }
+                                                    Text { text: "· " + modelData.role; color: win.textMuted; font.family: win.fontBody; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
+                                                    Text { visible: hasGh; text: "↗"; color: crMa.containsMouse ? win.cyanBright : win.textMuted; font.pixelSize: 12; font.weight: Font.Bold }
+                                                }
+                                                MouseArea {
+                                                    id: crMa; anchors.fill: parent; hoverEnabled: hasGh; enabled: hasGh
+                                                    cursorShape: hasGh ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                                    onClicked: if (hasGh) Qt.openUrlExternally(modelData.url)
+                                                }
+                                            }
+                                        }
+                                        Rectangle { Layout.fillWidth: true; height: 1; color: win.borderColor }
+                                        Text {
+                                            text: app.tr.about_license
+                                            color: win.textMuted; font.family: win.fontBody; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                        }
+                                    }
+                                }
+
+                                // Right: Organized 2-Column Base Technologies Grid with GitHub Icons & Links
+                                Rectangle {
+                                    Layout.fillWidth: true; Layout.preferredWidth: 58; Layout.alignment: Qt.AlignTop
+                                    implicitHeight: techCol.implicitHeight + 32
+                                    radius: 14; color: win.cardColor; border.width: 1; border.color: win.borderColor
+                                    ColumnLayout {
+                                        id: techCol; anchors.fill: parent; anchors.margins: 16; spacing: 12
+                                        Text {
+                                            text: app.tr.about_powered_by
+                                            color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 16; font.weight: Font.Bold
+                                        }
+                                        GridLayout {
+                                            Layout.fillWidth: true
+                                            columns: 2
+                                            columnSpacing: 8
+                                            rowSpacing: 8
+                                            Repeater {
+                                                model: [
+                                                    { name: "3dsrecomp",       sub: "nathsou · Recompiler",   url: "https://github.com/nathsou/3dsrecomp" },
+                                                    { name: "devkitPPC & wut", sub: "devkitPro · Wii U SDK",  url: "https://github.com/devkitPro/wut" },
+                                                    { name: "wut-tools",       sub: "devkitPro · elf2rpl",    url: "https://github.com/devkitPro/wut-tools" },
+                                                    { name: "CafeGLSL",        sub: "Exzap · Wii U Shaders",  url: "https://github.com/Exzap/CafeGLSL" },
+                                                    { name: "makerom",         sub: "3DSGuy · Project_CTR",   url: "https://github.com/3DSGuy/Project_CTR" },
+                                                    { name: "pyctr",           sub: "ihaveamac · 3DS I/O",    url: "https://github.com/ihaveamac/pyctr" },
+                                                    { name: "woomïnstaller",   sub: "shinyquagsire23",        url: "https://github.com/shinyquagsire23/woominstaller" },
+                                                    { name: "FFmpeg",          sub: "AAC Audio Decoder",      url: "https://github.com/FFmpeg/FFmpeg" },
+                                                    { name: "Qt & PySide6",    sub: "UI Framework",           url: "https://github.com/qt/qtbase" },
+                                                    { name: "PyInstaller",     sub: "App Packaging",          url: "https://github.com/pyinstaller/pyinstaller" },
+                                                    { name: "PyCryptodome",    sub: "Legrandin · Crypto",     url: "https://github.com/Legrandin/pycryptodome" },
+                                                    { name: "cryptography",    sub: "PyCA · Crypto",          url: "https://github.com/pyca/cryptography" }
+                                                ]
+                                                delegate: Rectangle {
+                                                    Layout.fillWidth: true; Layout.preferredWidth: 1; implicitHeight: 42; radius: 9
+                                                    color: tpMa.containsMouse ? win.cardHoverBg : win.cardInner
+                                                    border.width: 1; border.color: tpMa.containsMouse ? win.cyan : win.borderColor
+                                                    RowLayout {
+                                                        anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; spacing: 8
+                                                        NavIcon { width: 17; height: 17; kind: "github"; strokeColor: tpMa.containsMouse ? win.cyanBright : win.textMuted }
+                                                        ColumnLayout {
+                                                            Layout.fillWidth: true; spacing: 0
+                                                            Text { text: modelData.name; color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold; elide: Text.ElideRight; Layout.fillWidth: true }
+                                                            Text { text: modelData.sub; color: win.textMuted; font.family: win.fontBody; font.pixelSize: 10; elide: Text.ElideRight; Layout.fillWidth: true }
+                                                        }
+                                                        Text { text: "↗"; color: tpMa.containsMouse ? win.cyanBright : win.textMuted; font.pixelSize: 12; font.weight: Font.Bold }
+                                                    }
+                                                    MouseArea {
+                                                        id: tpMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                        onClicked: Qt.openUrlExternally(modelData.url)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Disclaimer Footer
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 28; Layout.rightMargin: 28
+                                implicitHeight: discTxt.implicitHeight + 24
+                                radius: 12; color: win.cardInner; border.width: 1; border.color: win.borderColor
+                                Text {
+                                    id: discTxt; anchors.fill: parent; anchors.margins: 12
+                                    text: app.tr.about_disclaimer
+                                    color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12; wrapMode: Text.WordWrap
+                                }
+                            }
+                            Item { height: 20 }
+                        }
+                    }
+                }
+
+                // ==================== PAGE 7: WII U TRANSFER TOOLS ====================
+                Loader {
+                    active: win.page === "transfer"
+                    visible: active
+                    anchors.fill: parent
+                    sourceComponent: ColumnLayout {
+                        id: ttRoot
+                        anchors.fill: parent; anchors.margins: 24; spacing: 14
+                        opacity: 0
+                        Component.onCompleted: {
+                            app.refreshTransferTools()
+                            ttFadeIn.start()
+                        }
+                        NumberAnimation { id: ttFadeIn; target: ttRoot; property: "opacity"; from: 0.0; to: 1.0; duration: 260; easing.type: Easing.OutCubic }
+
+                        // Guided arrival banner right after a completed build
+                        Rectangle {
+                            visible: win.ttJustBuilt && win.ttMode === ""
+                            Layout.fillWidth: true; implicitHeight: 42; radius: 11
+                            color: win.emeraldFill; border.width: 1; border.color: win.emeraldBorder
+                            RowLayout {
+                                anchors.fill: parent; anchors.leftMargin: 14; anchors.rightMargin: 12; spacing: 10
+                                Rectangle {
+                                    width: 22; height: 22; radius: 11; color: win.emerald
+                                    Text { anchors.centerIn: parent; text: "✓"; color: "#07131A"; font.pixelSize: 12; font.weight: Font.Bold }
+                                }
+                                Text {
+                                    text: app.tr.tt_ready_banner
+                                    color: win.emeraldBadgeTxt; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold
+                                    Layout.fillWidth: true; elide: Text.ElideRight
+                                }
+                                Text {
+                                    text: "✕"; color: win.emeraldBadgeTxt; font.pixelSize: 12; font.weight: Font.Bold
+                                    MouseArea { anchors.fill: parent; anchors.margins: -6; cursorShape: Qt.PointingHandCursor; onClicked: win.ttJustBuilt = false }
+                                }
+                            }
+                        }
+
+                        // Header + Install to SD button + Switch Mode button
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 10
+                            ColumnLayout {
+                                Layout.fillWidth: true; spacing: 2
+                                Text {
+                                    text: app.tr.tt_title
+                                    color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 26; font.weight: Font.Bold
+                                }
+                                Text {
+                                    text: app.tr.tt_sub
+                                    color: win.textMuted; font.family: win.fontBody; font.pixelSize: 13
+                                    elide: Text.ElideRight; Layout.fillWidth: true
+                                }
+                            }
+                            SoftButton {
+                                visible: win.ttMode !== ""
+                                label: "← " + app.tr.tt_change_mode
+                                implicitHeight: 34
+                                onClicked: { win.ttMode = ""; app.refreshTransferTools() }
+                            }
+                            ActionPill {
+                                implicitHeight: 34
+                                enabled: !app.ttSdInstalling
+                                opacity: enabled ? 1.0 : 0.65
+                                active: true
+                                label: app.ttSdInstalling ? app.tr.tt_installing_sd : app.tr.tt_btn_install_sd
+                                onClicked: app.installTransferToolsToSd()
+                            }
+                        }
+
+                        // Background SD Installer status banner
+                        Rectangle {
+                            visible: app.ttSdInstallMsg !== ""
+                            Layout.fillWidth: true; implicitHeight: 38; radius: 10
+                            color: app.ttSdInstalling ? win.cyanPillBg : win.emeraldFill
+                            border.width: 1; border.color: app.ttSdInstalling ? win.cyan : win.emeraldBorder
+                            RowLayout {
+                                anchors.fill: parent; anchors.leftMargin: 14; anchors.rightMargin: 14; spacing: 10
+                                Rectangle { width: 8; height: 8; radius: 4; color: app.ttSdInstalling ? win.cyanBright : win.emerald }
+                                Text {
+                                    text: app.ttSdInstallMsg
+                                    color: app.ttSdInstalling ? win.cyanBright : win.emeraldBadgeTxt
+                                    font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold
+                                    Layout.fillWidth: true; elide: Text.ElideRight
+                                }
+                            }
+                        }
+
+                        // ==================== STEP 1: MODE CHOOSER (4 CARDS) ====================
+                        GridLayout {
+                            visible: win.ttMode === ""
+                            Layout.fillWidth: true; Layout.fillHeight: true
+                            columns: 2; columnSpacing: 16; rowSpacing: 16
+
+                            Repeater {
+                                model: app.isMac ? [
+                                    { id: "net",     icon: "wifi",    title: app.tr.tt_mode_net,     desc: app.tr.tt_mode_net_desc,     accent: win.cyan },
+                                    { id: "usb",     icon: "usb",     title: app.tr.tt_mode_usb,     desc: app.tr.tt_mode_usb_desc,     accent: win.emerald },
+                                    { id: "sd",      icon: "sd",      title: app.tr.tt_mode_sd,      desc: app.tr.tt_mode_sd_desc,      accent: "#38BDF8" }
+                                ] : [
+                                    { id: "net",     icon: "wifi",    title: app.tr.tt_mode_net,     desc: app.tr.tt_mode_net_desc,     accent: win.cyan },
+                                    { id: "usb",     icon: "usb",     title: app.tr.tt_mode_usb,     desc: app.tr.tt_mode_usb_desc,     accent: win.emerald },
+                                    { id: "sd",      icon: "sd",      title: app.tr.tt_mode_sd,      desc: app.tr.tt_mode_sd_desc,      accent: "#38BDF8" },
+                                    { id: "android", icon: "android", title: app.tr.tt_mode_android, desc: app.tr.tt_mode_android_desc, accent: "#22C55E" }
+                                ]
+                                delegate: Rectangle {
+                                    property bool modeLocked: app.ttWuhbOnly && modelData.id !== "sd"
+                                    Layout.fillWidth: true; Layout.fillHeight: true
+                                    Layout.preferredWidth: 1; Layout.preferredHeight: 1
+                                    radius: 16
+                                    opacity: modeLocked ? 0.38 : 1.0
+                                    color: (!modeLocked && modeMa.containsMouse) ? win.cardHoverBg : win.cardColor
+                                    border.width: (!modeLocked && modeMa.containsMouse) ? 1.5 : 1
+                                    border.color: (!modeLocked && modeMa.containsMouse) ? modelData.accent : win.borderColor
+                                    clip: true
+
+                                    Rectangle {
+                                        anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right
+                                        height: 3; color: modeLocked ? win.borderColor : modelData.accent
+                                    }
+
+                                    ColumnLayout {
+                                        anchors.centerIn: parent; width: parent.width - 44; spacing: 12
+                                        Rectangle {
+                                            Layout.alignment: Qt.AlignHCenter
+                                            width: 58; height: 58; radius: 16
+                                            color: win.cardInner; border.width: 1; border.color: win.borderLight
+                                            NavIcon { anchors.centerIn: parent; width: 30; height: 30; kind: modelData.icon; strokeColor: modeLocked ? win.textMuted : modelData.accent }
+                                        }
+                                        Text {
+                                            Layout.alignment: Qt.AlignHCenter
+                                            text: modelData.title
+                                            color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 19; font.weight: Font.Bold
+                                        }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: modeLocked ? "Solo disponible para formato WUP" : (app.ttWuhbOnly && modelData.id === "sd" ? "Copia tus archivos Homebrew (.wuhb) directo a /wiiu/apps/ en tu tarjeta SD." : modelData.desc)
+                                            color: win.textMuted; font.family: win.fontBody; font.pixelSize: 13
+                                            horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: modeMa; anchors.fill: parent; hoverEnabled: !parent.modeLocked; enabled: !parent.modeLocked
+                                        cursorShape: parent.modeLocked ? Qt.ForbiddenCursor : Qt.PointingHandCursor
+                                        onClicked: {
+                                            win.ttMode = modelData.id
+                                            win.ttClearSel()
+                                            app.refreshTransferTools()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ==================== STEP 2: ACTIVE MODE WORKSPACE ====================
+                        ColumnLayout {
+                            visible: win.ttMode !== ""
+                            Layout.fillWidth: true; Layout.fillHeight: true; spacing: 12
+
+                            // Compiled WUP source folder bar
+                            Rectangle {
+                                Layout.fillWidth: true; implicitHeight: 48; radius: 12
+                                color: win.cardColor; border.width: 1; border.color: win.borderColor
+                                RowLayout {
+                                    anchors.fill: parent; anchors.leftMargin: 14; anchors.rightMargin: 12; spacing: 10
+                                    Text { text: app.tr.tt_source_dir + ":"; color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold }
+                                    Text {
+                                        text: app.ttSourceDir || "-"
+                                        color: win.textPrimary; font.family: win.fontMono; font.pixelSize: 12
+                                        elide: Text.ElideMiddle; Layout.fillWidth: true
+                                    }
+                                    SoftButton { label: app.tr.btn_change; implicitHeight: 30; onClicked: app.chooseTransferSourceDir() }
+                                    SoftButton { visible: app.ttUsingTempDir; label: "↺"; implicitHeight: 30; onClicked: app.resetTransferSourceDir() }
+                                    SoftButton { label: app.tr.gdir_refresh; implicitHeight: 30; onClicked: app.refreshTransferTools() }
+                                }
+                            }
+
+                            // Main 2-column split: Left = Compiled WUP list, Right = Mode Controls
+                            RowLayout {
+                                Layout.fillWidth: true; Layout.fillHeight: true; spacing: 14
+
+                                // LEFT: Selectable list of compiled WUP games
+                                Rectangle {
+                                    Layout.fillWidth: true; Layout.fillHeight: true; Layout.preferredWidth: 56
+                                    radius: 14; color: win.cardColor; border.width: 1; border.color: win.borderColor
+                                    ColumnLayout {
+                                        anchors.fill: parent; anchors.margins: 14; spacing: 10
+                                        RowLayout {
+                                            Layout.fillWidth: true; spacing: 8
+                                            Text {
+                                                text: (app.ttPackages || []).length + " " + app.tr.tt_pkgs_found
+                                                color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 15; font.weight: Font.Bold
+                                                Layout.fillWidth: true
+                                            }
+                                            SoftButton { label: app.tr.tt_select_all; implicitHeight: 28; onClicked: win.ttSelectAll() }
+                                            SoftButton { visible: win.ttSelectedCount > 0; label: app.tr.tt_clear_sel; implicitHeight: 28; onClicked: win.ttClearSel() }
+                                        }
+
+                                        Rectangle {
+                                            Layout.fillWidth: true; Layout.fillHeight: true
+                                            radius: 10; color: win.railColor; border.width: 1; border.color: win.borderColor; clip: true
+
+                                            Text {
+                                                visible: (app.ttPackages || []).length === 0
+                                                anchors.centerIn: parent; width: parent.width - 36
+                                                text: app.tr.tt_no_pkgs
+                                                color: win.textMuted; font.family: win.fontBody; font.pixelSize: 13
+                                                horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                                            }
+
+                                            ListView {
+                                                id: ttPkgList
+                                                anchors.fill: parent; anchors.margins: 8; spacing: 6; clip: true
+                                                boundsBehavior: Flickable.StopAtBounds
+                                                model: app.ttPackages
+                                                ScrollBar.vertical: ScrollBar {
+                                                    policy: ScrollBar.AsNeeded; width: 7
+                                                    contentItem: Rectangle { implicitWidth: 6; radius: 3; color: parent.pressed ? win.cyan : win.borderLight }
+                                                }
+                                                delegate: Rectangle {
+                                                    id: ttRow
+                                                    width: ttPkgList.width - (ttPkgList.contentHeight > ttPkgList.height ? 12 : 0)
+                                                    implicitHeight: 58; radius: 10
+                                                    property bool checked: !!win.ttSelected[modelData.path]
+                                                    color: ttRow.checked ? win.pillActiveBg : (ttRowMa.containsMouse ? win.cardHoverBg : win.cardInner)
+                                                    border.width: ttRow.checked ? 1.5 : 1
+                                                    border.color: ttRow.checked ? win.cyan : win.borderColor
+
+                                                    MouseArea {
+                                                        id: ttRowMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                        onClicked: win.ttToggle(modelData.path)
+                                                    }
+
+                                                    RowLayout {
+                                                        anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 10
+                                                        Rectangle {
+                                                            Layout.preferredWidth: 18; Layout.preferredHeight: 18; radius: 5
+                                                            color: ttRow.checked ? win.cyan : win.inputBg
+                                                            border.width: 1.5; border.color: ttRow.checked ? win.cyan : win.borderLight
+                                                            Text { visible: ttRow.checked; anchors.centerIn: parent; text: "✓"; color: "#07131A"; font.pixelSize: 11; font.weight: Font.Bold }
+                                                        }
+                                                        Rectangle {
+                                                            Layout.preferredWidth: 42; Layout.preferredHeight: 42; radius: 8
+                                                            color: win.bgColor; border.width: 1; border.color: win.borderLight; clip: true
+                                                            Image {
+                                                                anchors.fill: parent
+                                                                source: modelData.thumb || app.newLogoUrl
+                                                                asynchronous: true; cache: true
+                                                                sourceSize.width: 64; sourceSize.height: 64
+                                                                fillMode: Image.PreserveAspectCrop; smooth: true
+                                                                onStatusChanged: if (status === Image.Error && source !== app.newLogoUrl) source = app.newLogoUrl
+                                                            }
+                                                        }
+                                                        ColumnLayout {
+                                                            Layout.fillWidth: true; spacing: 1
+                                                            Text { text: modelData.name; color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight; Layout.fillWidth: true }
+                                                            Text { text: modelData.size_text + " · " + modelData.file_count + " files"; color: win.textMuted; font.family: win.fontMono; font.pixelSize: 10 }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // RIGHT: Mode-specific controls panel
+                                Rectangle {
+                                    Layout.fillWidth: true; Layout.fillHeight: true; Layout.preferredWidth: 44
+                                    radius: 14; color: win.cardColor; border.width: 1; border.color: win.borderColor
+                                    ColumnLayout {
+                                        anchors.fill: parent; anchors.margins: 16; spacing: 12
+
+                                        // ---- MODE: NETWORK (NFSA SERVER) ----
+                                        ColumnLayout {
+                                            visible: win.ttMode === "net"
+                                            Layout.fillWidth: true; Layout.fillHeight: true; spacing: 12
+                                            RowLayout {
+                                                spacing: 8
+                                                NavIcon { width: 20; height: 20; kind: "wifi"; strokeColor: win.cyanBright }
+                                                Text { text: app.tr.tt_mode_net; color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 17; font.weight: Font.Bold; Layout.fillWidth: true }
+                                            }
+                                            Rectangle {
+                                                Layout.fillWidth: true; implicitHeight: 62; radius: 10
+                                                color: app.ttServerRunning ? win.emeraldFill : win.cardInner
+                                                border.width: 1; border.color: app.ttServerRunning ? win.emeraldBorder : win.borderColor
+                                                ColumnLayout {
+                                                    anchors.fill: parent; anchors.margins: 10; spacing: 3
+                                                    RowLayout {
+                                                        spacing: 6
+                                                        Rectangle { width: 8; height: 8; radius: 4; color: app.ttServerRunning ? win.emerald : win.textMuted }
+                                                        Text {
+                                                            text: app.ttServerRunning ? app.tr.tt_server_on : app.tr.tt_server_off
+                                                            color: app.ttServerRunning ? win.emeraldBadgeTxt : win.textMuted
+                                                            font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.Bold
+                                                        }
+                                                    }
+                                                    Text {
+                                                        text: "IP: " + app.ttLocalIp + ":" + app.ttServerPort + "  ·  UDP 7332"
+                                                        color: win.textPrimary; font.family: win.fontMono; font.pixelSize: 12
+                                                    }
+                                                }
+                                            }
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 10
+                                                Text { text: app.tr.tt_clients_lbl + " " + app.ttClients; color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 12; Layout.fillWidth: true }
+                                                Text { text: app.ttSpeedText; color: win.cyanBright; font.family: win.fontMono; font.pixelSize: 12; font.weight: Font.Bold }
+                                            }
+                                            Text {
+                                                visible: app.ttCurrentPkg !== ""
+                                                text: "→ " + app.ttCurrentPkg
+                                                color: win.cyanBright; font.family: win.fontBody; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true
+                                            }
+                                            Text {
+                                                text: app.tr.tt_server_hint
+                                                color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                            }
+                                            Item { Layout.fillHeight: true }
+                                            ActionPill {
+                                                Layout.fillWidth: true; implicitHeight: 40; primary: !app.ttServerRunning
+                                                label: app.ttServerRunning ? app.tr.tt_stop_server : app.tr.tt_start_server
+                                                onClicked: app.toggleTransferServer(win.ttSelectedNames())
+                                            }
+                                        }
+
+                                        // ---- MODE: USB ----
+                                        ColumnLayout {
+                                            visible: win.ttMode === "usb"
+                                            Layout.fillWidth: true; Layout.fillHeight: true; spacing: 10
+                                            RowLayout {
+                                                spacing: 8
+                                                NavIcon { width: 20; height: 20; kind: "usb"; strokeColor: win.emerald }
+                                                Text { text: app.tr.tt_mode_usb; color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 17; font.weight: Font.Bold; Layout.fillWidth: true }
+                                            }
+                                            Text { text: app.tr.tt_dest_usb; color: win.textMuted; font.pixelSize: 12; font.weight: Font.DemiBold }
+                                            Flow {
+                                                Layout.fillWidth: true; spacing: 6
+                                                Repeater {
+                                                    model: app.ttDrives
+                                                    delegate: ActionPill {
+                                                        implicitHeight: 30; label: modelData.label
+                                                        active: app.ttSelectedUsb === modelData.path
+                                                        onClicked: app.selectUsbDrive(modelData.path)
+                                                    }
+                                                }
+                                            }
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 8
+                                                Rectangle {
+                                                    Layout.fillWidth: true; implicitHeight: 34; radius: 8
+                                                    color: win.inputBg; border.width: 1; border.color: win.borderColor
+                                                    Text {
+                                                        anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; verticalAlignment: Text.AlignVCenter
+                                                        text: app.ttSelectedUsb ? (app.ttSelectedUsb.replace(/[\\\/]+$/, "") + "\\install") : app.tr.tt_no_drive
+                                                        color: app.ttSelectedUsb ? win.textPrimary : win.textMuted; font.family: win.fontMono; font.pixelSize: 11; elide: Text.ElideMiddle
+                                                    }
+                                                }
+                                                SoftButton { label: app.tr.btn_change; implicitHeight: 34; onClicked: app.chooseUsbDest() }
+                                            }
+                                            Item { Layout.fillHeight: true }
+                                            ActionPill {
+                                                Layout.fillWidth: true; implicitHeight: 40; primary: true
+                                                enabled: !app.ttBusy && (app.ttPackages || []).length > 0
+                                                opacity: enabled ? 1.0 : 0.45
+                                                label: app.tr.tt_btn_send_usb + (win.ttSelectedCount > 0 ? (" (" + win.ttSelectedCount + ")") : "")
+                                                onClicked: app.sendToUsb(win.ttSelectedPaths())
+                                            }
+                                        }
+
+                                        // ---- MODE: SD ----
+                                        ColumnLayout {
+                                            visible: win.ttMode === "sd"
+                                            Layout.fillWidth: true; Layout.fillHeight: true; spacing: 10
+                                            RowLayout {
+                                                spacing: 8
+                                                NavIcon { width: 20; height: 20; kind: "sd"; strokeColor: "#38BDF8" }
+                                                Text { text: app.tr.tt_mode_sd; color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 17; font.weight: Font.Bold; Layout.fillWidth: true }
+                                            }
+                                            Text { text: app.tr.tt_dest_sd; color: win.textMuted; font.pixelSize: 12; font.weight: Font.DemiBold }
+                                            Flow {
+                                                Layout.fillWidth: true; spacing: 6
+                                                Repeater {
+                                                    model: app.ttDrives
+                                                    delegate: ActionPill {
+                                                        implicitHeight: 30; label: modelData.label + (modelData.is_wiiu_sd ? " · Wii U" : "")
+                                                        active: app.ttSelectedSd === modelData.path
+                                                        onClicked: app.selectSdDrive(modelData.path)
+                                                    }
+                                                }
+                                            }
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 8
+                                                Rectangle {
+                                                    Layout.fillWidth: true; implicitHeight: 34; radius: 8
+                                                    color: win.inputBg; border.width: 1; border.color: win.borderColor
+                                                    Text {
+                                                        anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; verticalAlignment: Text.AlignVCenter
+                                                        text: app.ttSelectedSd ? (app.ttSelectedSd.replace(/[\\\/]+$/, "") + "\\install") : app.tr.tt_no_drive
+                                                        color: app.ttSelectedSd ? win.textPrimary : win.textMuted; font.family: win.fontMono; font.pixelSize: 11; elide: Text.ElideMiddle
+                                                    }
+                                                }
+                                                SoftButton { label: app.tr.btn_change; implicitHeight: 34; onClicked: app.chooseSdDest() }
+                                            }
+                                            Item { Layout.fillHeight: true }
+                                            ActionPill {
+                                                Layout.fillWidth: true; implicitHeight: 40; primary: true
+                                                enabled: !app.ttBusy && (app.ttPackages || []).length > 0
+                                                opacity: enabled ? 1.0 : 0.45
+                                                label: app.tr.tt_btn_send_sd + (win.ttSelectedCount > 0 ? (" (" + win.ttSelectedCount + ")") : "")
+                                                onClicked: app.sendToSd(win.ttSelectedPaths())
+                                            }
+                                        }
+
+                                        // ---- MODE: ANDROID (DIRECT USB TO /WiiU_Transfer) ----
+                                        ColumnLayout {
+                                            visible: win.ttMode === "android"
+                                            Layout.fillWidth: true; Layout.fillHeight: true; spacing: 12
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 8
+                                                NavIcon { width: 20; height: 20; kind: "android"; strokeColor: "#22C55E" }
+                                                Text { text: app.tr.tt_mode_android; color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 17; font.weight: Font.Bold; Layout.fillWidth: true }
+                                                SoftButton { implicitHeight: 28; label: app.tr.gdir_refresh; onClicked: app.refreshTransferTools() }
+                                            }
+
+                                            // Detected Android device + destination path card
+                                            Rectangle {
+                                                Layout.fillWidth: true; implicitHeight: andDevCol.implicitHeight + 22; radius: 12
+                                                color: win.cardInner; border.width: 1; border.color: app.ttAndroidDevices.length > 0 ? win.emeraldBorder : win.borderColor
+                                                ColumnLayout {
+                                                    id: andDevCol; anchors.fill: parent; anchors.margins: 11; spacing: 8
+                                                    RowLayout {
+                                                        Layout.fillWidth: true; spacing: 6
+                                                        Rectangle { width: 8; height: 8; radius: 4; color: (app.ttAndroidDevices.length > 0 || app.ttManualAndroidDir !== "") ? win.emerald : win.textMuted }
+                                                        Text { text: app.tr.tt_dest_android; color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold; Layout.fillWidth: true }
+                                                    }
+                                                    Flow {
+                                                        visible: app.ttAndroidDevices.length > 0
+                                                        Layout.fillWidth: true; spacing: 6
+                                                        Repeater {
+                                                            model: app.ttAndroidDevices
+                                                            delegate: ActionPill {
+                                                                implicitHeight: 30; label: modelData.label
+                                                                active: app.ttSelectedAndroidId === modelData.id && app.ttManualAndroidDir === ""
+                                                                onClicked: app.selectAndroidDevice(modelData.id)
+                                                            }
+                                                        }
+                                                    }
+                                                    RowLayout {
+                                                        Layout.fillWidth: true; spacing: 8
+                                                        Rectangle {
+                                                            Layout.fillWidth: true; implicitHeight: 34; radius: 8
+                                                            color: win.inputBg; border.width: 1; border.color: win.borderColor
+                                                            Text {
+                                                                anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; verticalAlignment: Text.AlignVCenter
+                                                                text: app.ttManualAndroidDir
+                                                                      ? (app.ttManualAndroidDir.replace(/[\\\/]+$/, "") + "\\WiiU_Transfer")
+                                                                      : (app.ttAndroidDevices.length > 0 ? "/WiiU_Transfer (Android USB)" : app.tr.tt_no_android)
+                                                                color: (app.ttManualAndroidDir || app.ttAndroidDevices.length > 0) ? win.textPrimary : win.textMuted
+                                                                font.family: win.fontMono; font.pixelSize: 11; elide: Text.ElideMiddle
+                                                            }
+                                                        }
+                                                        SoftButton { label: app.tr.btn_change; implicitHeight: 34; onClicked: app.chooseAndroidManualDir() }
+                                                    }
+                                                }
+                                            }
+
+                                            // Primary Action Button: Send directly to Android over USB
+                                            ActionPill {
+                                                Layout.fillWidth: true; implicitHeight: 42; primary: true
+                                                enabled: !app.ttBusy && (app.ttPackages || []).length > 0
+                                                opacity: enabled ? 1.0 : 0.45
+                                                label: app.tr.tt_btn_send_android + (win.ttSelectedCount > 0 ? (" (" + win.ttSelectedCount + ")") : "")
+                                                onClicked: app.sendToAndroid(win.ttSelectedPaths())
+                                            }
+
+                                            Item { Layout.fillHeight: true }
+
+                                            // QR Card for Android APK (crisp HD QR + click to enlarge)
+                                            Rectangle {
+                                                Layout.fillWidth: true; implicitHeight: 132; radius: 12
+                                                color: win.cardInner; border.width: 1; border.color: win.borderColor
+                                                RowLayout {
+                                                    anchors.fill: parent; anchors.margins: 10; spacing: 12
+                                                    Rectangle {
+                                                        Layout.preferredWidth: 110; Layout.preferredHeight: 110; radius: 9
+                                                        color: "#FFFFFF"
+                                                        border.width: qrCardMa.containsMouse ? 2 : 1
+                                                        border.color: qrCardMa.containsMouse ? win.cyan : win.borderLight
+                                                        clip: true
+                                                        Image {
+                                                            anchors.fill: parent; anchors.margins: 4
+                                                            source: app.qrAndroidUrl
+                                                            fillMode: Image.PreserveAspectFit
+                                                            smooth: false; mipmap: false
+                                                        }
+                                                        MouseArea {
+                                                            id: qrCardMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                            onClicked: { win.qrZoomKind = "apk"; win.qrZoomOpen = true }
+                                                        }
+                                                    }
+                                                    ColumnLayout {
+                                                        Layout.fillWidth: true; spacing: 4
+                                                        Text { text: app.tr.tt_qr_title; color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 12; font.weight: Font.Bold; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                                        Text { text: app.tr.tt_qr_sub; color: win.textMuted; font.family: win.fontBody; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                                        SoftButton {
+                                                            implicitHeight: 26; label: app.tr.tt_btn_download_apk + " (v" + app.ttLatestVersion + ") ↗"
+                                                            onClicked: Qt.openUrlExternally(app.androidApkUrl)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // Shared Copy Progress / Completion / Error feedback
+                                        ColumnLayout {
+                                            visible: app.ttBusy || app.ttDoneText !== "" || app.ttErrorText !== ""
+                                            Layout.fillWidth: true; spacing: 6
+                                            RowLayout {
+                                                visible: app.ttBusy; Layout.fillWidth: true
+                                                Text { text: app.ttStatusText || "..."; color: win.textPrimary; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
+                                                Text { text: Math.round(app.ttProgress * 100) + "%"; color: win.cyanBright; font.family: win.fontMono; font.pixelSize: 11; font.weight: Font.Bold }
+                                                SoftButton { implicitHeight: 24; label: app.tr.btn_cancel; onClicked: app.cancelTransferCopy() }
+                                            }
+                                            Rectangle {
+                                                visible: app.ttBusy; Layout.fillWidth: true; height: 8; radius: 4; color: win.trackBg; clip: true
+                                                Rectangle { height: parent.height; radius: 4; width: parent.width * Math.max(0.04, Math.min(1, app.ttProgress)); color: win.cyan }
+                                            }
+                                            Rectangle {
+                                                visible: app.ttDoneText !== ""
+                                                Layout.fillWidth: true; implicitHeight: ttDoneLbl.implicitHeight + 16; radius: 9
+                                                color: win.emeraldFill; border.width: 1; border.color: win.emeraldBorder
+                                                Text {
+                                                    id: ttDoneLbl; anchors.fill: parent; anchors.margins: 8
+                                                    text: "✓ " + app.ttDoneText
+                                                    color: win.emeraldBadgeTxt; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.Bold; wrapMode: Text.WordWrap
+                                                }
+                                            }
+                                            Rectangle {
+                                                visible: app.ttErrorText !== ""
+                                                Layout.fillWidth: true; implicitHeight: ttErrLbl.implicitHeight + 16; radius: 9
+                                                color: win.dangerBg; border.width: 1; border.color: win.dangerBorder
+                                                Text {
+                                                    id: ttErrLbl; anchors.fill: parent; anchors.margins: 8
+                                                    text: app.ttErrorText
+                                                    color: win.dangerText; font.family: win.fontBody; font.pixelSize: 11; wrapMode: Text.WordWrap
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    Shortcut { sequences: [StandardKey.Open]; enabled: !win.blocked; onActivated: { win.page = "build"; app.chooseGame() } }
-    Shortcut { sequence: "F1"; enabled: !win.blocked; onActivated: win.page = "help" }
-    Shortcut { sequences: ["Return", "Enter"]; enabled: dialogLayer.visible && !noPill.hasFocus; onActivated: app.answer(true) }
-    Shortcut { sequence: "Escape"; enabled: win.blocked; onActivated: dialogLayer.visible ? app.answer(false) : (cardMenu.visible = artMenu.visible = previewDialog.visible = false) }
+    // ==================== GAMES DIRECTORY MODAL OVERLAY ====================
+    Rectangle {
+        id: gdirOverlay
+        visible: app.gamesDirOpen
+        anchors.fill: parent
+        color: Qt.rgba(0, 0, 0, 0.72)
+        z: 96
+        onVisibleChanged: {
+            if (visible) {
+                win.gdirClearSelection()
+                win.gdirSearch = ""
+            }
+        }
+        MouseArea { anchors.fill: parent; onClicked: app.closeGamesDirectory() }
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(win.width - 80, 820)
+            height: Math.min(win.height - 70, 620)
+            radius: 16
+            color: win.cardColor
+            border.width: 1.5; border.color: win.cyanPillBorder
+            MouseArea { anchors.fill: parent } // absorb clicks inside modal
+
+            ColumnLayout {
+                anchors.fill: parent; anchors.margins: 18; spacing: 12
+
+                // Header
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 10
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: 3
+                        RowLayout {
+                            spacing: 8
+                            Text {
+                                text: app.tr.gdir_title
+                                color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 19; font.weight: Font.Bold
+                            }
+                            Rectangle {
+                                implicitHeight: 22; implicitWidth: gdirLiveRow.implicitWidth + 14; radius: 11
+                                color: app.gamesDirScanning ? win.cyanPillBg : win.emeraldFill
+                                border.width: 1; border.color: app.gamesDirScanning ? win.cyan : win.emeraldBorder
+                                RowLayout {
+                                    id: gdirLiveRow; anchors.centerIn: parent; spacing: 5
+                                    Rectangle { width: 6; height: 6; radius: 3; color: app.gamesDirScanning ? win.cyanBright : win.emerald }
+                                    Text {
+                                        text: app.gamesDirScanning ? app.tr.gdir_scanning : app.tr.gdir_live
+                                        color: app.gamesDirScanning ? win.cyanBright : win.emeraldBadgeTxt
+                                        font.family: win.fontBody; font.pixelSize: 10; font.weight: Font.DemiBold
+                                    }
+                                }
+                            }
+                        }
+                        Text {
+                            text: app.gamesDir || app.tr.games_dir_unset
+                            color: win.textMuted; font.family: win.fontMono; font.pixelSize: 11
+                            elide: Text.ElideMiddle; Layout.fillWidth: true
+                        }
+                    }
+                    SoftButton { label: app.tr.gdir_change_folder; implicitHeight: 30; onClicked: app.changeGamesDirectory() }
+                    SoftButton { label: app.tr.gdir_refresh; implicitHeight: 30; onClicked: app.refreshGamesDirectory() }
+                    Rectangle {
+                        width: 30; height: 30; radius: 15
+                        color: gdirCloseMa.containsMouse ? win.softBtnHover : win.softBtnBg
+                        border.width: 1; border.color: win.borderLight
+                        Text { anchors.centerIn: parent; text: "✕"; color: win.textPrimary; font.pixelSize: 12; font.weight: Font.Bold }
+                        MouseArea { id: gdirCloseMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: app.closeGamesDirectory() }
+                    }
+                }
+
+                // Search & Selection toolbar
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 8
+                    Rectangle {
+                        Layout.fillWidth: true; implicitHeight: 34; radius: 9
+                        color: win.inputBg; border.width: 1; border.color: gdirSearchInput.activeFocus ? win.cyan : win.borderLight
+                        TextInput {
+                            id: gdirSearchInput
+                            anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12
+                            verticalAlignment: TextInput.AlignVCenter
+                            color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 13
+                            selectByMouse: true; clip: true
+                            text: win.gdirSearch
+                            onTextChanged: win.gdirSearch = text
+                            Text {
+                                visible: !parent.text
+                                anchors.fill: parent; verticalAlignment: Text.AlignVCenter
+                                text: app.tr.gdir_search
+                                color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12
+                            }
+                        }
+                    }
+                    SoftButton { label: app.tr.gdir_select_all; implicitHeight: 32; onClicked: win.gdirSelectAllVisible() }
+                    SoftButton { visible: win.gdirSelectedCount > 0; label: app.tr.gdir_clear_sel; implicitHeight: 32; onClicked: win.gdirClearSelection() }
+                    Text {
+                        property int totalVis: win.gdirFiltered().length
+                        text: totalVis + " " + app.tr.gdir_games_found + (win.gdirSelectedCount > 0 ? (" · " + win.gdirSelectedCount + " " + app.tr.gdir_selected_count) : "")
+                        color: win.gdirSelectedCount > 0 ? win.cyanBright : win.textMuted
+                        font.family: win.fontBody; font.pixelSize: 12; font.weight: win.gdirSelectedCount > 0 ? Font.DemiBold : Font.Normal
+                    }
+                }
+
+                // Games list
+                Rectangle {
+                    Layout.fillWidth: true; Layout.fillHeight: true
+                    radius: 12; color: win.railColor; border.width: 1; border.color: win.borderColor
+                    clip: true
+
+                    Text {
+                        visible: !app.gamesDirScanning && win.gdirFiltered().length === 0
+                        anchors.centerIn: parent; width: parent.width - 40
+                        text: app.tr.gdir_empty
+                        color: win.textMuted; font.family: win.fontBody; font.pixelSize: 13
+                        horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                    }
+
+                    ListView {
+                        id: gdirList
+                        anchors.fill: parent; anchors.margins: 8
+                        spacing: 6; clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        model: win.gdirFiltered()
+                        ScrollBar.vertical: ScrollBar {
+                            policy: ScrollBar.AsNeeded; width: 7
+                            contentItem: Rectangle {
+                                implicitWidth: 6; radius: 3
+                                color: parent.pressed ? win.cyan : (parent.hovered ? win.borderLight : win.borderColor)
+                            }
+                        }
+                        delegate: Rectangle {
+                            id: gdirRow
+                            width: gdirList.width - (gdirList.contentHeight > gdirList.height ? 12 : 0)
+                            implicitHeight: 60; radius: 10
+                            property bool checked: !!win.gdirSelected[modelData.path]
+                            color: checked ? win.pillActiveBg : (gdirRowMa.containsMouse ? win.cardHoverBg : win.cardInner)
+                            border.width: checked ? 1.5 : 1
+                            border.color: checked ? win.cyan : (gdirRowMa.containsMouse ? win.borderLight : win.borderColor)
+
+                            MouseArea {
+                                id: gdirRowMa
+                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: win.gdirToggle(modelData.path)
+                                onDoubleClicked: app.openFromDirectory(modelData.path)
+                            }
+
+                            RowLayout {
+                                anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 12
+
+                                // Checkbox
+                                Rectangle {
+                                    Layout.preferredWidth: 20; Layout.preferredHeight: 20; radius: 6
+                                    color: gdirRow.checked ? win.cyan : win.inputBg
+                                    border.width: 1.5; border.color: gdirRow.checked ? win.cyan : win.borderLight
+                                    Text {
+                                        visible: gdirRow.checked; anchors.centerIn: parent
+                                        text: "✓"; color: "#07131A"; font.pixelSize: 12; font.weight: Font.Bold
+                                    }
+                                }
+
+                                // Thumbnail
+                                Rectangle {
+                                    Layout.preferredWidth: 44; Layout.preferredHeight: 44; radius: 8
+                                    color: win.bgColor; border.width: 1; border.color: win.borderLight; clip: true
+                                    Image {
+                                        anchors.fill: parent
+                                        source: modelData.cover || modelData.icon || app.newLogoUrl
+                                        fillMode: Image.PreserveAspectCrop; smooth: true; mipmap: true
+                                    }
+                                }
+
+                                // Name & metadata
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 2
+                                    Text {
+                                        text: modelData.name
+                                        color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 14; font.weight: Font.DemiBold
+                                        elide: Text.ElideRight; Layout.fillWidth: true
+                                    }
+                                    RowLayout {
+                                        spacing: 8
+                                        Text {
+                                            text: (modelData.product ? modelData.product + " · " : "") + (modelData.titleId ? modelData.titleId + " · " : "") + modelData.ext + " · " + modelData.sizeText
+                                            color: win.textMuted; font.family: win.fontMono; font.pixelSize: 11
+                                            elide: Text.ElideRight; Layout.fillWidth: true
+                                        }
+                                    }
+                                }
+
+                                // Quick open single game button
+                                SoftButton {
+                                    label: app.tr.gdir_open_one
+                                    implicitHeight: 28
+                                    onClicked: app.openFromDirectory(modelData.path)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Footer actions
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 10
+                    Text {
+                        text: app.tr.gdir_double_click
+                        color: win.textMuted; font.family: win.fontBody; font.pixelSize: 11
+                        Layout.fillWidth: true; elide: Text.ElideRight
+                    }
+                    SoftButton {
+                        visible: win.gdirSelectedCount === 1
+                        label: app.tr.gdir_open_one
+                        implicitHeight: 36
+                        onClicked: {
+                            var sel = win.gdirSelectedPaths()
+                            if (sel.length === 1) app.openFromDirectory(sel[0])
+                        }
+                    }
+                    ActionPill {
+                        enabled: win.gdirSelectedCount > 0
+                        opacity: enabled ? 1.0 : 0.45
+                        primary: true
+                        implicitHeight: 36
+                        label: app.tr.gdir_add_queue + (win.gdirSelectedCount > 0 ? (" (" + win.gdirSelectedCount + ")") : "")
+                        onClicked: {
+                            var sel = win.gdirSelectedPaths()
+                            if (sel.length > 0) {
+                                app.addMultipleToQueue(sel)
+                                win.gdirClearSelection()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== SMOOTH BUILD-COMPLETE -> TRANSFER TRANSITION OVERLAY ====================
+    Rectangle {
+        id: buildDoneBackdrop
+        visible: opacity > 0.01
+        opacity: win.buildDoneOverlay ? 1.0 : 0.0
+        anchors.fill: parent
+        color: Qt.rgba(0, 0, 0, 0.72)
+        z: 94
+        Behavior on opacity { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+        MouseArea { anchors.fill: parent }
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(win.width - 80, 460)
+            implicitHeight: bdoCol.implicitHeight + 44
+            radius: 18
+            color: win.cardColor
+            border.width: 1.5; border.color: win.emeraldBorder
+            scale: win.buildDoneOverlay ? 1.0 : 0.94
+            Behavior on scale { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+
+            ColumnLayout {
+                id: bdoCol
+                anchors.fill: parent; anchors.margins: 22; spacing: 14
+
+                Rectangle {
+                    Layout.alignment: Qt.AlignHCenter
+                    width: 58; height: 58; radius: 29
+                    color: win.emeraldFill; border.width: 2; border.color: win.emerald
+                    Text { anchors.centerIn: parent; text: "✓"; color: win.emerald; font.pixelSize: 28; font.weight: Font.Bold }
+                }
+
+                Text {
+                    Layout.alignment: Qt.AlignHCenter; Layout.fillWidth: true
+                    text: app.tr.build_done_title
+                    color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 21; font.weight: Font.Bold
+                    horizontalAlignment: Text.AlignHCenter
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    text: app.tr.tt_next_step_desc
+                    color: win.textMuted; font.family: win.fontBody; font.pixelSize: 13
+                    horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                }
+
+                // Smooth animated countdown bar
+                ColumnLayout {
+                    Layout.fillWidth: true; spacing: 5
+                    Text {
+                        Layout.alignment: Qt.AlignHCenter
+                        text: app.tr.tt_opening_transfer
+                        color: win.cyanBright; font.family: win.fontBody; font.pixelSize: 11; font.weight: Font.DemiBold
+                    }
+                    Rectangle {
+                        id: bdoTrack
+                        Layout.fillWidth: true; height: 6; radius: 3; color: win.trackBg; clip: true
+                        Rectangle {
+                            id: bdoFill
+                            height: parent.height; radius: 3
+                            width: 0
+                            gradient: Gradient {
+                                orientation: Gradient.Horizontal
+                                GradientStop { position: 0.0; color: win.emerald }
+                                GradientStop { position: 1.0; color: win.cyanBright }
+                            }
+                            NumberAnimation {
+                                id: bdoBarAnim
+                                target: bdoFill; property: "width"
+                                from: 0; to: bdoTrack.width; duration: 2550
+                                running: win.buildDoneOverlay
+                                easing.type: Easing.InOutQuad
+                            }
+                        }
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 10
+                    Item { Layout.fillWidth: true }
+                    SoftButton {
+                        label: app.tr.tt_stay_here
+                        implicitHeight: 34
+                        onClicked: {
+                            ttTransitionTimer.stop()
+                            win.buildDoneOverlay = false
+                        }
+                    }
+                    ActionPill {
+                        primary: true; implicitHeight: 34
+                        label: app.tr.tt_go_now + " →"
+                        onClicked: {
+                            ttTransitionTimer.stop()
+                            win.buildDoneOverlay = false
+                            win.ttMode = ""
+                            win.ttJustBuilt = true
+                            win.page = "transfer"
+                            app.refreshTransferTools()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== ANDROID APK QR ZOOM LIGHTBOX ====================
+    Rectangle {
+        visible: win.qrZoomOpen
+        anchors.fill: parent; color: Qt.rgba(0, 0, 0, 0.80); z: 97
+        MouseArea { anchors.fill: parent; onClicked: win.qrZoomOpen = false }
+        Rectangle {
+            anchors.centerIn: parent
+            width: 390; implicitHeight: qrZoomCol.implicitHeight + 36
+            radius: 18; color: win.cardColor; border.width: 1.5; border.color: win.cyan
+            MouseArea { anchors.fill: parent }
+            ColumnLayout {
+                id: qrZoomCol; anchors.fill: parent; anchors.margins: 18; spacing: 12
+                RowLayout {
+                    Layout.fillWidth: true
+                    Text {
+                        text: win.qrZoomKind === "wifi" ? app.ttAndroidWifiUrl : app.tr.tt_qr_title
+                        color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 15; font.weight: Font.Bold
+                        Layout.fillWidth: true; elide: Text.ElideRight
+                    }
+                    Rectangle {
+                        width: 28; height: 28; radius: 14; color: win.softBtnBg; border.width: 1; border.color: win.borderLight
+                        Text { anchors.centerIn: parent; text: "✕"; color: win.textPrimary; font.pixelSize: 11; font.weight: Font.Bold }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: win.qrZoomOpen = false }
+                    }
+                }
+                Rectangle {
+                    Layout.alignment: Qt.AlignHCenter
+                    width: 330; height: 330; radius: 14; color: "#FFFFFF"
+                    Image {
+                        anchors.fill: parent; anchors.margins: 12
+                        source: win.qrZoomKind === "wifi" ? app.ttAndroidWifiQrUrl : app.qrAndroidUrl
+                        fillMode: Image.PreserveAspectFit
+                        smooth: false; mipmap: false
+                    }
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: win.qrZoomKind === "wifi" ? app.tr.tt_android_wifi_hint : app.tr.tt_qr_sub
+                    color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12
+                    horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                }
+                ActionPill {
+                    visible: win.qrZoomKind !== "wifi"
+                    Layout.alignment: Qt.AlignHCenter; primary: true; implicitHeight: 34
+                    label: app.tr.tt_btn_download_apk + " (v" + app.ttLatestVersion + ") ↗"
+                    onClicked: Qt.openUrlExternally(app.androidApkUrl)
+                }
+            }
+        }
+    }
+
+    // ==================== LIGHTBOX ZOOM FOR WII U PREVIEW ====================
+    Rectangle {
+        visible: win.zoomKind !== ""
+        anchors.fill: parent; color: Qt.rgba(0, 0, 0, 0.80); z: 95
+        MouseArea { anchors.fill: parent; onClicked: win.zoomKind = "" }
+        Rectangle {
+            readonly property bool isIcon: win.zoomKind === "icon"
+            readonly property real maxW: Math.min(win.width - 120, isIcon ? 360 : 960)
+            width: isIcon ? maxW : Math.min(maxW, (win.height - 140) * 16 / 9)
+            height: isIcon ? width : width * 9 / 16
+            anchors.centerIn: parent
+            radius: isIcon ? 28 : 12
+            color: win.cardColor; border.width: 2; border.color: win.cyan; clip: true
+            StartupPreview {
+                anchors.fill: parent
+                kind: win.zoomKind || "tv"
+                enlarged: true
+            }
+        }
+    }
+
+    // ==================== IN-APP MODAL DIALOG ====================
+    Rectangle {
+        visible: app.dialog !== null && app.dialog !== undefined
+        anchors.fill: parent; color: Qt.rgba(0, 0, 0, 0.7); z: 99
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(win.width - 60, 480)
+            implicitHeight: dc.implicitHeight + 36; radius: 14
+            color: win.cardColor; border.width: 1.5
+            border.color: (app.dialog && app.dialog.tone === "error") ? win.redBright : win.cyan
+            ColumnLayout {
+                id: dc; anchors.fill: parent; anchors.margins: 18; spacing: 12
+                Text { text: app.dialog ? (app.dialog.title || "") : ""; color: win.textPrimary; font.pixelSize: 16; font.weight: Font.Bold; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                Text { text: app.dialog ? (app.dialog.message || "") : ""; color: win.textMuted; font.pixelSize: 13; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 8
+                    Item { Layout.fillWidth: true }
+                    SoftButton { visible: app.dialog && app.dialog.no && app.dialog.no !== ""; label: app.dialog ? (app.dialog.no || "No") : "No"; onClicked: app.answer(false) }
+                    ActionPill { label: app.dialog ? (app.dialog.yes || "OK") : "OK"; primary: true; onClicked: app.answer(true) }
+                }
+            }
+        }
+    }
 }

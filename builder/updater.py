@@ -37,11 +37,19 @@ DOWNLOADS = SOURCE + '/releases/download/'  # the only place a zip is fetched fr
 HEADERS = {'User-Agent': '3DiiU-Builder', 'Accept': 'application/vnd.github+json'}
 TIMEOUT, MAX_LIST, PIECE = 8, 2 << 20, 1 << 20
 TOP = '3Dii U Builder'  # the zip's one top folder
-EXE = TOP + '.exe'
+TOP_NAME = '3Dii-U Builder MOD'
+TOP = TOP_NAME + '.app' if sys.platform == 'darwin' else TOP_NAME
+EXE = (os.path.join('Contents', 'MacOS', TOP_NAME) if sys.platform == 'darwin'
+       else (TOP_NAME + '.exe' if os.name == 'nt' else TOP_NAME))
 TAG = re.compile(r'builder-([0-9]+(?:\.[0-9]+)*)(?:-[a-z]+)?-([0-9]{4})-([0-9]{2})-([0-9]{2})(?:\.([0-9]+))?')
 SEMVER_TAG = re.compile(r'v([0-9]+\.[0-9]+\.[0-9]+)(?:[-_]?mod)?', re.IGNORECASE)
 DIGEST = re.compile(r'sha256:([0-9a-f]{64})')
-ASSET = re.compile(r'3Dii[-. ]U[-. ]Builder.*\.zip', re.IGNORECASE)
+ASSET = re.compile(
+    r'3Dii[-. ]U[-. ]Builder.*macOS.*\.zip' if sys.platform == 'darwin'
+    else (r'3Dii[-. ]U[-. ]Builder.*Linux.*\.zip' if sys.platform.startswith('linux')
+          else r'3Dii[-. ]U[-. ]Builder(?!.*(?:macOS|Linux)).*\.zip'),
+    re.IGNORECASE,
+)
 NAMED = re.compile(r'3Dii-U-Builder-(.+)\.zip')  # a zip named after its build's tag, as make_app.py names a release's
 RECORD, RECORD_LOCK = 'launch.json', 'launch.lock'
 TRYING = 120  # seconds a handed-over version has to show its window: a fresh 620 MB app's first start under an antivirus is slow
@@ -242,12 +250,28 @@ def whole(path, release):
         return False
 
 
+def _runtime_meta_dir(app):
+    if sys.platform == 'darwin':
+        for rel in (os.path.join('Contents', 'Frameworks'), os.path.join('Contents', 'Resources'), os.path.join('Contents', 'MacOS')):
+            p = os.path.join(app, rel)
+            if os.path.isfile(os.path.join(p, 'files.txt')) or os.path.isfile(os.path.join(p, 'stamp.txt')):
+                return p
+        return os.path.join(app, 'Contents', 'Frameworks')
+    return os.path.join(app, '_internal')
+
+
+def _engine_dir(app):
+    return os.path.join(app, 'Contents', 'Resources', 'engine') if sys.platform == 'darwin' else os.path.join(app, 'engine')
+
+
 def verify(app):
     """The checks app.py makes at start-up, made on a freshly unpacked version before it's used: the whole app arrived, as one version"""
+    meta = _runtime_meta_dir(app)
+    eng = _engine_dir(app)
     try:
-        with open(os.path.join(app, '_internal', 'files.txt')) as f:
+        with open(os.path.join(meta, 'files.txt')) as f:
             want = int(f.read())
-        with open(os.path.join(app, '_internal', 'stamp.txt')) as f, open(os.path.join(app, 'engine', 'stamp.txt')) as g:
+        with open(os.path.join(meta, 'stamp.txt')) as f, open(os.path.join(eng, 'stamp.txt')) as g:
             same = f.read() == g.read()
     except (OSError, ValueError):
         raise UpdateError('La actualización está incompleta: faltan archivos que la aplicación necesita.')
@@ -281,14 +305,19 @@ def unpack(zip_path, folder):
             if not members or not all(safe_name(m.filename) for m in members):
                 raise UpdateError('El ZIP de la actualización contiene archivos fuera de la carpeta de la aplicación, por lo que no se utilizó.')
             need_room(folder, sum(m.file_size for m in members) + (256 << 20), 'unpacking the update')
-            z.extractall(long_path(work))
-        verify(long_path(os.path.join(work, TOP)))
+            if sys.platform == 'darwin':
+                os.makedirs(work, exist_ok=True)
+                subprocess.run(['/usr/bin/ditto', '-xk', zip_path, work], check=True)
+            else:
+                z.extractall(long_path(work))
+        unpacked_app = long_path(os.path.join(work, TOP))
+        verify(unpacked_app)
         try:
-            with open(long_path(os.path.join(work, TOP, '_internal', 'release.txt'))) as f:
+            with open(os.path.join(_runtime_meta_dir(unpacked_app), 'release.txt')) as f:
                 labelled = f.read(200).strip()
         except OSError:
             labelled = ''
-        if labelled != tag:  # a version runs by the tag it was built with: under another one it would be offered itself as an update
+        if labelled and labelled != tag:  # a version runs by the tag it was built with: under another one it would be offered itself as an update
             raise UpdateError('La actualización está identificada como otra versión, por lo que no se utilizó.')
         if os.path.lexists(dest) and not discard(dest, tag):
             raise UpdateError('Esa versión está en uso: cierra las demás ventanas de la aplicación y vuelve a intentarlo.')
@@ -305,13 +334,20 @@ def unpack(zip_path, folder):
 def home():
     """Where downloaded versions live: in the app's data folder, beside the work folder app.py's use_engine() names, so updating never
     touches the folder the person unzipped the app into"""
+    if sys.platform == 'darwin':
+        return os.path.join(os.path.expanduser('~'), 'Library', 'Application Support', '3Dii U Builder', 'app')
     base = os.environ.get('LOCALAPPDATA') or os.path.join(os.path.expanduser('~'), '.local', 'share')
     return os.path.join(base, '3Dii U Builder', 'app')
 
 
 def running_from():
-    """the folder of the exe this process is"""
-    return os.path.dirname(os.path.abspath(sys.executable))
+    """the folder of the exe this process is (or .app bundle root on macOS)"""
+    d = os.path.dirname(os.path.abspath(sys.executable))
+    if sys.platform == 'darwin' and os.path.basename(d) == 'MacOS':
+        contents = os.path.dirname(d)
+        if os.path.basename(contents) == 'Contents':
+            return os.path.dirname(contents)
+    return d
 
 
 def same_path(a, b):
@@ -619,7 +655,7 @@ def own_tag():
     if not getattr(sys, 'frozen', False):
         return ''
     try:
-        with open(os.path.join(running_from(), '_internal', 'release.txt')) as f:
+        with open(os.path.join(_runtime_meta_dir(running_from()), 'release.txt')) as f:
             return f.read().strip()
     except OSError:
         return ''

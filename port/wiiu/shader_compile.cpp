@@ -1,14 +1,16 @@
+#include <atomic>
 // Shaders the shipped set lacks are compiled on the console itself, on a thread of their own, with CafeGLSL's library for the Wii U
 // (third_party/cafeglsl_ppc: version 1.0, where the PC build runs 0.2, and its programs differ: latte_program.h). A miss draws with its
-// fallback meanwhile and takes the real shader once the GPU thread installs it (gfx_pump). The GLSL of every miss goes to the save folder,
-// so the next start compiles it again in the background before the game gets there. The first of the three things 3Dii U needs: no more
-// builds for new areas (2026-11-06).
+// fallback meanwhile and takes the real shader once the GPU thread installs it (gfx_pump). Validated native programs are restored on later
+// starts; the GLSL journal remains the recovery path when a native entry is missing, corrupt, or from another compiler/generator.
 #include <cafeglsl/CafeGLSLCompiler.h>
-#include <coreinit/cache.h>
+#include <cafeglsl/gfd.h>
 #include <coreinit/mutex.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
+#include <gfd.h>
 #include <malloc.h>
+#include <sys/stat.h>
 
 #include <cctype>
 #include <dirent.h>
@@ -21,8 +23,11 @@
 
 #include "latte_program.h"
 #include "shader_compile.h"
+#include "shader_queue.h"
 #include "shadergen.h"
 #include "wiiu.h"
+#include "physical_file.h"
+#include "loader.h"
 
 
 
@@ -33,15 +38,18 @@ struct Job {
     u64 key;
     u32 inputs;
     std::string glsl;
+    bool demanded = false;
     u32 tries = 0;  // compiles that came back hollow (compile_thread)
 };
 OSMutex mutex;
+std::atomic<bool> clear_cache_requested{false};
 std::deque<Job> jobs;
 std::vector<CompileDone> done;
 std::unordered_set<u64> known;  // asked for once: the cache and a live miss may name the same shader
 constexpr u32 STACK = 4 << 20;  // the compiler recurses
 OSThread *compiler;
 volatile OSTime busy_since;  // when the compile in progress began, 0 between compiles
+std::atomic<u32> cache_io_since_ms{0};
 volatile u32 watched;        // reports written about the compile in progress
 
 // How many of a generated vertex shader's inputs (v0 to v15) its code reads: named again after being declared
@@ -66,28 +74,12 @@ u32 inputs_read(const std::string &glsl) {
 const std::string &cache_path() {
     static std::string p;
     if (p.empty()) {
-        char name[48];
-        snprintf(name, sizeof name, "/shader_cache_%016llx.bin", (unsigned long long)gpu::shipped_set_id);
-        p = wiiu::data_dir() + name;
+        char name[180];
+        snprintf(name, sizeof name, "/vol/external01/wiiu/3dii-u/cache/%016llx/shader_cache_%016llx.bin",
+                 (unsigned long long)g_game.program_id, (unsigned long long)gpu::shipped_set_id);
+        p = name;
     }
     return p;
-}
-
-static void cache_drop_old() {
-    const std::string dir = wiiu::data_dir();
-    remove((dir + "/shader_cache.bin").c_str());
-    if (DIR *d = opendir(dir.c_str())) {
-        std::vector<std::string> old;
-        while (dirent *e = readdir(d)) {
-            const std::string n = e->d_name;
-            if (n.rfind("shader_cache_", 0) == 0 && dir + "/" + n != cache_path()) old.push_back(dir + "/" + n);
-        }
-        closedir(d);
-        for (const std::string &o : old) {
-            remove(o.c_str());
-            LOG("[glsl] an older build's cache gone: %s\n", o.c_str());
-        }
-    }
 }
 
 // The file starts with these two words. Its GLSL is what the shader generator of the build that wrote it made of each state, so a build whose
@@ -97,71 +89,83 @@ const u32 kCacheHead[2] = {0x53484443, kShaderGenRevision};  // 'SHDC'
 
 // u8 vs, u8 pad[3], u32 inputs, u64 key, u32 length, the GLSL: this console's own bytes, nobody else reads it
 void cache_append(const Job &j) {
-    wiiu::fs_begin(0xC00B);  // its turn with every other file call
-    if (FILE *f = fopen(cache_path().c_str(), "ab")) {
-        fseek(f, 0, SEEK_END);
-        if (ftell(f) == 0) fwrite(kCacheHead, 1, sizeof kCacheHead, f);
-        const u32 head[5] = {(u32)j.vs << 24, j.inputs, (u32)(j.key >> 32), (u32)j.key, (u32)j.glsl.size()};
-        fwrite(head, 1, sizeof head, f);
-        fwrite(j.glsl.data(), 1, j.glsl.size(), f);
-        fclose(f);
+    cache_io_since_ms.store((u32)OSTicksToMilliseconds(OSGetSystemTime()) + 1, std::memory_order_release);
+    {
+        wiiu::PhysicalFile f;
+        if (f.open(cache_path(), "a")) {
+            const u32 head[5] = {(u32)j.vs << 24, j.inputs, (u32)(j.key >> 32), (u32)j.key, (u32)j.glsl.size()};
+            if ((!f.empty() || f.write(kCacheHead, sizeof kCacheHead)) && f.write(head, sizeof head))
+                f.write(j.glsl.data(), (unsigned)j.glsl.size());
+        }
+        // A missing SD/cache disables persistence, never falls back to Aroma's
+        // redirected fopen path. The compiled shader remains usable in memory.
     }
-    wiiu::fs_end();
-    // No flush of its own: one takes ~400 ms on the card thread, and the game's next file read waits behind it, which stalled Bowser's Inside Story's
-    // battles and NSMB2's menus as their shaders compiled (2026-11-08). The cache goes out with the game's next save or at quitting; lost to a power-off,
-    // it's only compiled again. A journal that fills up first is flushed by the write that finds it full (write_retrying).
+    cache_io_since_ms.store(0, std::memory_order_release);
 }
 
 void cache_load() {
-    cache_drop_old();
-    FILE *f = fopen(cache_path().c_str(), "rb");
-    if (!f) return;
+    wiiu::PhysicalFile f;
+    if (!f.open(cache_path(), "r")) return;
     u32 n = 0, head[5];
-    if (fread(head, 1, sizeof kCacheHead, f) != sizeof kCacheHead || memcmp(head, kCacheHead, sizeof kCacheHead)) {
-        fclose(f);
-        if ((f = fopen(cache_path().c_str(), "wb"))) fclose(f);  // another generator's, or from before the file said whose: emptied
-        LOG("[glsl] the shader cache was another build's generator's: started over\n");
+    if (f.read(head, sizeof kCacheHead) != sizeof kCacheHead || memcmp(head, kCacheHead, sizeof kCacheHead)) {
+        f.close();
+        if (f.open(cache_path(), "w")) f.close();
         return;
     }
-    while (fread(head, 1, sizeof head, f) == sizeof head && head[4] < (1 << 20)) {
+    while (f.read(head, sizeof head) == sizeof head && head[4] < (1 << 20)) {
         Job j{(head[0] >> 24) != 0, true, (u64)head[2] << 32 | head[3], head[1], std::string(head[4], '\0')};
-        if (fread(&j.glsl[0], 1, head[4], f) != head[4]) break;
-        if (known.insert(j.key).second) {
-            jobs.push_back(std::move(j));
-            n++;
-        }
+        if (f.read(j.glsl.data(), head[4]) != head[4]) break;
+        if (known.insert(j.key).second) { jobs.push_back(std::move(j)); n++; }
     }
-    fclose(f);
-    LOG("[glsl] %u shaders from the cache to compile\n", n);
+    LOG("[glsl] %u shaders from physical SD cache; redirected cache I/O disabled\n", n);
 }
 
 int compile_thread(int, void *) {
-    InitGLSLCompiler();
-    LOG("[glsl] compiler %s up\n", GetGLSLCompilerVersion());
     static char info[4096];
-    {  // two known small shaders first: whether compiling works here at all, how long one takes, and that a loop (r600's jump tracker) gets through: in
-        // Cemu it only does with tools/win/patch_cafeglsl_traps.py applied to the library
-        const std::string plain = gen_passthrough_vs();
-        const std::string with_loop = "#version 450\nlayout(location = 0) in vec4 aPos;\nlayout(binding = 0, std140) uniform VS { vec4 f[96]; vec4 uDraw; ivec4 uInt[4]; };\n"
-                                      "void main() { vec4 p = aPos; for (int i = 0; i <= uInt[0].x; i++) p += f[i]; gl_Position = p; }\n";
-        const struct {
-            const char *name;
-            const std::string *glsl;
-        } steps[] = {{"plain", &plain}, {"loop", &with_loop}};
-        for (const auto &s : steps) {
-            LOG("[glsl] test %s: compiling\n", s.name);
-            const OSTime t0 = OSGetSystemTime();
-            GX2VertexShader *v = nullptr;
-            info[0] = 0;
-            watched = 0;
-            busy_since = t0;
-            const GX2ShaderMode m = CompileVertexShader(s.glsl->c_str(), GLSL_COMPILE_BLOCK, &v, info, sizeof info, GLSL_COMPILER_FLAG_NONE);
-            busy_since = 0;
-            LOG("[glsl] test %s: mode %d, %s, %u ms: %.200s\n", s.name, (int)m, v ? "shader made" : "no shader", (u32)OSTicksToMilliseconds(OSGetSystemTime() - t0), info);
-            if (v) FreeVertexShader(v);
+    // Shipped shader packs may cover every draw. Do not initialize cafeglsl
+    // or compile its diagnostic shaders until a real missing shader needs it.
+    // Keep the same warm-up and validation before that first compilation.
+    bool initialized = false;
+    const auto initialize = [&] {
+        InitGLSLCompiler();
+        LOG("[glsl] compiler %s up\n", GetGLSLCompilerVersion());
+        if (g_verbose >= 2) {  // two known small shaders first: whether compiling works here at all, how long one takes, and that a loop (r600's jump tracker) gets through: in
+            // Cemu it only does with tools/win/patch_cafeglsl_traps.py applied to the library
+            const std::string plain = gen_passthrough_vs();
+            const std::string with_loop = "#version 450\nlayout(location = 0) in vec4 aPos;\nlayout(binding = 0, std140) uniform VS { vec4 f[96]; vec4 uDraw; ivec4 uInt[4]; };\n"
+                                          "void main() { vec4 p = aPos; for (int i = 0; i <= uInt[0].x; i++) p += f[i]; gl_Position = p; }\n";
+            const struct {
+                const char *name;
+                const std::string *glsl;
+            } steps[] = {{"plain", &plain}, {"loop", &with_loop}};
+            for (const auto &s : steps) {
+                LOG("[glsl] test %s: compiling\n", s.name);
+                const OSTime t0 = OSGetSystemTime();
+                GX2VertexShader *v = nullptr;
+                info[0] = 0;
+                watched = 0;
+                busy_since = t0;
+                const GX2ShaderMode m = CompileVertexShader(s.glsl->c_str(), GLSL_COMPILE_BLOCK, &v, info, sizeof info, GLSL_COMPILER_FLAG_NONE);
+                busy_since = 0;
+                LOG("[glsl] test %s: mode %d, %s, %u ms: %.200s\n", s.name, (int)m, v ? "shader made" : "no shader", (u32)OSTicksToMilliseconds(OSGetSystemTime() - t0), info);
+                if (v) FreeVertexShader(v);
+            }
         }
-    }
+    };
+    bool persist = true;
     for (;;) {
+        if (clear_cache_requested.exchange(false)) {
+            // Serialize the reset with cache_append on the compiler thread.
+            // Keep the current session's programs usable and the next boot cold.
+            wiiu::PhysicalFile file;
+            if (file.open(cache_path(), "w")) {
+                file.close();
+                persist = false;
+                LOG("[glsl-cache] Current shader cache cleared. Restart the game for a cold shader run.\n");
+            } else {
+                LOG("[glsl-cache] Could not clear the current shader cache. Check SD access.\n");
+            }
+        }
         Job j;
         OSLockMutex(&mutex);
         const bool any = !jobs.empty();
@@ -173,6 +177,10 @@ int compile_thread(int, void *) {
         if (!any) {
             OSSleepTicks(OSMillisecondsToTicks(20));
             continue;
+        }
+        if (!initialized) {
+            initialize();
+            initialized = true;
         }
         const OSTime t0 = OSGetSystemTime();
         CompileDone d{j.vs, j.key, nullptr, nullptr, j.inputs};
@@ -187,6 +195,7 @@ int compile_thread(int, void *) {
         const auto failed = [&](const char *why) { LOG("[glsl] %s %016llx failed in %u ms: %.400s\n", j.vs ? "vertex" : "pixel", (unsigned long long)j.key, ms, why); };
         if (mode == GLSL_SHADER_MODE_ERROR || (!d.vs_shader && !d.ps_shader)) {
             failed(info);
+            shader_compile_discard(d);
             continue;
         }
         LOG("[glsl] %s %016llx compiled in %u ms%s\n", j.vs ? "vertex" : "pixel", (unsigned long long)j.key, ms, j.cached ? ", from the cache" : "");
@@ -194,14 +203,17 @@ int compile_thread(int, void *) {
         // what it's given in its first second or so after starting, and the same source compiles properly afterwards (seen in Cemu,
         // 2026-11-10). One is never installed. It's tried again for a couple of seconds, and then given up, so that a later miss can ask
         // afresh; the CPU shades those draws meanwhile. Fewer inputs than the code reads is no sign of it: the compiler rightly drops an
-        // input that reaches no output, and the same shader comes back that way every time.
-        if (j.vs && (d.vs_shader->size <= 16 || (inputs_read(j.glsl) && !d.vs_shader->attribVarCount))) {
-            FreeVertexShader(d.vs_shader);
+        // input that reaches no output, and the same shader comes back that way every time. Pixel shaders can instead come back as
+        // one fully masked export (AC cold builds); alpha-NEVER draws are already skipped by raster.cpp, before requesting a shader.
+        const bool hollow = j.vs ? d.vs_shader->size <= 16 || (inputs_read(j.glsl) && !d.vs_shader->attribVarCount)
+                                 : latte::hollow_pixel_program(d.ps_shader->program, d.ps_shader->size);
+        if (hollow) {
+            shader_compile_discard(d);
             const bool again = ++j.tries < 8;
-            LOG("[glsl] vertex %016llx came back hollow: %s\n", (unsigned long long)j.key, again ? "trying again" : "given up");
+            LOG("[glsl] %s %016llx came back hollow: %s\n", j.vs ? "vertex" : "pixel", (unsigned long long)j.key, again ? "trying again" : "given up");
             if (again) OSSleepTicks(OSMillisecondsToTicks(250));
             OSLockMutex(&mutex);
-            if (again) jobs.push_front(std::move(j));
+            if (again) compile_queue::enqueue(jobs,std::move(j));
             else known.erase(j.key);
             OSUnlockMutex(&mutex);
             continue;
@@ -209,20 +221,17 @@ int compile_thread(int, void *) {
         // what this compiler writes that a real GPU may not take, put right before anything draws with the program (latte_program.h)
         u32 &resources = j.vs ? d.vs_shader->regs.sq_pgm_resources_vs : d.ps_shader->regs.sq_pgm_resources_ps;
         u32 registers = resources & 0xFF;
-        if (!fit_program(j.vs ? d.vs_shader->program : d.ps_shader->program, j.vs ? d.vs_shader->size : d.ps_shader->size, registers, j.vs ? kVertexRegisters : kPixelRegisters)) {
-            failed("its program isn't laid out as this GPU's are, or has no register to spare");
+        if (!fit_program(j.vs ? d.vs_shader->program : d.ps_shader->program, j.vs ? d.vs_shader->size : d.ps_shader->size, registers, shader_budget::kOrdinary)) {
+            char why[160];
+            snprintf(why, sizeof why, "invalid program/metadata or ordinary-register requirement exceeds %u (declared %u, %u bytes)",
+                     shader_budget::kOrdinary, resources & 255, j.vs ? d.vs_shader->size : d.ps_shader->size);
+            failed(why);
             shader_compile_discard(d);
             continue;
         }
         resources = (resources & ~0xFFu) | registers;
-        if (j.vs) {
-            DCFlushRange(d.vs_shader->program, d.vs_shader->size);
-            DCFlushRange(d.vs_shader, sizeof(*d.vs_shader));
-        } else {
-            DCFlushRange(d.ps_shader->program, d.ps_shader->size);
-            DCFlushRange(d.ps_shader, sizeof(*d.ps_shader));
-        }
-        if (!j.cached) cache_append(j);
+        LOG("[glsl] %s %016llx requires %u ordinary registers\n", j.vs ? "vertex" : "pixel", (unsigned long long)j.key, registers);
+        if (!j.cached && persist) cache_append(j);
         OSLockMutex(&mutex);
         done.push_back(d);
         OSUnlockMutex(&mutex);
@@ -230,6 +239,17 @@ int compile_thread(int, void *) {
     return 0;
 }
 }  // namespace
+
+bool shader_cache_io_stalled(OSTime timeout) {
+    const u32 start = cache_io_since_ms.load(std::memory_order_acquire);
+    return start && (u32)((u32)OSTicksToMilliseconds(OSGetSystemTime()) - (start - 1)) > (u32)OSTicksToMilliseconds(timeout);
+}
+
+bool request_shader_cache_clear() {
+    if (!compiler) return false;
+    clear_cache_requested.store(true);
+    return true;
+}
 
 bool shader_compile_on() { return compiler != nullptr; }
 
@@ -261,6 +281,7 @@ void shader_compile_init() {
     OSSetThreadName(t, "glsl");
     compiler = t;
     OSResumeThread(t);
+    LOG("[glsl] compiler thread ready\n");
 }
 
 // (GPU thread) a compile that has run for 8 s, 16 s, 24 s, 32 s: every thread's state on the log, and the log on the file at once, since the
@@ -274,28 +295,38 @@ void shader_compile_watch() {
     wiiu::log_threads();  // memory only: this is the GPU thread, which never waits for the card
 }
 
-// A draw is waiting for this one, so it goes ahead of everything the cache queued at the start, and a shader the cache queued that a draw now
-// asks for moves up to the front: after a start with a few hundred cached shaders a miss used to wait its turn behind all of them, its draws
-// going through the fallback for as many seconds.
+// Prioritize demanded vertex work, then demanded pixels, then cache warm-up.
+// Repeated demand promotes a cached record without duplicating its compile.
 void shader_compile_request(bool vs, u64 key, std::string glsl, u32 inputs) {
+    static std::unordered_set<u64> reported_vs;  // at most one request diagnostic per vertex key, even if a caller repeats it
+    const char *disposition = "already known (no queued job)";
     OSLockMutex(&mutex);
-    if (known.insert(key).second) jobs.push_front(Job{vs, false, key, inputs, std::move(glsl)});
+    const bool report = vs && reported_vs.insert(key).second;
+    if (known.insert(key).second) {
+        Job j{vs,false,key,inputs,std::move(glsl)};j.demanded=true;
+        compile_queue::enqueue(jobs,std::move(j));
+        disposition = "queued";
+    }
     else
         for (auto it = jobs.begin(); it != jobs.end(); ++it)
             if (it->key == key && it->vs == vs) {
                 Job j = std::move(*it);
                 jobs.erase(it);
-                jobs.push_front(std::move(j));
+                j.demanded=true;
+                compile_queue::enqueue(jobs,std::move(j));
+                disposition = "promoted";
                 break;
             }
     OSUnlockMutex(&mutex);
+    if (report) LOG("[glsl] vertex %016llx request: %s\n", (unsigned long long)key, disposition);
 }
 
 void shader_compile_discard(CompileDone &d) {
-    if (d.vs_shader) FreeVertexShader(d.vs_shader);
-    if (d.ps_shader) FreePixelShader(d.ps_shader);
+    if (d.vs_shader) { if (d.from_gfd) { free(d.vs_shader->program); free(d.vs_shader); } else FreeVertexShader(d.vs_shader); }
+    if (d.ps_shader) { if (d.from_gfd) { free(d.ps_shader->program); free(d.ps_shader); } else FreePixelShader(d.ps_shader); }
     d.vs_shader = nullptr;
     d.ps_shader = nullptr;
+    d.from_gfd = false;
 }
 
 bool shader_compile_take(CompileDone &out) {

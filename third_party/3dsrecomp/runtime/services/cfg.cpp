@@ -1,14 +1,57 @@
 // cfg: system configuration blocks (language, region, user name, ...).
+#include <fstream>
+
 #include "../loader.h"
 #include "../service.h"
 #include "../settings.h"
 #include "services.h"
+#include <fstream>
+
+#ifdef __WIIU__
+#include <coreinit/time.h>
+#include <nn/act/client_cpp.h>
+#endif
 
 namespace kernel {
 
 int g_system_language = -1;
 
+u64 cfg_console_id() {
+    constexpr u64 legacy_id = 0x0000123456789ABCULL;
+#ifdef __WIIU__
+    // Prefer the device hash so CFG, UDS and Download Play agree across launches.
+    // Use a session identity when the account service cannot supply a device hash.
+    static const u64 session_id = [] {
+        alignas(u64) char device_hash[nn::act::DeviceHashSize]{};
+        if (nn::act::Initialize().IsSuccess()) {
+            const bool has_device_hash = nn::act::GetDeviceHash(device_hash).IsSuccess();
+            nn::act::Finalize();
+            if (has_device_hash) {
+                u64 id = 0;
+                for (unsigned char byte : device_hash) id = (id << 8) | byte;
+                if (id && id != legacy_id) return id;
+            }
+        }
+        const u64 id = static_cast<u64>(OSGetTime()) & 0x0000FFFFFFFFFFFFULL;
+        return id && id != legacy_id ? id : legacy_id + 1;
+    }();
+    return session_id;
+#else
+    return legacy_id;
+#endif
+}
+
 u32 cfg_languages() { return regions_languages(g_game.regions); }
+
+int cfg_menu_language(int chosen) {
+    static const int built = [] {
+        std::ifstream file(g_game.dir + "/language.txt");
+        int value;
+        char extra;
+        return file >> value && value >= 0 && value < 12 && !(file >> extra) ? value : -1;
+    }();
+    return pick_language(cfg_languages(), chosen, g_system_language, built);
+}
 
 // 0 JPN, 1 USA, 2 EUR, 3 AUS, 4 CHN, 5 KOR, 6 TWN: of the game's own regions (SMDH), one that has its language (languages.h)
 static u32 cfg_region() {
@@ -16,16 +59,16 @@ static u32 cfg_region() {
     return pick_region(g_game.regions, cfg_language());
 }
 
-static u8 cfg_system_model() {
-    return 0;  // CTR (Old 3DS); Circle Pad Pro is emulated over ir:USER
-}
-
 // The game's language, the same all run, as a game may ask more than once (languages.h): the one picked in the options menu
-// (settings.ini), else the console's own
+// (settings.ini), then the build default and the console's own language.
 int cfg_language() {
     static const int language = [] {
-        if (const char *l = getenv("RECOMP_LANGUAGE")) return atoi(l);
-        return pick_language(cfg_languages(), g_settings.language, g_system_language);
+        if (const char *l = getenv("RECOMP_LANGUAGE")) {
+            char *end;
+            const long value = strtol(l, &end, 10);
+            if (end != l && !*end && value >= 0 && value < 12) return (int)value;
+        }
+        return cfg_menu_language(g_settings.language);
     }();
     return language;
 }
@@ -63,19 +106,10 @@ static void fill_block(u32 id, u32 dst, u32 size) {
         break;
     case 0x00090000:  // console unique id
     case 0x00090001:
-        if (size >= 8) w64(dst, 0x0000123456789ABCull);
+        if (size >= 8) w64(dst, cfg_console_id());
         break;
     case 0x000A0000:  // user name
-        {
-            // MOD: the user name is the player's Mii's (the current Wii U account's), UTF-16LE at 0x1A of its store data
-            const auto mii = player_mii();
-            const u32 max = std::min<u32>(size / 2, 10);
-            for (u32 i = 0; i < max; i++) {
-                const u16 ch = (u16)(mii[0x1A + 2 * i] | mii[0x1B + 2 * i] << 8);
-                if (!ch) break;
-                w16(dst + 2 * i, ch);
-            }
-        }
+        put_utf16(dst, "Mario", std::min<u32>(size / 2, 10));
         break;
     case 0x000A0001:  // birthday
         if (size >= 2) { w8(dst, 1); w8(dst + 1, 1); }
@@ -99,8 +133,8 @@ static void fill_block(u32 id, u32 dst, u32 size) {
     case 0x000D0000:  // EULA version agreed
         if (size >= 4) w32(dst, 0x00007F7F);
         break;
-    case 0x000F0004:  // system model: CTR (or New 3DS for Majora's Mask 3D)
-        w8(dst, cfg_system_model());
+    case 0x000F0004:  // system model: CTR
+        w8(dst, 0);
         break;
     case 0x00100001:
         break;
@@ -118,6 +152,7 @@ static void fill_block(u32 id, u32 dst, u32 size) {
 }
 
 struct Cfg : Service {
+    SERVICE_CHECKPOINT(Cfg)
     using Service::Service;
     void handle(IPC &ipc) override {
         switch (ipc.cmd()) {
@@ -154,7 +189,7 @@ struct Cfg : Service {
             break;
         case 0x0005:  // GetSystemModel
             ipc.ok(2);
-            ipc.set(2, cfg_system_model());
+            ipc.set(2, 0);
             break;
         case 0x0006:  // GetModelNintendo2DS (1: not a 2DS)
             ipc.ok(2);

@@ -14,15 +14,18 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 
 try:
     from pyctr.type.cci import CCIReader
-    from pyctr.type.ncch import NCCHSection
-    import pyctr.crypto.seeddb as sdb
+    from pyctr.type.ncch import NCCHSection, NCCHSeedError
+    from pyctr.crypto.seeddb import MissingSeedError
 except ImportError:
     print("ERROR: 'pyctr' is not installed.")
     print("Run: pip install pyctr pycryptodome")
     sys.exit(1)
+
+SEED_ERRORS = (MissingSeedError, NCCHSeedError)
 
 # Default paths for makerom and key files
 KNOWN_MAKEROM_PATHS = [
@@ -64,7 +67,7 @@ def decrypt_in_place(out_3ds_path):
     """Step 2: full in-place partition decryption with pyctr (supporting SeedDB & 7.x/9.x keys)"""
     print("[2/3] Decrypting partitions (ExeFS, RomFS, ExHeader)...")
     try:
-        with CCIReader(out_3ds_path) as cci:
+        with open(out_3ds_path, "rb") as source, CCIReader(source) as cci:
             parts_to_decrypt = []
             for p_idx, ncch in cci.contents.items():
                 region = cci.sections[p_idx]
@@ -84,6 +87,8 @@ def decrypt_in_place(out_3ds_path):
                             break
                         out_f.write(data)
                         remaining -= len(data)
+    except SEED_ERRORS:
+        raise
     except Exception as e:
         print(f"[!] Decryption error: {e}")
         return False
@@ -93,7 +98,7 @@ def verify(out_3ds_path):
     """Step 3: verification"""
     print("[3/3] Verifying decrypted ROM integrity...")
     try:
-        with CCIReader(out_3ds_path) as cci:
+        with open(out_3ds_path, "rb") as source, CCIReader(source) as cci:
             ncch = cci.contents[0]
             with ncch.exefs.open(".code") as cf:
                 code_header = cf.read(16)
@@ -105,6 +110,8 @@ def verify(out_3ds_path):
                 print(f"  [+] RomFS Root:    {romfs_entries[:6]}")
             print("[SUCCESS] Fully decrypted and ready to play!")
             return True
+    except SEED_ERRORS:
+        raise
     except Exception as e:
         print(f"[!] Verification warning: {e}")
         return False
@@ -124,6 +131,12 @@ def convert_and_decrypt(cia_path, out_3ds_path=None, makerom_path=None):
     if out_3ds_path is None:
         out_dir = os.path.dirname(cia_path)
         out_3ds_path = os.path.join(out_dir, clean_game_name(cia_path))
+    out_3ds_path = os.path.abspath(out_3ds_path)
+    makerom_path = os.path.abspath(shutil.which(makerom_path) or makerom_path)
+    if os.path.normcase(cia_path) == os.path.normcase(out_3ds_path) or (
+            os.path.exists(out_3ds_path) and os.path.samefile(cia_path, out_3ds_path)):
+        print('[!] The output must be a different file from the source CIA.')
+        return False
 
     print(f"\n=======================================================")
     print(f"Input:  {os.path.basename(cia_path)}")
@@ -131,41 +144,26 @@ def convert_and_decrypt(cia_path, out_3ds_path=None, makerom_path=None):
     print(f"=======================================================")
 
     # Step 1: Repackage CIA to CCI container using makerom
-    # makerom.exe on Windows uses ANSI fopen(), so non-ASCII paths (e.g. Unicode Roman numeral Ⅳ)
-    # fail silently. Stage an ASCII hardlink/copy beside out_3ds_path when needed.
     print("[1/3] Converting CIA container to CCI (.3ds)...")
-    makerom_in = cia_path
-    temp_cia = None
-    if os.name == "nt" and not cia_path.isascii():
-        temp_cia = os.path.join(os.path.dirname(os.path.abspath(out_3ds_path)), "_input_ascii.cia")
-        try:
-            if os.path.exists(temp_cia):
-                os.remove(temp_cia)
-            try:
-                os.link(cia_path, temp_cia)
-            except OSError:
-                import shutil
-                shutil.copy2(cia_path, temp_cia)
-            makerom_in = temp_cia
-        except Exception as e:
-            print(f"[!] Could not stage ASCII path for makerom: {e}")
-            return False
-
     try:
-        cmd = [makerom_path, "-ciatocci", makerom_in, "-o", out_3ds_path, "-target", "p"]
-        proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=0x08000000 if os.name == "nt" else 0)
-    finally:
-        if temp_cia and os.path.exists(temp_cia):
-            try:
-                os.remove(temp_cia)
-            except OSError:
-                pass
-
-    if proc.returncode != 0 or not os.path.isfile(out_3ds_path):
-        print(f"[!] makerom failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+        # makerom opens narrow filenames on Windows; pass ASCII names relative to its working directory.
+        with tempfile.TemporaryDirectory(prefix='ciatocci-', dir=os.path.dirname(out_3ds_path)) as work:
+            source = os.path.join(work, 'input.cia')
+            shutil.copyfile(cia_path, source)
+            staged = os.path.join(work, 'output.3ds')
+            cmd = [makerom_path, '-ciatocci', 'input.cia', '-o', 'output.3ds', '-target', 'p']
+            proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True, errors='replace',
+                                  creationflags=0x08000000 if os.name == 'nt' else 0)
+            if proc.returncode != 0 or not os.path.isfile(staged) or os.path.getsize(staged) < 0x200:
+                print(f'[!] makerom did not produce a CCI: {proc.stderr or proc.stdout}')
+                return False
+            if not (decrypt_in_place(staged) and verify(staged)):
+                return False
+            os.replace(staged, out_3ds_path)
+        return True
+    except OSError as e:
+        print(f'[!] Conversion failed: {e}')
         return False
-
-    return decrypt_in_place(out_3ds_path) and verify(out_3ds_path)
 
 def main():
     makerom = find_makerom()
@@ -201,8 +199,11 @@ def main():
     print(f"Found {len(targets)} file(s) to process.")
     success_count = 0
     for f in targets:
-        if convert_and_decrypt(f, makerom_path=makerom):
-            success_count += 1
+        try:
+            if convert_and_decrypt(f, makerom_path=makerom):
+                success_count += 1
+        except SEED_ERRORS as e:
+            print(f"[!] Add seeddb.bin with the matching title seed to your 3DS key folder ({e}).")
 
     print(f"\nFinished: {success_count}/{len(targets)} files converted successfully.")
 

@@ -2,6 +2,7 @@
 """Assembles a game's Wii U title folder (code, content, meta), for Cemu and the WUP packer. Game files are hard links, so they take no extra disk.
 tools/win/build3ds.py and builder/pipeline.py call make_title() for every game. By hand:
     make_game_title.py <title folder> <game folder> <rpx> <shaders folder> <title id> <name> <product code> [system archives folder]"""
+import math
 import os
 import re
 import shutil
@@ -10,11 +11,10 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEMPLATE = os.path.join(ROOT, 'phase0', 'title_code')
+THREEDS_TEMPLATE = os.path.join(TEMPLATE, 'meta', 'nintendo_3ds_template_clean.png')
+THREEDS_LOGO = os.path.join(TEMPLATE, 'meta', 'nintendo_3ds_logo.png')
 ARCHIVES = os.path.join(ROOT, 'games', 'system_archives')
-THREEDS_TEMPLATE = os.path.join(ROOT, 'phase0', 'title_code', 'meta', 'nintendo_3ds_template_clean.png')
-THREEDS_LOGO = os.path.join(ROOT, 'phase0', 'title_code', 'meta', 'nintendo_3ds_logo.png')
 BACKGROUND = (0xFF, 0xF4, 0xD0)
-_QT_APP = None
 
 
 def link(src, dst):
@@ -44,6 +44,60 @@ def icon_pixels(smdh_path):
                     v = struct.unpack_from('<H', smdh, 0x24C0 + (ty * 6 + tx) * 128 + morton(x, y) * 2)[0]
                     icon[ty * 8 + y][tx * 8 + x] = (((v >> 11) & 31) * 255 // 31, ((v >> 5) & 63) * 255 // 63, (v & 31) * 255 // 31)
     return icon
+
+
+def resample_taps(src, dst, a=3):
+    """For each of dst pixels across: the src pixels it takes, with their Lanczos-a weights, and the two src pixels it lies between."""
+    taps = []
+    for o in range(dst):
+        c = (o + 0.5) * src / dst - 0.5
+        f = math.floor(c)
+        ws = [(i, 1.0 if c == i else a * math.sin(math.pi * (c - i)) * math.sin(math.pi * (c - i) / a) / (math.pi * (c - i)) ** 2)
+              for i in range(f - a + 1, f + a + 1)]
+        total = sum(w for _, w in ws)
+        taps.append(([(min(max(i, 0), src - 1), w / total) for i, w in ws], min(max(f, 0), src - 1), min(max(f + 1, 0), src - 1)))
+    return taps
+
+
+def sharp_icon(icon, size=128):
+    """The 48x48 icon at size x size, as sharp as its pixels allow: Lanczos-3, a light unsharp mask, and each pixel kept within the four it
+    lies between, so edges come out crisp without halos. Pure Python, as the Builder has no numpy or Pillow: a quarter of a second."""
+    tx, ty = resample_taps(len(icon[0]), size), resample_taps(len(icon), size)
+    across = [[[sum(row[i][ch] * k for i, k in taps) for ch in range(3)] for taps, _, _ in tx] for row in icon]
+    up = [[[sum(across[i][x][ch] * k for i, k in taps) for ch in range(3)] for x in range(size)] for taps, _, _ in ty]
+
+    def blur(line):  # [1 2 1] / 4 along a line, its ends repeated
+        n = len(line)
+        return [[(line[max(j - 1, 0)][ch] + 2 * line[j][ch] + line[min(j + 1, n - 1)][ch]) / 4 for ch in range(3)] for j in range(n)]
+    rows = [blur(line) for line in up]
+    soft = [blur([rows[y][x] for y in range(size)]) for x in range(size)]  # soft[x][y]
+    out = []
+    for y in range(size):
+        y0, y1 = ty[y][1], ty[y][2]
+        line = []
+        for x in range(size):
+            x0, x1 = tx[x][1], tx[x][2]
+            near = (icon[y0][x0], icon[y0][x1], icon[y1][x0], icon[y1][x1])
+            line.append(tuple(min(max(round(1.5 * up[y][x][ch] - 0.5 * soft[x][y][ch]), min(p[ch] for p in near)), max(p[ch] for p in near))
+                              for ch in range(3)))
+        out.append(line)
+    return out
+
+
+def vc_icon_pixels(icon):
+    """Each game's SMDH under Walegy's VC-inspired bands (issue #45); no game art is bundled."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage, QPainter
+    data = bytes(channel for row in sharp_icon(icon) for pixel in row for channel in pixel)
+    canvas = QImage(data, 128, 128, 128 * 3, QImage.Format_RGB888).copy()  # its own pixels: data goes when this returns
+    frame = QImage(os.path.join(os.path.dirname(__file__), 'art', 'vc_icon_frame.png'))
+    if frame.isNull():
+        raise ValueError('The shared Virtual Console icon frame is missing or unreadable')
+    painter = QPainter(canvas)
+    painter.drawImage(0, 0, frame.scaled(128, 128, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
+    painter.end()
+    stride, data = canvas.bytesPerLine(), bytes(canvas.constBits())
+    return [[tuple(data[y * stride + 3 * x:y * stride + 3 * x + 3]) for x in range(128)] for y in range(128)]
 
 
 def write_tga(path, icon, w, h, bpp, scale, background):
@@ -85,19 +139,79 @@ def unpacked_shared_font(archive):
     return None
 
 
-def art_pixels(path, w, h, background):
-    """A picture (cover art, say) as rows of (r, g, b), scaled to fill w x h and centre-cropped. Read with Qt, which the builder carries;
-    None if it can't be read."""
+def strip_right_3ds_flap(img, case_scan=False):
+    """Hide the white vertical 'Nintendo 3DS' strip on the right edge of 3DS retail box covers by cropping from the right side only,
+    leaving the full game illustration cleanly framed."""
+    from PySide6.QtGui import QImage
+    if img.isNull():
+        return img
+    w, h = img.width(), img.height()
+    if w < 120 or h < 120:
+        return img
+    ratio = w / float(h)
+    if not (0.98 <= ratio <= 1.28):
+        return img
+    rgb = img.convertToFormat(QImage.Format_RGB888)
+    bpl = rgb.bytesPerLine()
+    raw = bytes(rgb.constBits())
+
+    def col_whiteness(x):
+        step = max(1, h // 90)
+        white = 0
+        total = 0
+        for y in range(int(h * 0.06), int(h * 0.94), step):
+            idx = y * bpl + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            if r >= 212 and g >= 212 and b >= 212 and max(r, g, b) - min(r, g, b) <= 28:
+                white += 1
+            total += 1
+        return white / float(total) if total else 0.0
+
+    # Check if the right strip (~8%-15% of width) is the white Nintendo 3DS case flap
+    # Sample near the top and bottom of the right 8% edge (above/below the vertical 3DS logo)
+    right_top_bot_white = 0
+    right_top_bot_total = 0
+    x_probe = max(0, int(w * 0.92))
+    for y in list(range(int(h * 0.04), int(h * 0.22), max(1, h // 120))) + list(range(int(h * 0.78), int(h * 0.96), max(1, h // 120))):
+        for x in range(x_probe, w - 1, max(1, (w - x_probe) // 8)):
+            idx = y * bpl + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            right_top_bot_total += 1
+            if r >= 215 and g >= 215 and b >= 215 and max(r, g, b) - min(r, g, b) <= 30:
+                right_top_bot_white += 1
+    tb_ratio = right_top_bot_white / float(max(1, right_top_bot_total))
+    if not case_scan and tb_ratio < 0.55:
+        return img
+
+    # Walk left from the right edge to find where the white Nintendo 3DS strip ends (between 7% and 16% from right)
+    min_cut = int(w * 0.84)
+    max_cut = int(w * 0.93)
+    cut_x = int(round(w * 684.0 / 768.0))
+    for x in range(max_cut, min_cut - 1, -1):
+        if col_whiteness(x) < 0.45:
+            cut_x = x + 1
+            break
+    cut_x = max(min_cut, min(int(round(w * 688.0 / 768.0)), cut_x))
+    return img.copy(0, 0, cut_x, h)
+
+
+def art_pixels(path, w, h, background, strip_flap=False, fill=False):
+    """A picture (cover art, say) as rows of (r, g, b), scaled to fit (or fill) w x h and centred on the background. Read with Qt, which the builder
+    carries; None if it can't be read."""
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QColor, QImage, QPainter
     src = QImage(path)
     if src.isNull():
         return None
-    fit = src.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+    if strip_flap:
+        src = strip_right_3ds_flap(src)
+    mode = Qt.KeepAspectRatioByExpanding if fill else Qt.KeepAspectRatio
+    fit = src.scaled(w, h, mode, Qt.SmoothTransformation)
     canvas = QImage(w, h, QImage.Format_RGB888)
     canvas.fill(QColor(*background))
     painter = QPainter(canvas)
-    painter.drawImage(0, 0, fit, (fit.width() - w) // 2, (fit.height() - h) // 2, w, h)
+    painter.setRenderHint(QPainter.SmoothPixmapTransform)
+    painter.drawImage((w - fit.width()) // 2, (h - fit.height()) // 2, fit)
     painter.end()
     stride, data = canvas.bytesPerLine(), bytes(canvas.constBits())
     return [[tuple(data[y * stride + 3 * x:y * stride + 3 * x + 3]) for x in range(w)] for y in range(h)]
@@ -118,42 +232,34 @@ def smdh_names(smdh_path):
 _qt = None  # the application Qt draws text with, made once
 
 
-def _ensure_qt():
-    global _qt, _QT_APP
-    from PySide6.QtGui import QFontDatabase, QGuiApplication
-    app = QGuiApplication.instance()
-    if app is None:
-        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-        app = QGuiApplication([sys.argv[0]] if sys.argv else [])
-    _qt = _QT_APP = app
-    if not QFontDatabase.families():
-        fonts_dir = os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'Fonts')
-        for fn in ('arial.ttf', 'arialbd.ttf', 'ariali.ttf', 'segoeuil.ttf', 'segoeui.ttf',
-                   'segoeuib.ttf', 'segoeuii.ttf', 'seguisb.ttf', 'msgothic.ttc', 'meiryo.ttc', 'malgun.ttf'):
-            fp = os.path.join(fonts_dir, fn)
-            if os.path.isfile(fp):
-                QFontDatabase.addApplicationFont(fp)
-    return app
+# the console behind the Virtual Console's screens: the user's photo of a 3DS (2026-11-16), its screens blanked, cut out and faded to
+# light greys as the Virtual Console shows a DS (made once from the photo: the png's alpha is the console)
+CONSOLE_ART = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'art', 'vc_console_3ds.png')
 
 
-def console_screens(art, smdh_path, released='', case_scan=False, name_override=None, publisher_override=None):
+def console_screens(art, smdh_path, released='', case_scan=False, top_screen=False, icon=None):
     """The start-up screens as the Wii U's Virtual Console draws a DS game's (the user's picture of one, 2026-11-14): "Virtual Console" at the
-    top left, a large faint drawing of the console behind it all on the right, and across the middle a white band holding the game's art, the
-    console's name, the game's name from its SMDH, and released ("Released in Europe: 2011", say), or its publisher without one. A GameTDB cover
-    (case_scan: 768x680, the case's front) gives the case without the strip with the console's name down its side, shown whole.
-    All of it is drawn here; none of it is Nintendo's artwork. {'bootTvTex.tga': rows, 'bootDrcTex.tga': rows}, as art_pixels gives them, or
-    None if art can't be read."""
-    from PySide6.QtCore import QPointF, QRectF, Qt
-    from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen
-    _ensure_qt()
-    cover = QImage(art)
+    top left, a large faint 3DS behind it all on the right (CONSOLE_ART), and across the middle a white band holding the game's picture, the
+    console's name, the game's name from its SMDH, and released ("Released in Europe: 2011", say), or its publisher without one. The picture
+    is the game's title screen where there is one, as the Virtual Console shows (top_screen: libretro's picture of both screens, one above the
+    other, of which the top one shows), else its art or SMDH icon. A GameTDB cover (case_scan: 768x680, the case's front) gives the case without
+    the strip with the console's name down its side, shown whole. Returns both boot textures, or None if no usable art or icon was supplied."""
+    global _qt
+    from PySide6.QtCore import QRectF, Qt
+    from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage, QLinearGradient, QPainter, QPainterPath, QPen
+    _qt = QGuiApplication.instance() or QGuiApplication([sys.argv[0]])
+    cover = QImage(art) if art else QImage()
     if cover.isNull():
-        return None
+        if icon is None:
+            return None
+        pixels = bytes(channel for row in icon for pixel in row for channel in pixel)
+        cover = QImage(pixels, 48, 48, 48 * 3, QImage.Format_RGB888)
+        case_scan = False
     if case_scan:  # a GameTDB case scan: its white strip down the right goes, and the whole height stays (a logo can sit low on it)
         cover = cover.copy(0, 0, 684, 680)
+    if top_screen and cover.height() > cover.width() * 0.9:  # both screens, the bottom one under the top: the top one, 5:3, alone
+        cover = cover.copy(0, 0, cover.width(), round(cover.width() * 3 / 5))
     name, publisher = smdh_names(smdh_path)
-    name = name_override or name
-    publisher = publisher_override if publisher_override is not None else publisher
     img = QImage(1280, 720, QImage.Format_RGB888)
     p = QPainter(img)
     p.setRenderHint(QPainter.Antialiasing)
@@ -174,25 +280,10 @@ def console_screens(art, smdh_path, released='', case_scan=False, name_override=
     bg.setColorAt(0, QColor(247, 247, 247))
     bg.setColorAt(1, QColor(212, 212, 212))
     p.fillRect(0, 0, 1280, 720, bg)
-    # an open 3DS in faint lines, behind everything on the right and running off the edge: lid, screens, hinge, base, controls, stylus
-    p.save()
-    p.translate(812, 8)
-    p.scale(1.3, 1.3)
-    p.setPen(QPen(QColor(192, 192, 192), 1.6))
-    p.setBrush(Qt.NoBrush)
-    for x, y, w, h, r in ((0, 0, 400, 240, 22), (50, 26, 300, 180, 4), (12, 244, 376, 16, 8), (0, 262, 400, 240, 22), (100, 296, 200, 150, 4)):
-        p.drawRoundedRect(QRectF(x, y, w, h), r, r)
-    p.drawEllipse(QPointF(45, 318), 25, 25)
-    cross = QPainterPath()
-    for x, y, w, h in ((34, 364, 22, 62), (14, 384, 62, 22)):
-        cross.addRect(QRectF(x, y, w, h))
-    p.drawPath(cross.simplified())
-    for dx, dy in ((0, -24), (24, 0), (0, 24), (-24, 0)):
-        p.drawEllipse(QPointF(355 + dx, 335 + dy), 11, 11)
-    for k in range(3):
-        p.drawRoundedRect(QRectF(130 + k * 52, 466, 36, 9), 4, 4)
-    p.drawLine(QPointF(330, 482), QPointF(395, 250))
-    p.restore()
+    # the console, faded, behind everything on the right and running off the edge
+    console = QImage(CONSOLE_ART)
+    if not console.isNull():
+        p.drawImage(QRectF(742, 22, 744, 744 * console.height() / console.width()), console)
     # the band across the middle, on a soft shadow
     for k in range(14):
         p.fillRect(QRectF(0, 564 + k, 1280, 1), QColor(0, 0, 0, 34 - 34 * k // 14))
@@ -228,11 +319,13 @@ def console_screens(art, smdh_path, released='', case_scan=False, name_override=
     return {'bootTvTex.tga': rows(img), 'bootDrcTex.tga': rows(img.scaled(854, 480, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))}
 
 
-def minimal_3ds_screens(art, name, publisher='', fallback_icon=None, released=''):
-    """Compose the supplied Nintendo 3DS backdrop as a Virtual Console information card."""
-    from PySide6.QtCore import Qt, QPointF, QRectF
-    from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen
-    _ensure_qt()
+def minimal_3ds_screens(art, name, publisher='', fallback_icon=None, released='', case_scan=False):
+    """Compose the custom 3Dii-U Builder MOD Nintendo 3DS Virtual Console template for TV (1280x720) and GamePad (854x480),
+    cropping any right-side Nintendo 3DS retail flap so the illustration fills the left frame cleanly."""
+    global _qt
+    from PySide6.QtCore import Qt, QRectF
+    from PySide6.QtGui import QColor, QFont, QFontMetricsF, QGuiApplication, QImage, QPainter, QPainterPath
+    _qt = QGuiApplication.instance() or QGuiApplication([sys.argv[0]])
     template = QImage(THREEDS_TEMPLATE)
     if template.isNull():
         return None
@@ -243,6 +336,8 @@ def minimal_3ds_screens(art, name, publisher='', fallback_icon=None, released=''
         raw = bytes(channel for row in pixels for pixel in row for channel in pixel)
         cover = QImage(raw, 48, 48, 48 * 3, QImage.Format_RGB888).copy()
         fallback_cover = True
+    elif not cover.isNull():
+        cover = strip_right_3ds_flap(cover, case_scan=case_scan)
     output = {}
     for filename, width, height in (('bootTvTex.tga', 1280, 720), ('bootDrcTex.tga', 854, 480)):
         image = QImage(width, height, QImage.Format_RGB888)
@@ -252,9 +347,7 @@ def minimal_3ds_screens(art, name, publisher='', fallback_icon=None, released=''
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
         painter.drawImage(image.rect(), template)
 
-        # Match StartupPreview.qml: the template already contains the clean white card and its shadow.
-
-        # The artwork fills the template frame edge to edge; game information sits in the right column.
+        # Left artwork frame matching Main.qml preview
         inset = QRectF(width * 0.072, height * 0.289, width * 0.348, height * 0.505)
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor(242, 244, 247))
@@ -263,7 +356,6 @@ def minimal_3ds_screens(art, name, publisher='', fallback_icon=None, released=''
             clip = QPainterPath()
             painter.save()
             if fallback_cover:
-                # Keep the game's small square icon proportional when there is no user photo.
                 fit = cover.scaled(int(inset.width()), int(inset.height()), Qt.KeepAspectRatio, Qt.SmoothTransformation)
                 placed = QRectF(inset.center().x() - fit.width() / 2, inset.center().y() - fit.height() / 2,
                                 fit.width(), fit.height())
@@ -271,7 +363,6 @@ def minimal_3ds_screens(art, name, publisher='', fallback_icon=None, released=''
                 painter.setClipPath(clip)
                 painter.drawImage(placed, fit)
             else:
-                # A supplied photo uses the entire template frame; scale it without cropping any edges.
                 fit = cover.scaled(int(inset.width()), int(inset.height()), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
                 clip.addRoundedRect(inset, width * 0.006, width * 0.006)
                 painter.setClipPath(clip)
@@ -317,46 +408,10 @@ def minimal_3ds_screens(art, name, publisher='', fallback_icon=None, released=''
 
 
 class RGBRows:
-    """A small, indexable RGB image view. Avoids allocating a Python tuple for every pixel."""
+    """Fast RGB image view for 24-bit TGA export without per-pixel Python tuple overhead."""
     def __init__(self, image):
         self.image = image
         self.width, self.height = image.width(), image.height()
-        self.stride = image.bytesPerLine()
-        self.data = bytes(image.constBits())
-        self._rows = [RGBRow(self, y) for y in range(self.height)]
-
-    def __len__(self):
-        return self.height
-
-    def __getitem__(self, y):
-        if isinstance(y, slice):
-            return [self[row] for row in range(*y.indices(self.height))]
-        if y < 0:
-            y += self.height
-        if not 0 <= y < self.height:
-            raise IndexError(y)
-        return self._rows[y]
-
-
-class RGBRow:
-    def __init__(self, rows, y):
-        self.rows, self.y = rows, y
-        self._pixels = None
-
-    def __len__(self):
-        return self.rows.width
-
-    def __getitem__(self, x):
-        if isinstance(x, slice):
-            return [self[col] for col in range(*x.indices(self.rows.width))]
-        if x < 0:
-            x += self.rows.width
-        if not 0 <= x < self.rows.width:
-            raise IndexError(x)
-        if self._pixels is None:
-            at = self.y * self.rows.stride
-            self._pixels = [tuple(self.rows.data[at + col * 3:at + col * 3 + 3]) for col in range(self.rows.width)]
-        return self._pixels[x]
 
 
 def write_art_tga(path, rows, bpp):
@@ -403,13 +458,22 @@ def bezel_pixels(path):
 
 
 def make_title(title, game, rpx, shaders, title_id, name, product, archives=ARCHIVES, art=None, icon_art=None, style='picture', released='', case_scan=False,
-               pad_bezel=None, pad_art=None, boot_sound=None, publisher=None, disable_runtime_shaders=False):
+               pad_bezel=None, pad_art=None, boot_sound=None, screen_art=None, *, include_shaders=True, publisher=None):
     """title: the folder to make. game: the unpacked game (exheader.bin, code.bin, romfs.bin, exefs/icon.bin). rpx and shaders: what the build made.
-    art: a picture for the start-up screens and the Wii U Menu icon, in place of the game's own 48x48 icon scaled up. icon_art: another
-    picture for the icon alone (a square one, where art is a wide banner). style: 'picture' shows art as it is on the start-up screens,
-    'console' uses the bundled minimal 3DS template at TV and GamePad resolution with the game's name and publisher; case_scan is retained for compatibility.
+    art: a picture for the start-up screens. The Wii U Menu icon uses the game's SMDH with Virtual Console bands unless icon_art supplies
+    a complete custom icon (shown as supplied, without bands). style: 'picture' shows art as it is on the start-up screens,
+    'console' lays it out as the Wii U's Virtual Console shows a game (console_screens), with released ("Released in Europe: 2011") under its name; case_scan says art is a GameTDB case scan.
     pad_art: a picture of its own for the GamePad's start-up screen, shown as it is. boot_sound: the game's own start-up sound (a .btsnd,
-    tools/make_boot_sound.py), in place of the one this PC has for every game."""
+    tools/make_boot_sound.py), in place of the one this PC has for every game. screen_art: the game's title screen (covers.title_screen), the
+    Virtual Console's picture in its screens in place of art."""
+    # Reject a title's content directory passed as system archives. Copying it
+    # after the game files would silently replace this game's code and header.
+    reserved = {'exheader.bin', 'code.bin', 'romfs.bin', 'exefs_icon.bin', 'shaders.gsh', 'shaders.idx', 'live.txt'}
+    collisions = reserved.intersection(os.listdir(archives))
+    if collisions:
+        raise ValueError('system archives folder contains game content: ' + ', '.join(sorted(collisions)))
+    if include_shaders and not os.path.isfile(os.path.join(shaders, 'fallback-shaders.bin')):
+        raise ValueError('Optimized fallback shader pack is missing; rebuild shaders with the current Builder')
     rpx_name = os.path.basename(rpx)
     shutil.rmtree(os.path.join(title, 'content'), ignore_errors=True)
     for d in ('code', 'content', 'meta'):
@@ -423,16 +487,26 @@ def make_title(title, game, rpx, shaders, title_id, name, product, archives=ARCH
         open(os.path.join(title, 'code', xml), 'w', encoding='utf-8', newline='').write(s)
     shutil.copyfile(rpx, os.path.join(title, 'code', rpx_name))
 
-    # art for the Wii U Menu, from the game's own icon
-    icon = icon_pixels(os.path.join(game, 'exefs', 'icon.bin'))
+    # art for the Wii U Menu, from the game's own icon. tools/extract_game.py puts it beside code.bin, the Builder in exefs/
+    icon_bin = os.path.join(game, 'exefs', 'icon.bin')
+    if not os.path.isfile(icon_bin):
+        icon_bin = os.path.join(game, 'icon.bin')
+    icon = icon_pixels(icon_bin)
     meta_dir = os.path.join(title, 'meta')
-    write_tga(os.path.join(meta_dir, 'iconTex.tga'), icon, 128, 128, 32, 2, BACKGROUND)
+    write_art_tga(os.path.join(meta_dir, 'iconTex.tga'), vc_icon_pixels(icon), 32)
     write_tga(os.path.join(meta_dir, 'bootLogoTex.tga'), icon, 170, 42, 32, 0, (0, 0, 0))
     write_tga(os.path.join(meta_dir, 'bootDrcTex.tga'), icon, 854, 480, 24, 6, BACKGROUND)
     write_tga(os.path.join(meta_dir, 'bootTvTex.tga'), icon, 1280, 720, 24, 10, BACKGROUND)
-    screens = minimal_3ds_screens(art, name, publisher, os.path.join(game, 'exefs', 'icon.bin'), released) if style == 'console' else None
+    screens = None
+    if style == 'console':
+        _, smdh_pub = smdh_names(icon_bin)
+        eff_pub = publisher if publisher is not None else smdh_pub
+        screens = minimal_3ds_screens(art, name, eff_pub, icon_bin, released, case_scan=case_scan)
+        if screens is None:
+            screens = console_screens(art, icon_bin, released, case_scan, icon=icon)
     for tga, w, h, bpp, picture in (('iconTex.tga', 128, 128, 32, icon_art or art), ('bootDrcTex.tga', 854, 480, 24, art), ('bootTvTex.tga', 1280, 720, 24, art)):
-        rows = screens[tga] if screens and tga in screens else art_pixels(picture, w, h, (0, 0, 0)) if picture else None
+        is_icon = (tga == 'iconTex.tga')
+        rows = screens[tga] if screens and tga in screens else art_pixels(picture, w, h, (0, 0, 0), strip_flap=is_icon, fill=is_icon) if picture else None
         if rows:
             write_art_tga(os.path.join(meta_dir, tga), rows, bpp)
         elif picture:
@@ -451,12 +525,11 @@ def make_title(title, game, rpx, shaders, title_id, name, product, archives=ARCH
             sound = make_boot_sound.boot_sound(boot_sound)
         except (OSError, ValueError, EOFError) as e:
             print(f"the sound {boot_sound} can't be used ({e}): the one for every game is used")
-    if sound is None:
-        # A user-selected common sound wins; otherwise use the shipped Virtual Console sound.
-        for common in (every_game, os.path.join(ROOT, 'phase0', 'title_code', 'meta', 'bootSound.btsnd')):
-            if os.path.isfile(common):
-                sound = open(common, 'rb').read()
-                break
+    if sound is None and os.path.isfile(every_game):
+        sound = open(every_game, 'rb').read()
+    vc_default = os.path.join(TEMPLATE, 'meta', 'bootSound.btsnd')
+    if sound is None and os.path.isfile(vc_default):
+        sound = open(vc_default, 'rb').read()
     if sound is not None:
         with open(os.path.join(meta_dir, 'bootSound.btsnd'), 'wb') as f:
             f.write(sound)
@@ -469,31 +542,32 @@ def make_title(title, game, rpx, shaders, title_id, name, product, archives=ARCH
     meta = re.sub(r'WUP-N-[A-Z0-9]+', lambda m: product, meta)
     # the room for saves: the game's in the player's own storage, /vol/save/<persistent id>, which the system lists as save data and keeps when the software is deleted, and
     # the logs' and test runs' in /vol/save/common. With none, the console has nowhere to put them, which Cemu doesn't care about.
-    meta = meta.replace('<common_save_size type="hexBinary" length="8">0000000000000000<', '<common_save_size type="hexBinary" length="8">0000000004000000<')
-    meta = meta.replace('<account_save_size type="hexBinary" length="8">0000000000000000<', '<account_save_size type="hexBinary" length="8">0000000004000000<')
-    assert '<common_save_size type="hexBinary" length="8">0000000004000000<' in meta and '<account_save_size type="hexBinary" length="8">0000000004000000<' in meta
+    # Native save quotas reserve real storage. Start small; the runtime grows
+    # them through SAVEUpdateSaveDir when a pending write needs more space.
+    meta = meta.replace('<common_save_size type="hexBinary" length="8">0000000000000000<', '<common_save_size type="hexBinary" length="8">0000000001000000<')
+    # Mario Maker creates 221 course files of up to 256 KiB each. Leave room
+    # for filesystem overhead and rewrites during save quota flushes.
+    account_save_size = 0x04000000 if title_id.upper() in ('000500003D001A04', '000500001D1A0400') else 0x00800000
+    account_save = f'<account_save_size type="hexBinary" length="8">{account_save_size:016X}<'
+    meta = meta.replace('<account_save_size type="hexBinary" length="8">0000000000000000<', account_save)
+    assert '<common_save_size type="hexBinary" length="8">0000000001000000<' in meta and account_save in meta
     open(os.path.join(meta_dir, 'meta.xml'), 'w', encoding='utf-8', newline='').write(meta)
 
     content = os.path.join(title, 'content')
     for f in ('exheader.bin', 'code.bin', 'romfs.bin'):
         link(os.path.join(game, f), os.path.join(content, f))
-    link(os.path.join(game, 'exefs', 'icon.bin'), os.path.join(content, 'exefs_icon.bin'))
+    link(icon_bin, os.path.join(content, 'exefs_icon.bin'))
     for f in os.listdir(archives):
         link(os.path.join(archives, f), os.path.join(content, f))
     font = unpacked_shared_font(os.path.join(archives, SHARED_FONT + '.romfs'))
     if font:  # the console reads it as it is, with nothing to search or decompress while the game starts (services/misc.cpp)
         with open(os.path.join(content, 'shared_font.bcfnt'), 'wb') as f:
             f.write(font)
-    for f in ('shaders.gsh', 'shaders.idx'):
+    for f in (('shaders.gsh', 'shaders.idx') if include_shaders else ()):
         shutil.copyfile(os.path.join(shaders, f), os.path.join(content, f))
-    # This title's Wii U DSI report points into CafeGLSL's NIR optimizer. Its
-    # generated build avoids that runtime compiler path; missing shaders use fallback.
-    if title_id.upper() in ('000500003D000540', '000500003D00053F', '000500003D00053E'):
-        open(os.path.join(content, 'noglslcompile'), 'wb').close()
-    if disable_runtime_shaders:
-        # CafeGLSL's runtime compiler can be disabled for a title diagnosed with
-        # an on-console compiler fault; missing shaders then use the CPU fallback.
-        open(os.path.join(content, 'noglslcompile'), 'wb').close()
+    if include_shaders:
+        optimized = os.path.join(shaders, 'fallback-shaders.bin')
+        shutil.copyfile(optimized, os.path.join(content, 'fallback-shaders.bin'))
     bezel = bezel_pixels(pad_bezel) if pad_bezel else None
     if bezel:  # the GamePad's picture where no screen is: the console reads its bytes as they are
         with open(os.path.join(content, 'pad_bezel.rgba'), 'wb') as f:

@@ -5,6 +5,7 @@
 // Surfaces hold PICA window rows: row 0 is y = 0, the bottom of the image, which is also how textures are sampled (t = 0 at row
 // 0). So a render target can be sampled as a texture as it is. Screens are rotated into place when they are presented.
 #include <coreinit/cache.h>
+#include <coreinit/debug.h>
 #include <coreinit/memdefaultheap.h>
 #include <coreinit/memexpheap.h>
 #include <coreinit/memfrmheap.h>
@@ -31,6 +32,14 @@
 #include <vpad/input.h>
 #include <whb/gfx.h>
 
+#include "uber_family.h"
+#include "network_menu.h"
+#include "chat_border.h"
+#include "azl/platform.hpp"
+#include "network_settings.h"
+#include "network_keyboard.h"
+#include "network_menu_model.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -39,22 +48,36 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "gpu/pica.h"
+#include "depth_viewport.h"
 #include "audio_iface.h"
 #include "gpu_iface.h"
 #include "services/services.h"
 #include "kernel.h"
 #include "latte_program.h"
+#include "gfd_index.h"
 #include "memory_fills.h"
+#include "checkpoint.h"
 #include "loader.h"
 #include "present_rule.h"
+#include "scaled_copy.h"
 #include "screen_layouts.h"
+#include "index_ranges.h"
+#include "darkmoon_policy.h"
+#include "surface_readback.h"
 #include "settings.h"
+#include "save_backup.h"
+#include "overlay_rows.h"
+#include "mod_ui.h"
 #include "shader_compile.h"
 #include "shadergen.h"
+#include "mii_face.h"
+#include "mii_select.h"
 #include "swkbd.h"
+#include "ui_font.h"
 #include "vertex_arrays.h"
 #include "wiiu.h"
 
@@ -67,6 +90,13 @@ extern "C" void GX2SampleBottomGPUCycle(uint64_t *cycle);
 extern "C" uint64_t GX2GPUTimeToCPUTime(uint64_t time);
 
 namespace wiiu {
+bool keyboard_open();
+bool chat_visible();
+void draw_chat_on(GX2ColorBuffer *);
+#ifdef RECOMP_RESUMABLE
+void draw_state_saving_on(GX2ColorBuffer *cb);
+bool state_loading_visible();
+#endif
 static void relieve_mem1();  // fast memory found full the first time (beside tv_buffer_to_mem2, which it uses)
 }
 
@@ -77,32 +107,39 @@ namespace {
 // ---------------------------------------------------------------- timers: where a draw's time goes, for the log
 enum { P_KEY, P_BIND, P_PS, P_STATE, P_UNI, P_TEX, P_VSUNI, P_RANGE, P_ATTR, P_DRAW, P_HASH, P_WAIT, P_PRESENT, P_SYNC, P_TEXUP, P_TEXFL, P_COUNT };
 u32 prof[P_COUNT], st_syncs, st_luts, st_flushes, st_rehashes;
+u64 st_top_pictures;  // top screen pictures shown so far (show_screen)
+u32 st_pace[5];       // (measuring builds) the top screen's pictures by the VBlanks each stayed up, 4 for 4 and more (present)
 // The clock is read for these only in a build that measures (kMeasure): the time now, the time since then added to one of the counters
 // above, and a draw's steps one after another (lap). "nolaps" in the data folder leaves the steps out of a measuring build, to see
 // what reading the clock a dozen times a draw costs.
 bool prof_laps = true;
-inline OSTime prof_now() { return kMeasure ? OSGetSystemTime() : 0; }
+inline OSTime prof_now() { return cpu_timing_enabled() ? OSGetSystemTime() : 0; }
 inline void prof_add(int k, OSTime since) {
-    if (kMeasure) prof[k] += (u32)(OSGetSystemTime() - since);
+    if (since) prof[k] += (u32)(OSGetSystemTime() - since);
 }
 // ---- the GPU's own time, per pass: where the console's GPU spends a frame (the "[prof] GPU" line)
 // A pass is the draws into one target, a clear, a copy, or the present. Each starts with two stamps from the GPU's clock: the cycle its command processor
 // reached it (top of the pipe) and the cycle everything before it had finished (bottom). A pass took from the later of its own two to the next pass's
 // bottom, which leaves out time the GPU sat waiting for commands. Read back three flips later, when the GPU is done with them.
-enum { GT_DRAW, GT_FILL, GT_TRANSFER, GT_COPY, GT_LCD, GT_PRESENT, GT_END, GT_KINDS };
-const char *const gt_kind_name[GT_KINDS] = {"draw", "clear", "transfer", "copy", "lcd", "present", "end"};
+enum { GT_DRAW, GT_FILL, GT_TRANSFER, GT_COPY, GT_LCD, GT_PRESENT, GT_SHADER, GT_DECODE, GT_OTHER, GT_END, GT_KINDS };
+const char *const gt_kind_name[GT_KINDS] = {"draw", "clear", "transfer", "copy", "lcd", "present", "shader", "decode", "other", "end"};
 constexpr u32 GT_FRAMES = 4, GT_MARKS = 128, GT_SUMS = 48;
 struct GtFrame {
     u64 *top = nullptr, *bot = nullptr;  // in memory the GPU writes
-    u32 tag[GT_MARKS];
+    u64 tag[GT_MARKS];
     u8 kind[GT_MARKS];
     u32 n = 0;
+    bool clipped = false;
 };
 GtFrame gt[GT_FRAMES];
 u32 gt_cur;
 bool gt_on = true, gt_broken;
+std::atomic<bool> shader_gpu_timing{false};
+std::atomic<u32> shader_timing_filter{0};  // low word of the target state key
+u64 focused_shader_key;  // GPU thread only
+std::atomic<bool> live_gpu_timing{false};  // opt-in GPU timestamps in a release build; no alarm-based CPU sampler
 struct GtSum {
-    u32 tag;
+    u64 tag;
     u8 kind;
     u64 ticks;
     u32 count;
@@ -113,8 +150,8 @@ volatile u64 gt_busy, gt_span;
 volatile bool gt_reset;
 OSTime gt_last_end;
 
-void gt_mark(u8 kind, u32 tag) {
-    if (!kMeasure || !gt_on || gt_broken) return;
+void gt_mark(u8 kind, u64 tag) {
+    if ((!kMeasure && !live_gpu_timing.load(std::memory_order_relaxed)) || !gt_on || gt_broken) return;
     GtFrame &f = gt[gt_cur];
     if (!f.top) {
         f.top = (u64 *)MEMAllocFromDefaultHeapEx(GT_MARKS * 16, 0x100);
@@ -127,7 +164,10 @@ void gt_mark(u8 kind, u32 tag) {
         DCFlushRange(f.top, GT_MARKS * 16);
     }
     if (f.n && f.kind[f.n - 1] == kind && f.tag[f.n - 1] == tag) return;  // the same pass, going on
-    if (f.n >= GT_MARKS - 1 && kind != GT_END) return;
+    if (f.n >= GT_MARKS - 1 && kind != GT_END) {
+        f.clipped = true;
+        return;
+    }
     if (f.n >= GT_MARKS) return;
     GX2SampleTopGPUCycle(&f.top[f.n]);
     GX2SampleBottomGPUCycle(&f.bot[f.n]);
@@ -136,7 +176,7 @@ void gt_mark(u8 kind, u32 tag) {
     f.n++;
 }
 
-void gt_add(u8 kind, u32 tag, u64 ticks) {
+void gt_add(u8 kind, u64 tag, u64 ticks) {
     const u32 n = gt_nsum;
     for (u32 i = 0; i < n; i++)
         if (gt_sum[i].kind == kind && gt_sum[i].tag == tag) {
@@ -152,7 +192,7 @@ void gt_add(u8 kind, u32 tag, u64 ticks) {
 
 // At the end of a present, once the GPU has finished the frame before last: the oldest frame's stamps are read, and its slot is the next frame's.
 void gt_flip(u32 first_target) {
-    if (!kMeasure || !gt_on || gt_broken) return;
+    if ((!kMeasure && !live_gpu_timing.load(std::memory_order_relaxed)) || !gt_on || gt_broken) return;
     gt_mark(GT_END, 0);
     gt_cur = (gt_cur + 1) % GT_FRAMES;
     GtFrame &f = gt[gt_cur];
@@ -174,7 +214,7 @@ void gt_flip(u32 first_target) {
                 const OSTime to = (OSTime)GX2GPUTimeToCPUTime(f.bot[i + 1]);
                 const u64 t = to > from ? (u64)(to - from) : 0;
                 busy += t;
-                gt_add(f.kind[i], f.tag[i], t);
+                if (!f.clipped || i + 2 < f.n) gt_add(f.kind[i], f.tag[i], t);
             }
             const OSTime end = (OSTime)GX2GPUTimeToCPUTime(f.bot[f.n - 1]);
             if (gt_last_end && end > gt_last_end) gt_span = gt_span + (u64)(end - gt_last_end);
@@ -186,15 +226,16 @@ void gt_flip(u32 first_target) {
         DCFlushRange(f.top, GT_MARKS * 16);
     }
     f.n = 0;
+    f.clipped = false;
     gt_mark(GT_DRAW, first_target);  // draws before the first change of target go to the target still bound
 }
 
 OSTime prof_t;
 inline void lap_start() {
-    if (kMeasure && prof_laps) prof_t = OSGetSystemTime();
+    if (cpu_timing_enabled() && prof_laps) prof_t = OSGetSystemTime();
 }
 inline void lap(int k) {
-    if (!kMeasure || !prof_laps) return;
+    if (!cpu_timing_enabled() || !prof_laps) return;
     const OSTime n = OSGetSystemTime();
     prof[k] += (u32)(n - prof_t);
     prof_t = n;
@@ -215,8 +256,11 @@ u8 *ring;
 u32 ring_off, ring_end, ring_seg;
 OSTime ring_fence[3];
 u32 dyn_waited;  // ticks waited for the GPU since dyn_res_update last looked
+float *ring_constant;
+float ring_constant_value[4];
 
 void ring_next_segment() {
+    ring_constant = nullptr;
     // What has been submitted by now is the last that can read this segment, or the one before it: a draw whose data filled the end of that
     // one was only submitted from this one, after that one's fence was taken.
     const OSTime submitted = GX2GetLastSubmittedTimeStamp();
@@ -226,7 +270,7 @@ void ring_next_segment() {
     const OSTime tw = OSGetSystemTime();
     if (ring_fence[ring_seg]) GX2WaitTimeStamp(ring_fence[ring_seg]);
     const u32 waited = (u32)(OSGetSystemTime() - tw);
-    if (kMeasure) prof[P_WAIT] += waited;
+    if (cpu_timing_enabled()) prof[P_WAIT] += waited;
     dyn_waited += waited;  // (this one the picture's size goes by: dyn_res_update)
     ring_off = RING_SIZE / 3 * ring_seg;
     ring_end = ring_off + RING_SIZE / 3;
@@ -245,6 +289,16 @@ void *ring_alloc(u32 size, u32 align) {
     // all of this gets written, so the cache needn't read it from memory first, which on this CPU takes longer than writing it
     for (u32 p = (at + 31) & ~31u; p + 32 <= at + size; p += 32) asm volatile("dcbz 0,%0" : : "r"(ring + p));
     return ring + at;
+}
+
+const float *constant_vertex(const float *value) {
+    if (!ring_constant || memcmp(ring_constant_value, value, sizeof ring_constant_value)) {
+        ring_constant = (float *)ring_alloc(64, 64);
+        memcpy(ring_constant_value, value, sizeof ring_constant_value);
+        memcpy(ring_constant, value, sizeof ring_constant_value);
+        DCFlushRange(ring_constant, sizeof ring_constant_value);
+    }
+    return ring_constant;
 }
 
 inline u32 swap_float(float f) {
@@ -267,10 +321,99 @@ struct PsEntry {
 };
 constexpr u32 COMPILED_HERE = 0x7ffffffe;  // a VsEntry or PsEntry index: the console compiled it, nothing to load from the shipped set
 constexpr u32 MISSED = ~0u;                // the set lacks it: the fallback draws, or the CPU does, until the console has compiled it
+const void *extra_ps_gsh;
+constexpr u32 EXTRA_PS_INDEX = 0x40000000;
+// GPU-thread owned, monotonic for this session: queued draws finish before a larger VS partition is published.
+uint32_t vertex_registers = shader_budget::kDefaultVertex;
+bool state_lost = true;  // the GPU's state no longer matches what was last set
+void shader_mode() {
+    GX2SetShaderModeEx(GX2_SHADER_MODE_UNIFORM_BLOCK, vertex_registers, 64, 0, 0, shader_budget::pixel(vertex_registers), 192);
+    // Restore the game clip range after GX2 context changes.
+    GX2SetRasterizerClipControlEx(TRUE, TRUE, TRUE);
+}
+void require_vs_registers(uint32_t required) {
+    const uint32_t next = shader_budget::vertex(vertex_registers, required);
+    if (!next) FATAL("vertex shader needs %u ordinary registers (supported 1..%u)\n", required, shader_budget::kOrdinary);
+    if (next == vertex_registers) return;
+    GX2DrawDone();
+    vertex_registers = next;
+    shader_mode();
+    state_lost = true;
+    LOG("[gx2] shader registers: VS %u, PS %u\n", vertex_registers, shader_budget::pixel(vertex_registers));
+}
 std::unordered_map<u64, VsEntry> vs_table;
 std::unordered_map<u64, PsEntry> ps_table;
 GX2VertexShader *vs_passthrough, *vs_blit;
 GX2PixelShader *ps_blit, *ps_fallback, *ps_fallback_tex, *ps_uber, *ps_uber_lit;
+GX2PixelShader *ps_uber_family[2][8];
+GX2PixelShader *ps_uber_bounded[2][8][7][5];
+u32 ps_uber_bounded_index[2][8][7][5];
+void *bounded_ps_gsh;
+std::unordered_map<u64, PsEntry> material_fallbacks;
+std::unordered_set<GX2PixelShader *> generic_pixel_shaders, material_pixel_shaders, lighting_pixel_shaders, extension_pixel_shaders;
+u64 st_material_draws{}, st_lighting_draws{}, st_extension_draws{};
+std::atomic<bool> fallback_uv_select{true}, material_extension{true};
+std::atomic<unsigned> bounded_fallback{3};  // exact lighting family when available; otherwise material/general fallback
+u64 st_fragment_fallback[2]{}, st_fragment_specialized{}, st_fragment_simple{};
+u64 st_fallback_shape[2][7][5]{};
+std::atomic<bool> copy_rect_experiment{false};
+std::atomic<unsigned> index_range_experiment{0};
+gx2_indices::Ranges index_ranges;
+u64 index_range_hits=0,index_range_misses=0;
+std::atomic<int> viewport_nudge_override{-1};
+GX2PixelShader *uber_for(const DrawState &ds) {
+    u32 mask = 0;
+    for (u32 i = 0; i < 3; i++) if (ds.need_tex[i] && !ds.tex[i].null_tex) mask |= 1u << i;
+    unsigned mode = bounded_fallback.load(std::memory_order_relaxed);
+    if (g_game.program_id == 0x000400000010bf00ULL && !ds.lighting && ds.alpha_test && ds.tev_count == 6) {
+        // Hardware draw trace: this Triple Deluxe UI combiner loses artwork
+        // with full and material fallback, while the bounded shader draws it.
+        u32 words[FS_KEY_WORDS];
+        const u32 count = fs_key_words(ds, words);
+        const u64 key = fnv64(words, count * sizeof(u32));
+        if ((key == 0x598ffe1f5c6d8746ULL || key == 0xd55e3b5a791ff5b0ULL)
+            && bounded_ps_gsh && ps_uber_bounded_index[0][mask][6][0] != MISSED)
+            mode = 1;
+    }
+    if (mode && ds.tev_count <= 6) {
+        const u32 bucket = ds.lighting ? uber_light_bucket(std::min<u32>(ds.light.num_lights, 8)) : 0;
+        if (mode >= 2) {
+            const bool lighting = mode >= 3 && ds.lighting;
+            const u64 material = uber_material_key(ds, kUberLightCaps[bucket]);
+            const u64 keys[] = {lighting ? uber_lighting_material_key(ds, kUberLightCaps[bucket]) : 0,
+                                material_extension.load(std::memory_order_relaxed) ? material ^ kMaterialExtensionTag : 0,
+                                material};
+            for (u32 tier = 0; tier < 3; ++tier) {
+                if (!keys[tier]) continue;
+                const auto it = material_fallbacks.find(keys[tier]);
+                if (it == material_fallbacks.end()) continue;
+                auto &entry = it->second;
+                if (!entry.shader) {
+                    entry.shader = WHBGfxLoadGFDPixelShader(entry.index, bounded_ps_gsh);
+                    if (!entry.shader) FATAL("cannot load material fallback %u\n", entry.index);
+                    generic_pixel_shaders.insert(entry.shader);
+                    material_pixel_shaders.insert(entry.shader);
+                    if (tier == 0) lighting_pixel_shaders.insert(entry.shader);
+                    if (tier == 1) extension_pixel_shaders.insert(entry.shader);
+                }
+                return entry.shader;
+            }
+        }
+        auto &p = ps_uber_bounded[ds.lighting != 0][mask][ds.tev_count][bucket];
+        const u32 index = ps_uber_bounded_index[ds.lighting != 0][mask][ds.tev_count][bucket];
+        if (bounded_ps_gsh && index != MISSED) {
+            if (!p) {
+                p = WHBGfxLoadGFDPixelShader(index, bounded_ps_gsh);
+                generic_pixel_shaders.insert(p);
+            }
+            if (!p) FATAL("cannot load bounded fallback %u\n", index);
+            return p;
+        }
+    }
+    GX2PixelShader *p = ps_uber_family[ds.lighting != 0][mask];
+    return p ? p : ds.lighting ? ps_uber_lit : ps_uber;
+}
+GX2PixelShader *ps_depth_copy;
 GX2PixelShader *ps_decode[14];        // by texture format: decodes it on the GPU (gpu_decode); null in a pack from before it had that one
 // A bit per attribute format (s8, u8, s16, float) kept the old way: copied by itself, integers as floats made by the CPU. Files named "cpuattr"
 // (all), "cpuattr8" and "cpuattr16" set them, and "cemu" the signed bytes. None by default: bytes fetched a 4-byte word at a time (gpu_fetched)
@@ -285,7 +428,7 @@ bool gxt_cpu_tex;                     // a file named "cputex" in the data folde
 // lacked eleven, and the CPU shaded 47,000 vertices a frame, 3.5 fps in Cemu and about 2 on the user's console (2026-11-11).
 static bool glsl_vs = true;
 static bool glsl_force;  // "glslforce": the console's compiler is asked for every pixel shader the shipped set has too, which puts it under a real load in Cemu (it keeps the shipped ones)
-volatile bool uber_all;  // "uberall" (a file in the data folder, or set from the PC): every draw uses the uber shaders, which shows up a mistake in them
+std::atomic<bool> uber_all{false};  // "uberall" (a file in the data folder, or set from the PC): every draw uses the uber shaders, which shows up a mistake in them
 bool uber_fallback;  // a fragment state with no compiled shader draws with them
 bool stale_check;  // a file named "stalecheck": hashes each texture once a flip and logs those whose bytes changed with no notice. The renderer only looks again when told.
 // what the card thread still has to add to shader_misses.bin: this thread must never wait for the card
@@ -297,6 +440,7 @@ void miss_put(const void *p, size_t n) {
 }
 volatile u32 gpu_busy_us;  // time the GPU thread spent working, not waiting
 u32 vs_ubo_loc, ps_ubo_loc;
+u64 st_immediate_draws;
 u64 st_draws, st_cpu_draws, st_ps_misses, st_uploads, st_upload_bytes, st_flips;
 double st_upload_ms;
 
@@ -304,75 +448,220 @@ std::vector<u8> read_whole(const char *path, u32 align_to) {
     std::vector<u8> d;
     FILE *f = fopen(path, "rb");
     if (!f) return d;
-    fseek(f, 0, SEEK_END);
-    d.resize(ftell(f) + align_to);
-    fseek(f, 0, SEEK_SET);
-    fread(d.data(), 1, d.size() - align_to, f);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return d; }
+    const long length = ftell(f);
+    if (length < 0 || (size_t)length > SIZE_MAX - align_to || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return d;
+    }
+    d.resize((size_t)length + align_to);
+    const bool read_ok = fread(d.data(), 1, (size_t)length, f) == (size_t)length && !ferror(f);
     fclose(f);
-    d.resize(d.size() - align_to);
+    if (read_ok) d.resize((size_t)length);
+    else d.clear();
     return d;
 }
 
 // shaders.gsh is read as each shader is needed, not kept whole: with every lit state compiled ahead, Luigi's Mansion: Dark Moon's is 51 MB, which
 // stayed in a heap that a long session filled up. At boot the file is read once to note where each shader's header and program blocks are; a shader
 // is then two reads into a small GFD of its own, which WHB copies out of (its program in memory of its own), and which goes again.
-struct GfdShader {
-    u32 head_at, head_len, prog_at, prog_len;  // each block with its block header
-};
+using GfdShader = gfd_index::Shader;
 std::vector<GfdShader> gfd_vs, gfd_ps;
 std::vector<u8> gfd_file_head, gfd_end;  // the file's header and its end block
 FILE *gfd_file;
+// Small packs stay in RAM: a WUHB's streamed seeks pass through Aroma's
+// allocating hooks, and a hardware heartbeat dump caught that heap lock in
+// gfd_one. Keep the memory-saving stream path for packs above this fixed cap.
+constexpr size_t GFD_RESIDENT_LIMIT = 16u << 20;
+std::vector<u8> gfd_resident;
+u32 st_shipped_vs_reuses, st_shipped_ps_reuses;
 
-static void gfd_scan(const u8 *d, u32 n) {
-    constexpr u32 VS_HEAD = 3, VS_PROG = 5, PS_HEAD = 6, PS_PROG = 7, END = 1;
+static void gfd_scan(const u8 *d, u32 n, const u8 *idx, u32 idx_size) {
     auto be32 = [&](u32 at) { return (u32)d[at] << 24 | (u32)d[at + 1] << 16 | (u32)d[at + 2] << 8 | d[at + 3]; };
-    if (n < 32 || memcmp(d, "Gfx2", 4)) FATAL("shaders.gsh is not a GFD file\n");
-    const u32 first = be32(4);
-    gfd_file_head.assign(d, d + first);
-    for (u32 at = first; at + 32 <= n && !memcmp(d + at, "BLK{", 4);) {
-        const u32 head = be32(at + 4), kind = be32(at + 16), size = be32(at + 20), len = head + size;
-        if (kind == VS_HEAD) gfd_vs.push_back({at, len, 0, 0});
-        else if (kind == VS_PROG && !gfd_vs.empty()) gfd_vs.back().prog_at = at, gfd_vs.back().prog_len = len;
-        else if (kind == PS_HEAD) gfd_ps.push_back({at, len, 0, 0});
-        else if (kind == PS_PROG && !gfd_ps.empty()) gfd_ps.back().prog_at = at, gfd_ps.back().prog_len = len;
-        else if (kind == END) gfd_end.assign(d + at, d + at + len);
-        at += len;
-    }
+    gfd_index::Index parsed;
+    if (const char *error = gfd_index::scan(d, n, parsed)) FATAL("shaders.gsh: %s\n", error);
+    gfd_vs = std::move(parsed.vs);
+    gfd_ps = std::move(parsed.ps);
+    gfd_file_head.assign(d, d + parsed.header_len);
+    gfd_end.assign(d + parsed.end_at, d + parsed.end_at + parsed.end_len);
+    if (!idx || idx_size < 32) FATAL("shaders.idx is missing\n");
+    auto index_word = [&](u32 at) { return (u32)idx[at] << 24 | (u32)idx[at + 1] << 16 | (u32)idx[at + 2] << 8 | idx[at + 3]; };
+    if (index_word(0) != kShaderIndexMagic || index_word(4) != kShaderIndexVersion) FATAL("shaders.idx is the wrong version\n");
+    const u32 pixels = index_word(8), vertices = index_word(12), entries = (idx_size - 32) / 16;
+    if (pixels > entries || vertices > entries - pixels) FATAL("shaders.idx is truncated\n");
+    u32 most_vs = shader_budget::kDefaultVertex;
+    std::vector<bool> used_vs(gfd_vs.size()), used_ps(gfd_ps.size());
+    auto use = [&](bool vertex, u32 index) {
+        const auto &shaders = vertex ? gfd_vs : gfd_ps;
+        auto &used = vertex ? used_vs : used_ps;
+        if (index >= shaders.size()) FATAL("shaders.idx references missing %s program %u\n", vertex ? "vertex" : "pixel", index);
+        if (used[index]) return;
+        used[index] = true;
+        const auto &s = shaders[index];
+        const u32 h = be32(s.head_at + 4), p = s.prog_len ? be32(s.prog_at + 4) : 0;
+        if (s.head_len - h < 4 || !s.prog_len) FATAL("shaders.gsh has an incomplete shader %u\n", index);
+        const u32 declared = be32(s.head_at + h) & 255;
+        u32 required;
+        if (!program_registers(d + s.prog_at + p, s.prog_len - p, declared, required) || required != declared)
+            FATAL("shaders.gsh %s program %u has invalid layout/register references (declared %u, maximum %u)\n", vertex ? "vertex" : "pixel", index, declared, shader_budget::kOrdinary);
+        if (vertex) most_vs = std::max(most_vs, required);
+    };
+    // Invalid GSX bodies remain in GSH after Builder removes their IDX entries; only reachable programs need a partition.
+    use(true, index_word(16)); use(true, index_word(20));
+    use(false, index_word(24)); use(false, index_word(28)); use(false, index_word(28) + 1);
+    for (u32 i = 0; i < pixels + vertices; i++) use(i >= pixels, index_word(32 + 16 * i + 8));
+    require_vs_registers(most_vs);
 }
 
 // one shader's blocks as a GFD file of their own, its blocks numbered as the first of their kind
-static std::vector<u8> gfd_one(const GfdShader &g) {
-    std::vector<u8> out(gfd_file_head);
-    const size_t at = out.size();
-    out.resize(at + g.head_len + g.prog_len);
-    wiiu::romfs_begin();  // the content's reads take turns (the game's RomFS is read the same way)
-    fseek(gfd_file, g.head_at, SEEK_SET);
-    const size_t a = fread(out.data() + at, 1, g.head_len, gfd_file);
-    fseek(gfd_file, g.prog_at, SEEK_SET);
-    const size_t b = fread(out.data() + at + g.head_len, 1, g.prog_len, gfd_file);
-    wiiu::romfs_end();
-    if (a != g.head_len || b != g.prog_len) FATAL("shaders.gsh could not be read\n");
+static const std::vector<u8> &gfd_one(const GfdShader &g) {
+    // The renderer loads programs serially, and WHB copies them into GX2
+    // storage before returning. Reuse the staging buffer between loads.
+    static std::vector<u8> out;
+    out.resize(gfd_file_head.size() + g.head_len + g.prog_len + gfd_end.size());
+    std::copy(gfd_file_head.begin(), gfd_file_head.end(), out.begin());
+    const size_t at = gfd_file_head.size();
+    if (!gfd_resident.empty()) {
+        // gfd_scan checked both extents before this pack became resident.
+        memcpy(out.data() + at, gfd_resident.data() + g.head_at, g.head_len);
+        memcpy(out.data() + at + g.head_len, gfd_resident.data() + g.prog_at, g.prog_len);
+    } else {
+        wiiu::romfs_begin();
+        const bool head_seek = fseek(gfd_file, g.head_at, SEEK_SET) == 0;
+        const size_t a = head_seek ? fread(out.data() + at, 1, g.head_len, gfd_file) : 0;
+        const bool prog_seek = fseek(gfd_file, g.prog_at, SEEK_SET) == 0;
+        const size_t b = prog_seek ? fread(out.data() + at + g.head_len, 1, g.prog_len, gfd_file) : 0;
+        wiiu::romfs_end();
+        if (a != g.head_len || b != g.prog_len) FATAL("shaders.gsh could not be read\n");
+    }
     for (size_t blk : {at, at + g.head_len})
         for (int k = 0; k < 8; k++) out[blk + 24 + k] = 0;  // block id and index: 0
-    out.insert(out.end(), gfd_end.begin(), gfd_end.end());
+    std::copy(gfd_end.begin(), gfd_end.end(), out.begin() + at + g.head_len + g.prog_len);
     return out;
 }
 
 GX2VertexShader *load_vs(u32 index) {
     wiiu::last_vs = index;
     if (index >= gfd_vs.size()) FATAL("no vertex shader %u\n", index);
-    std::vector<u8> one = gfd_one(gfd_vs[index]);
-    GX2VertexShader *s = WHBGfxLoadGFDVertexShader(0, one.data());
+    // The pack can map many guest keys to this same program. Share its GX2
+    // allocation while keeping the input metadata in each guest key's entry.
+    static std::vector<GX2VertexShader *> programs(gfd_vs.size());
+    GX2VertexShader *&s = programs[index];
+    if (s) {
+        if (kMeasure) st_shipped_vs_reuses++;
+        return s;
+    }
+    const auto &one = gfd_one(gfd_vs[index]);
+    s = WHBGfxLoadGFDVertexShader(0, one.data());
     if (!s) FATAL("cannot load vertex shader %u\n", index);
     return s;
 }
 GX2PixelShader *load_ps(u32 index) {
     wiiu::last_ps = index;
+    if (index & EXTRA_PS_INDEX) {
+        GX2PixelShader *shader = WHBGfxLoadGFDPixelShader(index & ~EXTRA_PS_INDEX, extra_ps_gsh);
+        if (!shader) FATAL("cannot load extra pixel shader %u\n", index);
+        return shader;
+    }
     if (index >= gfd_ps.size()) FATAL("no pixel shader %u\n", index);
-    std::vector<u8> one = gfd_one(gfd_ps[index]);
-    GX2PixelShader *s = WHBGfxLoadGFDPixelShader(0, one.data());
+    static std::vector<GX2PixelShader *> programs(gfd_ps.size());
+    GX2PixelShader *&s = programs[index];
+    if (s) {
+        if (kMeasure) st_shipped_ps_reuses++;
+        return s;
+    }
+    const auto &one = gfd_one(gfd_ps[index]);
+    s = WHBGfxLoadGFDPixelShader(0, one.data());
     if (!s) FATAL("cannot load pixel shader %u\n", index);
     return s;
+}
+
+// This separate optional pack keeps shaders.gsh below its resident-size cap.
+// Its programs are copied to GX2 memory lazily; no SD reads occur during draws.
+void load_bounded_fallbacks() {
+    for (auto &lit : ps_uber_bounded_index) for (auto &mask : lit)
+        for (auto &stages : mask) for (auto &index : stages) index = MISSED;
+    FILE *file = fopen("fs:/vol/content/fallback-shaders.bin", "rb");
+    if (!file) return;  // packs from before bounded fallbacks remain valid
+    u32 header[3];
+    std::array<u64, 2048> keys;
+    if (fread(header, sizeof(u32), 3, file) != 3 || header[0] != 0x55465031 ||
+        !header[1] || header[1] > keys.size() || header[2] < 32 || header[2] > (16u << 20) ||
+        fread(keys.data(), sizeof(u64), header[1], file) != header[1]) {
+        fclose(file);
+        OSReport("[3dii-u shader] ignoring invalid bounded fallback header\n");
+        return;
+    }
+    void *pack = memalign(64, header[2]);
+    const bool valid = pack && fread(pack, 1, header[2], file) == header[2] && fgetc(file) == EOF;
+    fclose(file);
+    gfd_index::Index parsed;
+    const char *error = valid ? gfd_index::scan((const u8 *)pack, header[2], parsed) : "short read";
+    if (error || parsed.ps.size() != header[1] || !parsed.vs.empty()) {
+        free(pack);
+        OSReport("[3dii-u shader] ignoring invalid bounded fallback programs\n");
+        return;
+    }
+    std::unordered_map<u64, u32> indices;
+    for (u32 i = 0; i < header[1]; ++i) {
+        if (!indices.emplace(keys[i], i).second) {
+            free(pack);
+            OSReport("[3dii-u shader] ignoring duplicate bounded fallback key\n");
+            return;
+        }
+    }
+    u32 found = 0;
+    for (bool lit : {false, true}) for (u32 mask = 0; mask < 8; ++mask)
+        for (int stages = 0; stages <= 6; ++stages) for (u32 bucket = 0; bucket < (lit ? 5u : 1u); ++bucket) {
+            const std::string key = uber_family_key(lit, mask, stages, kUberLightCaps[bucket]);
+            const auto it = indices.find(fnv64(key.data(), key.size()));
+            if (it != indices.end()) {
+                ps_uber_bounded_index[lit][mask][stages][bucket] = it->second;
+                ++found;
+            }
+        }
+    for (const auto &[key, index] : indices) material_fallbacks.emplace(key, PsEntry{nullptr, index});
+    bounded_ps_gsh = pack;
+    OSReport("[3dii-u shader] %u fallback entries resident (%u bounded shapes, %u KB), programs loaded on demand\n", header[1], found, header[2] >> 10);
+}
+
+// An optional developer pack in the save directory adds previously missed pixel
+// shaders by key, while the bundle remains the source of the original tables.
+void load_extra_pixel_shaders() {
+    const std::string path = wiiu::data_dir() + "/extra-pixel-shaders.bin";
+    FILE *file = fopen(path.c_str(), "rb");
+    if (!file)
+        return;
+    u32 header[3];
+    std::array<u64, 1024> keys;
+    if (fread(header, sizeof(u32), 3, file) != 3 || header[0] != 0x4D505331 ||
+        !header[1] || header[1] > keys.size() || header[2] < 32 || header[2] > (16u << 20) ||
+        fread(keys.data(), sizeof(u64), header[1], file) != header[1]) {
+        fclose(file);
+        OSReport("[3dii-u shader] extra pixel shader pack has an invalid header\n");
+        return;
+    }
+    void *pack = memalign(64, header[2]);
+    const bool valid = pack && fread(pack, 1, header[2], file) == header[2] &&
+                       memcmp(pack, "Gfx2", 4) == 0 && fgetc(file) == EOF;
+    fclose(file);
+    if (!valid) {
+        free(pack);
+        OSReport("[3dii-u shader] extra pixel shader pack could not be read\n");
+        return;
+    }
+    gfd_index::Index parsed;
+    const char *error = gfd_index::scan((const u8 *)pack, header[2], parsed);
+    if (error || parsed.ps.size() != header[1]) {
+        OSReport("[3dii-u shader] ignoring extra shader pack: %s\n", error ? error : "pixel shader count mismatch");
+        free(pack);
+        return;
+    }
+    extra_ps_gsh = pack;
+    u32 added = 0;
+    for (u32 i = 0; i < header[1]; ++i)
+        added += ps_table.try_emplace(keys[i], PsEntry{nullptr, EXTRA_PS_INDEX | i}).second;
+    OSReport("[3dii-u shader] added %u precompiled pixel shaders\n", added);
 }
 
 void load_shader_tables() {
@@ -382,14 +671,26 @@ void load_shader_tables() {
     {
         std::vector<u8> file = read_whole("fs:/vol/content/shaders.gsh", 0);
         if (file.empty()) FATAL("shaders.gsh is missing\n");
-        gfd_scan(file.data(), (u32)file.size());
-    }  // and the memory goes back
-    gfd_file = fopen("fs:/vol/content/shaders.gsh", "rb");
-    if (!gfd_file) FATAL("shaders.gsh is missing\n");
+        gfd_scan(file.data(), (u32)file.size(), idx.data(), (u32)idx.size());
+        if (file.size() <= GFD_RESIDENT_LIMIT) gfd_resident = std::move(file);
+    }
+    if (gfd_resident.empty()) {
+        gfd_file = fopen("fs:/vol/content/shaders.gsh", "rb");
+        if (!gfd_file) FATAL("shaders.gsh is missing\n");
+        OSReport("[3dii-u shader] large pack uses streamed reads\n");
+    } else {
+        OSReport("[3dii-u shader] resident pack: %u bytes; no shader file seeks during drawing\n", (u32)gfd_resident.size());
+    }
     if (idx.size() < sizeof(ShaderIndexHeader)) FATAL("shaders.idx is missing\n");
     const auto *h = (const ShaderIndexHeader *)idx.data();
     if (h->magic != kShaderIndexMagic || h->version != kShaderIndexVersion) FATAL("shaders.idx is the wrong version\n");
+    if (!gfd_index::table_fits(idx.size(), sizeof(*h), sizeof(ShaderIndexEntry), h->num_ps, h->num_vs))
+        FATAL("shaders.idx has a truncated entry table\n");
     const auto *e = (const ShaderIndexEntry *)(h + 1);
+    for (u32 i = 0; i < h->num_ps; ++i)
+        if (e[i].index >= gfd_ps.size()) FATAL("shaders.idx pixel index %u is out of range\n", e[i].index);
+    for (u32 i = 0; i < h->num_vs; ++i)
+        if (e[h->num_ps + i].index >= gfd_vs.size()) FATAL("shaders.idx vertex index %u is out of range\n", e[h->num_ps + i].index);
     for (u32 i = 0; i < h->num_ps; i++, e++) ps_table[(u64)e->key_hi << 32 | e->key_lo].index = e->index;
     for (u32 i = 0; i < h->num_vs; i++, e++) {
         VsEntry &v = vs_table[(u64)e->key_hi << 32 | e->key_lo];
@@ -399,15 +700,27 @@ void load_shader_tables() {
     vs_passthrough = load_vs(h->passthrough_vs);
     vs_blit = load_vs(h->blit_vs);
     ps_blit = load_ps(h->blit_ps);
+    const auto depth_copy = ps_table.find(fnv64(kDepthCopyKey, strlen(kDepthCopyKey)));
+    if (depth_copy != ps_table.end()) ps_depth_copy = load_ps(depth_copy->second.index);
+    if (h->pad >= gfd_ps.size() || gfd_ps.size() - h->pad < 2) FATAL("shaders.idx fallback indices are out of range\n");
     ps_fallback = load_ps(h->pad);
     ps_fallback_tex = load_ps(h->pad + 1);
     const auto uber = ps_table.find(fnv64(kUberKey, strlen(kUberKey)));
     if (uber != ps_table.end()) ps_uber = load_ps(uber->second.index);
     const auto uber_lit = ps_table.find(fnv64(kUberLitKey, strlen(kUberLitKey)));
     if (uber_lit != ps_table.end()) ps_uber_lit = load_ps(uber_lit->second.index);
-    // A state with no compiled shader draws through these until the console has compiled its own (shader_compile.cpp, about 24 ms), in every game. In the Laytons, before
-    // that compiler, Emmy's materials came through the lit one see-through on a console, though every draw through it looks right in Cemu, and why was never found: their lit
-    // states are compiled ahead (tools/fs_variants.py), so few draws come here. "set uberfb 0" draws misses solid instead, losing only their shading.
+    for (bool lit : {false, true}) for (u32 mask = 0; mask < 8; mask++) {
+        const std::string key = uber_family_key(lit, mask);
+        const auto it = ps_table.find(fnv64(key.data(), key.size()));
+        if (it != ps_table.end()) ps_uber_family[lit][mask] = load_ps(it->second.index);
+    }
+    for (auto &lit : ps_uber_family) for (auto *shader : lit) if (shader) generic_pixel_shaders.insert(shader);
+    if (ps_uber) generic_pixel_shaders.insert(ps_uber);
+    if (ps_uber_lit) generic_pixel_shaders.insert(ps_uber_lit);
+    load_bounded_fallbacks();
+    // Missing exact states use a generic fragment shader while the compiler
+    // prepares a specialized one. Older packs without bounded families retain
+    // the full generic shader, including all active lighting and TEV stages.
     uber_fallback = true;
     const auto etc1 = ps_table.find(fnv64(kEtc1Key, strlen(kEtc1Key))), etc1a4 = ps_table.find(fnv64(kEtc1A4Key, strlen(kEtc1A4Key)));
     if (etc1 != ps_table.end() && etc1a4 != ps_table.end()) {
@@ -418,24 +731,33 @@ void load_shader_tables() {
             if (const auto it = ps_table.find(fnv64(k.data(), k.size())); it != ps_table.end()) ps_decode[fmt] = load_ps(it->second.index);
         }
     }
-    LOG("[gx2] %u fragment and %u vertex shaders available\n", h->num_ps, h->num_vs);
+    load_extra_pixel_shaders();
+    LOG("[gx2] %u fragment and %u vertex shader keys available\n", (u32)ps_table.size(), h->num_vs);
 }
 
-// find_ps's memory of states seen, cleared when the console compiles a shader (gfx_pump)
+// Bounded fast lookup; the exact shader table remains the source of truth.
 const DrawState *ps_last_ds;
 u64 ps_last_version;
 GX2PixelShader *ps_last;
-std::unordered_map<u64, GX2PixelShader *> ps_seen;
+struct SeenPixelShader {
+    u64 key;
+    GX2PixelShader *shader;
+    u64 fallback_epoch;  // zero for specialized programs, which survive fallback changes
+};
+std::array<SeenPixelShader, 4096> ps_seen{};
+std::array<SeenPixelShader, 1024> ps_forced_seen{};
+u64 ps_fallback_epoch = 1;
+bool ps_last_forced;
 
 GX2PixelShader *find_ps(const DrawState &ds) {
     const DrawState *&last_ds = ps_last_ds;
     u64 &last_version = ps_last_version;
     GX2PixelShader *&last = ps_last;
-    if (&ds == last_ds && g.ds_version == last_version) return last;
+    const bool forced = uber_all.load(std::memory_order_relaxed);
+    if (&ds == last_ds && g.ds_version == last_version && forced == ps_last_forced) return last;
+    ps_last_forced = forced;
     last_ds = &ds;
     last_version = g.ds_version;
-    GX2PixelShader *const uber = ds.lighting ? ps_uber_lit : ps_uber;
-    if (uber_all && uber && ds.need_shade) return last = uber;
     // Nearly every state has been seen before, and a quick hash finds it. The shaders' own keys are hashed a byte at a time, slow on this CPU.
     u32 words[FS_KEY_WORDS];
     const u32 nwords = fs_key_words(ds, words);
@@ -445,21 +767,53 @@ GX2PixelShader *find_ps(const DrawState &ds) {
         hb = (hb + words[i]) * 0xC2B2AE35u;
         ha ^= hb >> 15;
     }
-    std::unordered_map<u64, GX2PixelShader *> &seen = ps_seen;
     const u64 quick = (u64)ha << 32 | hb;
-    if (const auto s = seen.find(quick); s != seen.end()) return last = s->second;
+    GX2PixelShader *uber = nullptr;
+    if (forced) {
+        auto &forced_seen = ps_forced_seen[(ha ^ hb) & (ps_forced_seen.size() - 1)];
+        if (forced_seen.shader && forced_seen.key == quick &&
+            forced_seen.fallback_epoch == ps_fallback_epoch)
+            return last = forced_seen.shader;
+        // The fallback families cannot reproduce these fragment operations.
+        // Keep exact shader lookup (and compilation on a miss) available even
+        // during a forced-fallback comparison.
+        const bool cube = ds.need_tex[0] && !ds.tex[0].null_tex &&
+                          (ds.tex[0].type == 1 || ds.tex[0].type == 4);
+        uber = ds.need_shade && !ds.wbuffer &&
+                               ds.scissor_mode != 1 && !cube && !uses_proctex(ds)
+                                   ? uber_for(ds) : nullptr;
+        if (uber) {
+            forced_seen = {quick, uber, ps_fallback_epoch};
+            return last = uber;
+        }
+    }
+    auto &seen = ps_seen[(ha ^ hb) & (ps_seen.size() - 1)];
+    if (seen.shader && seen.key == quick &&
+        (!seen.fallback_epoch || seen.fallback_epoch == ps_fallback_epoch))
+        return last = seen.shader;
     const std::string k((const char *)words, nwords * 4);
     const u64 h = fnv64(k.data(), k.size());
     auto it = ps_table.find(h);
+    u64 compile_key = h;
+    DrawState normalized;
     if (it == ps_table.end()) {
-        const std::string n = fs_key(fs_normal(ds));
-        it = ps_table.find(fnv64(n.data(), n.size()));
+        normalized = fs_normal(ds);
+        const std::string n = fs_key(normalized);
+        compile_key = fnv64(n.data(), n.size());
+        it = ps_table.find(compile_key);
     }
-    GX2PixelShader *const fallback = !ds.need_shade ? ps_fallback : uber && uber_fallback ? uber : ds.need_tex[0] && !ds.tex[0].null_tex ? ps_fallback_tex : ps_fallback;
+    GX2PixelShader *fallback = nullptr;
+    if (it == ps_table.end() || it->second.index == MISSED) {
+        if (ds.need_shade && uber_fallback && !uber) uber = uber_for(ds);
+        fallback = !ds.need_shade ? ps_fallback : uber && uber_fallback ? uber : ds.need_tex[0] && !ds.tex[0].null_tex ? ps_fallback_tex : ps_fallback;
+    }
     GX2PixelShader *r = fallback;
     if (it != ps_table.end()) {
+        // A placeholder is a missing state, not a compiled program. Resolve it
+        // again after switching fallback families so its uniforms still match.
+        if (it->second.index == MISSED) it->second.shader = fallback;
         if (!it->second.shader) {
-        if (glsl_force && ds.need_shade && shader_compile_on()) shader_compile_request(false, h, gen_fs_glsl(ds), 0);
+        if (glsl_force && (ds.need_shade || ds.wbuffer || ds.scissor_mode == 1) && shader_compile_on()) shader_compile_request(false, h, gen_fs_glsl(ds), 0);
         it->second.shader = load_ps(it->second.index);
         const GX2PixelShader *q = it->second.shader;
         static int shown;
@@ -472,15 +826,18 @@ GX2PixelShader *find_ps(const DrawState &ds) {
         r = it->second.shader;
     } else {
         st_ps_misses++;
-        ps_table[h].shader = fallback;  // log it once
-        ps_table[h].index = MISSED;
+        // Unknown states share the same canonical key as shipped programs.
+        // Otherwise changes to fixed-function state or uniform-only flags
+        // repeatedly compile identical fragment programs during a cold run.
+        ps_table[compile_key].shader = fallback;  // log the first raw state once
+        ps_table[compile_key].index = MISSED;
         const u32 n = le32((u32)k.size());
         miss_put("FS  ", 4);
         miss_put(&n, 4);
         miss_put(k.data(), k.size());
-        if (ds.need_shade && shader_compile_on()) shader_compile_request(false, h, gen_fs_glsl(ds), 0);  // the console compiles it meanwhile: gfx_pump installs it
+        if ((ds.need_shade || ds.wbuffer || ds.scissor_mode == 1) && shader_compile_on()) shader_compile_request(false, compile_key, gen_fs_glsl(normalized), 0);  // gfx_pump installs it under the same canonical key
     }
-    seen[quick] = r;
+    seen = {quick, r, fallback ? ps_fallback_epoch : 0};
     last = r;
     return r;
 }
@@ -532,6 +889,7 @@ void install_compiled() {
                 shader_compile_discard(d);
                 continue;
             }
+            require_vs_registers(d.vs_shader->regs.sq_pgm_resources_vs & 255);
             if (const auto shipped = vs_set_aside.find(d.key); shipped != vs_set_aside.end())  // "glslvsforce": the two side by side
                 log_vs_tables("shipped", d.key, load_vs(shipped->second));
             VsEntry &v = vs_table[d.key];
@@ -543,8 +901,9 @@ void install_compiled() {
                 const u32 words = unburst(made, v.shader->size / 4, nullptr);
                 if (u8 *const longer = words ? (u8 *)memalign(GX2_SHADER_PROGRAM_ALIGNMENT, words * 4) : nullptr) {
                     unburst(made, v.shader->size / 4, longer);
-                    v.shader->program = longer;  // (the compiler's block stays its own: nothing frees an installed shader)
+                    v.shader->program = longer;
                     v.shader->size = words * 4;
+                    if (d.from_gfd) free((void *)made);  // CafeGLSL owns its block; a restored program is a separate allocation
                 }
             }
             GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, v.shader->program, v.shader->size);
@@ -559,7 +918,7 @@ void install_compiled() {
             p.shader = d.ps_shader;
             p.index = COMPILED_HERE;
             GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, p.shader->program, p.shader->size);
-            ps_seen.clear();  // states that found the fallback look again
+            ++ps_fallback_epoch;  // fallback states look again; exact programs stay cached
             ps_last_ds = nullptr;
         }
     }
@@ -582,17 +941,21 @@ struct FetchHash {
 std::unordered_map<FetchKey, std::unique_ptr<GX2FetchShader>, FetchHash> fetch_shaders;
 
 GX2FetchShader *get_fetch(const FetchKey &k) {
+    // Entries live for the session, so their addresses survive insertions and rehashing.
+    static const decltype(fetch_shaders)::value_type *last = nullptr;
+    if (last && last->first == k) return last->second.get();
     auto it = fetch_shaders.find(k);
-    if (it != fetch_shaders.end()) return it->second.get();
-    auto fs = std::make_unique<GX2FetchShader>();
-    memset(fs.get(), 0, sizeof(GX2FetchShader));
-    const u32 size = GX2CalcFetchShaderSizeEx(k.count, GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
-    void *mem = memalign(GX2_SHADER_PROGRAM_ALIGNMENT, size);
-    GX2InitFetchShaderEx(fs.get(), (u8 *)mem, k.count, k.s, GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
-    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, mem, size);
-    GX2FetchShader *r = fs.get();
-    fetch_shaders.emplace(k, std::move(fs));
-    return r;
+    if (it == fetch_shaders.end()) {
+        auto fs = std::make_unique<GX2FetchShader>();
+        memset(fs.get(), 0, sizeof(GX2FetchShader));
+        const u32 size = GX2CalcFetchShaderSizeEx(k.count, GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
+        void *mem = memalign(GX2_SHADER_PROGRAM_ALIGNMENT, size);
+        GX2InitFetchShaderEx(fs.get(), (u8 *)mem, k.count, k.s, GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
+        GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, mem, size);
+        it = fetch_shaders.emplace(k, std::move(fs)).first;
+    }
+    last = &*it;
+    return last->second.get();
 }
 
 GX2AttribStream float4_stream(u32 location, u32 buffer, u32 offset, bool instance) {
@@ -609,7 +972,14 @@ GX2AttribStream float4_stream(u32 location, u32 buffer, u32 offset, bool instanc
 }
 
 // ---------------------------------------------------------------- surfaces
+#ifdef RECOMP_RESUMABLE
+static u64 checkpoint_surface_identity;
+#endif
 struct Surface {
+#ifdef RECOMP_RESUMABLE
+    u64 checkpoint_identity = ++checkpoint_surface_identity;
+    u32 checkpoint_pins = 0;
+#endif
     u32 addr = 0, w = 0, h = 0, fmt = 0;
     bool depth = false, mem1 = false;
     float sx = 1, sy = 1;  // surface pixels per PICA pixel
@@ -625,12 +995,12 @@ struct Surface {
     bool first_use = true;                             // nothing has drawn into it yet: see upload_target
     bool gpu_chain = false;                            // made by gx2_texture_copy, or from one: the transfers that make its mipmaps stay on the GPU too
     bool copy = false;                                 // a texture a transfer or a copy made on the GPU, its bytes not in guest memory (gpu_copy_transfer, gx2_texture_copy): whatever the game says it wrote there is newer
-    // What of its memory the game has written since the GPU last made it newer (metal_guest_read). shortcut: one span, so bytes between two
-    // writes or in a copy's gaps count as written; track rows (as Tex::dirty_rows) once a game needs it
-    u32 written_lo = 0, written_hi = 0;
+    surface_readback::Spans written;  // newer guest bytes, including retired aliases, since the GPU last drew this surface
+    u64 written_after = 0;
     u64 drawn = 0;                                     // when the GPU last wrote it (gpu_writes): of targets sharing memory, the latest holds what's there
     u64 last_use = 0;                                  // use_counter when it was last drawn into, sampled, copied or shown (forget_unused)
     bool linear = false;                               // its memory holds the picture row by row, not in tiles: a display transfer's linear output (gpu_copy_transfer)
+    bool lcd_bottom = false;
     bool shared_depth = false, clear_pending = false;  // see share_depth_block
     // For a target the game's own code may read (cpu_reads): the list being run has drawn to it; a draw to some other kind of target has sampled
     // the picture it holds; and the same of the picture it held before this list drew to it. See gx2_finish_list.
@@ -642,6 +1012,12 @@ struct Surface {
     void *image() { return depth ? db.surface.image : cb.surface.image; }
     u32 image_size() { return depth ? db.surface.imageSize : cb.surface.imageSize; }
 };
+#ifdef RECOMP_RESUMABLE
+static std::shared_ptr<Surface> checkpoint_pin(Surface *surface) {
+    ++surface->checkpoint_pins;
+    return {surface, [](Surface *p) { --p->checkpoint_pins; }};
+}
+#endif
 std::vector<std::unique_ptr<Surface>> surfaces;
 u64 use_counter;  // presents so far: when a texture or a target was last used
 inline void used(Surface &s) { s.last_use = use_counter; }
@@ -653,7 +1029,7 @@ std::vector<Surface *> read_targets;  // those the list being run has drawn to, 
 GX2ContextState *ctx;
 GX2DepthBuffer scratch_depth;
 bool frame_started;
-bool state_lost = true;  // the GPU's state no longer matches what was last set
+
 bool state_sent_valid;   // set_state's record of what it last sent still holds (StateSent)
 
 #ifdef GX2_JUNK  // test builds: fresh host memory filled with noise, as a console's is, so that Cemu shows what starts uninitialized. 1 surfaces, 2 textures, 4 the ring
@@ -680,6 +1056,7 @@ static void *for_gpu_writes(void *p, u32 n) {
 static bool mem1_relief;  // fast memory has been found full once (wiiu::relieve_mem1)
 
 void relieve_memory(u32 wanted);  // below, where the caches are
+static u64 trim_idle_textures(u32 wanted, bool exhaust);
 
 // memalign for what the GPU reads, which on failure first makes room in the caches (relieve_memory) and tries again: after a long session through
 // Luigi's Mansion: Dark Moon's rooms a texture found the heap full ("out of memory for a 356352 byte texture", Senne's Wii U, 2026-11-11)
@@ -688,6 +1065,13 @@ void *gpu_memalign(u32 align, u32 size) {
     if (!p) {
         relieve_memory(size);
         p = memalign(align, size);
+        // Cache eviction can free enough bytes without making an aligned block large enough.
+        if (!p) {
+            const u64 freed = trim_idle_textures(size, true);
+            if (freed) p = memalign(align, size);
+            LOG("[gx2] allocation retry: %u bytes wanted, %u KB more idle textures freed, %s\n",
+                size, (u32)(freed >> 10), p ? "recovered" : "failed");
+        }
     }
     return p;
 }
@@ -735,7 +1119,7 @@ bool share_depth_block(GX2Surface &f) {
 
 // The top screen is drawn at 1200x720, three times the 3DS's, and the blit scales it up to the TV, as most Wii U games' pictures are (the user's choice, 2026-11-06). Under half the
 // pixels of 1800x1080, targets small enough for nearly all to fit in fast memory, and a whole-number scale, so 3DS pixel edges never land on TV pixel centres.
-// The options menu's RESOLUTION line can make it 800x480, twice the 3DS's, for a GPU with less to do (settings.ini, from the next start).
+// The options menu's RESOLUTION line also offers 240, 440 and 480 rows, for a GPU with less to do (settings.ini, from the next start).
 // "top1080" (a file in the data folder, or a test run's flag) draws at 1800x1080 again, to compare.
 u32 top_rows = 720;
 int start_resolution = 720;  // settings.ini's resolution as this start took it: the menu says when a change waits for the next
@@ -746,6 +1130,9 @@ int start_resolution = 720;  // settings.ini's resolution as this start took it:
 // vw, vh: the viewport of the draw a target is made for, when there is one
 void rt_scale(u32 w, u32 h, float &sx, float &sy, u32 vw = 0, u32 vh = 0) {
     sx = sy = 1;
+    // Cave Story 3D's pixel-aligned UI and transition strips develop seams
+    // when rasterized into enlarged targets.
+    if (g_game.program_id == 0x000400000004a100ULL) return;
     // 256 and 512 wide, and 416 tall: some games draw a little more than the screen and crop it in the display transfer
     const u32 shown = w == 256 ? 240 : w == 512 ? 480 : w;
     if ((h == 400 || h == 416) && (shown == 240 || shown == 480)) {
@@ -774,6 +1161,9 @@ struct HalfKey {
 };
 std::vector<HalfKey> half_keys;
 
+constexpr bool color_has_alpha(u32 fmt) { return (fmt & 7) != 1 && (fmt & 7) != 3; }  // RGB8 and RGB565 store no alpha.
+constexpr u32 surface_comp_map(u32 fmt) { return 0x00010200 | (color_has_alpha(fmt) ? GX2_SQ_SEL_A : GX2_SQ_SEL_1); }
+
 // scale_as: a copy of that surface's picture (gx2_texture_copy and its mipmaps), made at its scale so what the game draws from it stays as sharp.
 // first: the draw a colour target is made for. with: the colour target a depth buffer is bound with, whose scale it has to have: a game uses one
 // depth buffer's memory with targets this draws at different scales. linear: a display transfer's picture in rows (Surface::linear), which no
@@ -782,6 +1172,10 @@ Surface *get_surface(u32 addr, u32 w, u32 h, u32 fmt, bool depth, const Surface 
                      bool linear = false) {
     for (auto &s : surfaces)
         if (s->addr == addr && s->w == w && s->h == h && s->depth == depth && (!with || (s->base_sx == with->base_sx && s->base_sy == with->base_sy))) {
+            if (!depth && color_has_alpha(s->fmt) != color_has_alpha(fmt)) {
+                s->tex.compMap = surface_comp_map(fmt);
+                GX2InitTextureRegs(&s->tex);
+            }
             s->fmt = fmt;
             used(*s);
             return s.get();
@@ -824,15 +1218,28 @@ Surface *get_surface(u32 addr, u32 w, u32 h, u32 fmt, bool depth, const Surface 
         f.mipLevels = 1;
         // 24 bits of fixed point, as the PICA's depth buffer, not the usual 24-bit float: that has a 20-bit mantissa, so from the middle of the range out two depths a few
         // PICA steps apart are the same to it, and a floor mat drawn after the characters standing on it covered them on the console. Cemu's host GPU had kept them apart.
-        f.format = GX2_SURFACE_FORMAT_UNORM_R24_X8;
+        // Ever Oasis samples depth for its focus mask and uses stencil to
+        // clip effects in dialogue. Plain R32 fixed the sampled depth but
+        // lost stencil, exposing an opaque rectangular effect. GX2's legacy
+        // FLOAT_X8_X24 name is the 64-bit D32_FLOAT_S8_X24 format (0x81c):
+        // retain R32's 24-bit mantissa and the stencil channel together.
+        const bool sampleable_depth = fmt == 3 && g_game.program_id == 0x00040000001a4800ULL;
+        f.format = sampleable_depth ? GX2_SURFACE_FORMAT_FLOAT_X8_X24 : GX2_SURFACE_FORMAT_UNORM_R24_X8;
         f.aa = GX2_AA_MODE1X;
-        f.use = GX2_SURFACE_USE_DEPTH_BUFFER;
+        f.use = sampleable_depth ? (GX2SurfaceUse)(GX2_SURFACE_USE_DEPTH_BUFFER | GX2_SURFACE_USE_TEXTURE)
+                                 : GX2_SURFACE_USE_DEPTH_BUFFER;
         f.tileMode = GX2_TILE_MODE_DEFAULT;
         s->db.viewNumSlices = 1;
-        s->db.depthClear = 1.0f;
+        // A depth buffer starts as its guest memory, as on a 3DS: a game that never fills its depth (Pokédex 3D clears only by drawing)
+        // finds what VRAM held there, zeros from boot, not the GPU's usual 1.0 or a console's fresh memory. One that fills first overwrites it.
+        const u8 *g = pptr(addr);
+        const u32 v = g ? (u32)g[0] | (u32)g[1] << 8 | (u32)g[2] << 16 | (u32)g[3] << 24 : 0;
+        s->db.depthClear = fmt == 0 ? (v & 0xffff) / 65535.0f : (v & 0xffffff) / 16777215.0f;
+        s->db.stencilClear = fmt == 3 ? (u8)(v >> 24) : 0;
+        s->clear_pending = true;  // take_depth_block, at the first draw that uses it
         GX2CalcSurfaceSizeAndAlignment(&f);
         GX2InitDepthBufferRegs(&s->db);
-        if (screen && mem1_relief && share_depth_block(f)) s->mem1 = s->shared_depth = s->clear_pending = true;
+        if (screen && mem1_relief && share_depth_block(f)) s->mem1 = s->shared_depth = true;
         else f.image = alloc_surface_mem(f.imageSize, f.alignment, s->mem1, screen);
     } else {
         memset(&s->cb, 0, sizeof s->cb);
@@ -854,7 +1261,7 @@ Surface *get_surface(u32 addr, u32 w, u32 h, u32 fmt, bool depth, const Surface 
         s->tex.surface = f;
         s->tex.viewNumMips = 1;
         s->tex.viewNumSlices = 1;
-        s->tex.compMap = 0x00010203;
+        s->tex.compMap = surface_comp_map(fmt);
         GX2InitTextureRegs(&s->tex);
     }
     s->guest_newer = true;
@@ -875,10 +1282,12 @@ u32 dyn_level;
 // when "set dynres 1" says so, or "set toplevel 0|1" holds it at one (dyn_force); Luigi's Mansion: Dark Moon draws its top screen in five or six passes
 // of 768x1536 or so, and the console's GPU took ~37 ms a frame of that in the mansion.
 float dyn_low = 2.0f / 3;
-bool dyn_720 = false;
+bool dyn_720;
 int dyn_force = -1;
 inline float dyn_factor(u32 level) { return level ? dyn_low : 1.0f; }
 inline bool dyn_scaled(const Surface &s) { return s.base_sy > 2; }  // not the bottom screen, which is 2x on a screen a quarter of the size, nor a 1:1 target
+
+void flush_surface(Surface &s);
 
 // the surface at base_sx, base_sy times its dyn_f, in the memory it has (which holds its largest size)
 void apply_scale(Surface &s) {
@@ -889,6 +1298,7 @@ void apply_scale(Surface &s) {
     s.row0 = s.sh - (u32)(s.h * s.sy);
     GX2Surface &f = s.depth ? s.db.surface : s.cb.surface;
     void *const image = f.image;
+    if (image) flush_surface(s);  // Pending writes still use the old pitch and extent.
     f.width = s.sw;
     f.height = s.sh;
     f.tileMode = GX2_TILE_MODE_DEFAULT;
@@ -922,6 +1332,19 @@ inline void take_dyn_level(Surface &s) {
     if ((s.dyn_level != dyn_level || s.dyn_f != dyn_factor(dyn_level)) && dyn_scaled(s)) set_surface_scale(s, dyn_level);
 }
 
+GX2Surface depth_storage_layout(const Surface &s) {
+    GX2Surface layout = s.db.surface;
+    if (!s.dyn_level) return layout;
+    // The next full-size pass reuses this allocation.
+    layout.width = (u32)(s.w * s.base_sx);
+    layout.height = (u32)(s.tex_h * s.base_sy);
+    layout.tileMode = GX2_TILE_MODE_DEFAULT;
+    GX2CalcSurfaceSizeAndAlignment(&layout);
+    layout.imageSize = std::max(layout.imageSize, s.db.surface.imageSize);
+    layout.alignment = std::max(layout.alignment, s.db.surface.alignment);
+    return layout;
+}
+
 // Switches for trying a change on a console while it plays ("set <name> 0|1" over the network, gfx_set): each of these on by default
 bool use_vtx_cache = true, fill_inside = true, linear_on_gpu = true;
 volatile bool vtx_drop_all;
@@ -930,19 +1353,19 @@ volatile bool vtx_drop_all;
 // A draw's vertex data was copied (and integers made floats) at every draw, the whole span its indices reach: Luigi's Mansion: Dark Moon's draws reach 1300
 // to 4100 vertices, 36 to 115 KB, 20 to 50 MB a frame, about 43 ms of each frame on a console. What a draw read stays converted, until the game says it
 // may have written there: every way a game can make its writes seen by the GPU (GSP's cache calls, GX's, the kernel's, and the GPU's own copies) comes
-// through metal_guest_written, in order with the commands, as the texture cache relies on too. In case a game writes without saying, an entry is checked
-// against what's in memory now and then (kVtxRecheck flips).
+// through metal_guest_written, in order with the commands, as the texture cache relies on too. Ordinary CPU stores need not say so: check an entry's
+// bytes at its first use in each command list. Repeated draws in that list reuse the check; changed bytes get a new copy, leaving queued draws' copies intact.
 struct VtxEntry {
     u32 addr = 0, bytes = 0;  // the source, in guest memory
     void *buf = nullptr;
     u32 size = 0;
     u64 hash = 0;
-    u32 used = 0, checked = 0;  // flips
+    u32 used = 0, checked = 0;  // flips, command lists
 };
 std::unordered_map<u64, VtxEntry> vtx_cache;
 std::vector<std::pair<void *, u32>> vtx_retired;  // buffers the GPU may still read, and the flip from which they can go
 u64 vtx_cache_size, st_vtx_hits, st_vtx_misses;
-constexpr u32 kVtxRecheck = 60;
+u32 vtx_list;
 constexpr u64 kVtxCacheMax = 48u << 20;
 
 void vtx_retire(VtxEntry &e) {
@@ -973,58 +1396,89 @@ void vtx_cache_flip() {
             vtx_retired[i] = vtx_retired.back();
             vtx_retired.pop_back();
         } else i++;
-    if (vtx_cache_size > kVtxCacheMax)
+    const bool trim_buffers = vtx_cache_size > kVtxCacheMax;
+    if (trim_buffers || (now & 7) == 0) {
         for (auto it = vtx_cache.begin(); it != vtx_cache.end();)
-            if (now - it->second.used > 2) {
+            if (now - it->second.used > 2 && (trim_buffers || !it->second.buf)) {
                 vtx_retire(it->second);
                 it = vtx_cache.erase(it);
             } else ++it;
+    }
 }
 
 // A buffer holding what fill makes of the bytes at src, as the GPU reads it: from the cache, or made now and kept. span: the bytes it's made from,
 // if more than the last vertex's 16 (a whole vertex array's copy)
 template <typename Fill>
-const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 kind, u32 size, Fill fill, u32 span = 0) {
-    if (!use_vtx_cache) {
+const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 kind, u32 size, Fill fill, u32 span = 0, bool allow_stream = true) {
+    const auto stream = [&] {
         void *w = ring_alloc(size + 64, 64);
         fill(w, src);
         DCFlushRange(w, size);
         return w;
-    }
+    };
+    if (!use_vtx_cache) return stream();
     const u32 bytes = std::max((count - 1) * src_stride + 16, span);  // the last vertex's attribute reads no more than 16 bytes
     const u64 key = ((u64)addr << 32) ^ ((u64)src_stride << 20) ^ ((u64)kind << 12) ^ ((u64)count * 0x9E3779B97F4A7C15ull);
     const u32 now = (u32)st_flips;
-    auto it = vtx_cache.find(key);
-    if (it != vtx_cache.end()) {
-        VtxEntry &e = it->second;
-        if (e.addr == addr && e.size == size && e.buf && (now - e.checked < kVtxRecheck || hash_bytes(src, bytes) == e.hash)) {
-            if (now - e.checked >= kVtxRecheck) e.checked = now;
-            e.used = now;
-            if (kMeasure) st_vtx_hits++;
-            return e.buf;
-        }
-        vtx_retire(e);
-        vtx_cache.erase(it);
+    auto [it, inserted] = vtx_cache.try_emplace(key);
+    VtxEntry &e = it->second;
+    const bool same_source = e.addr == addr && e.bytes == bytes;
+    if (e.buf && same_source && e.size == size && (e.checked == vtx_list || hash_bytes(src, bytes) == e.hash)) {
+        e.checked = vtx_list;
+        e.used = now;
+        if (cpu_timing_enabled()) st_vtx_hits++;
+        return e.buf;
     }
-    if (kMeasure) st_vtx_misses++;
-    void *buf = memalign(64, size + 64);
-    if (!buf) {  // no room: this draw's own copy, as before
-        void *w = ring_alloc(size + 64, 64);
-        fill(w, src);
-        DCFlushRange(w, size);
-        return w;
-    }
-    fill(buf, src);
-    DCFlushRange(buf, size);
-    VtxEntry &e = vtx_cache[key];
+    if (cpu_timing_enabled()) st_vtx_misses++;
+    // Wait for reuse before hashing or allocating a permanent copy of a stream.
+    const bool first_use = inserted || !same_source || (!e.buf && now - e.used > 2);
+    vtx_retire(e);
     e.addr = addr;
     e.bytes = bytes;
+    e.used = now;
+    // Bound the ring use per draw, and keep outline attributes on the heap while their generated indices are in the ring.
+    if (first_use && allow_stream && size <= RING_SIZE / 3 / 16) return stream();
+    void *buf = memalign(64, size + 64);
+    if (!buf) return stream();
+    fill(buf, src);
+    // A retired mesh's heap address can still be in the GPU attribute cache.
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, buf, size);
     e.buf = buf;
     e.size = size;
     e.hash = hash_bytes(src, bytes);
-    e.used = e.checked = now;
+    e.checked = vtx_list;
     vtx_cache_size += size;
     return buf;
+}
+
+// A draw's indices as the GPU reads them, kept like vertex data: 16-bit ones as the game has them (little-endian), 8-bit ones made 16-bit, and
+// after them the lowest and highest vertex they use. Reading them for that range and copying them were 1.9 to 3 us of every draw of Luigi's
+// Mansion 2 in Cemu on a PC. Kinds 0x90 and 0x91 keep them apart from the attribute copies' (0x80, and fmt | elems << 4).
+const u16 *draw_indices(u32 addr, const u8 *ip, u32 count, bool u16_in, u32 &minv, u32 &maxv) {
+    const u16 *w = (const u16 *)vtx_cached(addr, ip, u16_in ? 2 : 1, count, u16_in ? 0x90 : 0x91, count * 2 + 4, [&](void *out, const u8 *src) {
+        u16 *dst = (u16 *)out;
+        u32 lo = 0xffff, hi = 0;
+        if (u16_in) {
+            memcpy(dst, src, count * 2);
+            for (u32 i = 0; i < count; i++) {
+                const u32 v = le16(dst[i]);
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+            }
+        } else {
+            for (u32 i = 0; i < count; i++) {
+                const u32 v = src[i];
+                dst[i] = (u16)v;
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+            }
+        }
+        dst[count] = (u16)lo;
+        dst[count + 1] = (u16)hi;
+    });
+    minv = w[count];
+    maxv = w[count + 1];
+    return w;
 }
 
 // A target the game draws at twice the size it uses and scales down with a display transfer (its own antialiasing): Luigi's Mansion 2 draws
@@ -1061,16 +1515,15 @@ void note_downscaled(Surface &src, const Surface &dst, u32 scaling) {
 
 u64 gpu_writes;  // a count of the GPU's writes into targets, for Surface::drawn
 
-// A surface at addr that match accepts. Targets of different sizes can share an address (get_surface tells them apart by size), so the first
-// one there isn't always the one meant: a stale target used to stand in front of the one a texture read.
+// Targets of different sizes can alias. Use the most recent write among compatible views.
 template <class Match>
 Surface *find_surface(u32 addr, bool depth, Match match) {
+    Surface *latest = nullptr;
     for (auto &s : surfaces)
-        if (s->addr == addr && s->depth == depth && match(*s)) {
-            used(*s);
-            return s.get();
-        }
-    return nullptr;
+        if (s->addr == addr && s->depth == depth && match(*s) && (!latest || s->drawn > latest->drawn))
+            latest = s.get();
+    if (latest) used(*latest);
+    return latest;
 }
 Surface *find_surface(u32 addr, bool depth) {
     return find_surface(addr, depth, [](const Surface &) { return true; });
@@ -1087,11 +1540,9 @@ std::vector<Fill> pending_fills;
 
 MemoryFills memory_fills;
 
-inline void set_ub_shader_mode() { GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_BLOCK); }
-
 void restore_context() {
     GX2SetContextState(ctx);
-    set_ub_shader_mode();
+    shader_mode();
     state_lost = true;
     cur_color = cur_depth = nullptr;
 }
@@ -1111,6 +1562,7 @@ void apply_fill(Surface &s, const Fill &f) {
             return;
         }
         GX2ClearDepthStencilEx(&s.db, d, st, GX2_CLEAR_FLAGS_BOTH);
+        s.clear_pending = false;  // filled: nothing left of its start-up clear
     } else {
         const u32 v = f.value;
         float r, g, b, a = 1;
@@ -1192,6 +1644,27 @@ u32 hash_guest(const u8 *p, u32 n, u32 *slices) {
     for (u32 k = 0; k < SLICES; k++) {
         slices[k] = hash_slice(p, n, k);
         h = h * 31 + slices[k];
+    }
+    return h;
+}
+
+// Expand the upload to cover every byte whose hash is being replaced.
+u32 hash_partial_upload(Tex &e, const u8 *p, u32 *rows) {
+    const u32 words = e.bytes / 4;
+    u32 h = e.bytes;
+    for (u32 k = 0; k < SLICES; k++) {
+        const u32 begin = (u32)((u64)words * k / SLICES), end = (u32)((u64)words * (k + 1) / SLICES);
+        if (begin != end) {
+            const u32 first = begin * 4 / e.row_bytes, last = (end * 4 - 1) / e.row_bytes;
+            bool dirty = false;
+            for (u32 r = first; r <= last; r++)
+                dirty |= (e.dirty_rows[r >> 5] >> (r & 31)) & 1;
+            if (dirty) {
+                e.slice[k] = hash_slice(p, e.bytes, k);
+                for (u32 r = first; r <= last; r++) rows[r >> 5] |= 1u << (r & 31);
+            }
+        }
+        h = h * 31 + e.slice[k];
     }
     return h;
 }
@@ -1373,24 +1846,10 @@ void decode_level(const u8 *src, u32 w, u32 h, u32 fmt, u32 *dst, u32 pitch, u32
     }
 }
 
-// The heap is full: once the GPU is done, everything the vertex cache holds that this frame hasn't used, the buffers it let go, and the textures this
-// frame hasn't used, the least recently used first, down to half of what they take, or until what's wanted is free
-void relieve_memory(u32 wanted) {
-    const u32 now = (u32)st_flips;
-    draw_done();
-    for (auto it = vtx_cache.begin(); it != vtx_cache.end();)
-        if (it->second.used != now) {
-            vtx_retire(it->second);
-            it = vtx_cache.erase(it);
-        } else ++it;
+// Call only after waiting for queued draws. This frame can still hold texture pointers.
+static u64 trim_idle_textures(u32 wanted, bool exhaust) {
     u64 freed = 0;
-    for (size_t i = 0; i < vtx_retired.size();)
-        if (vtx_retired[i].second != now + 4) {  // let go before this frame, so no draw of this one reads it
-            free(vtx_retired[i].first);
-            vtx_retired[i] = vtx_retired.back();
-            vtx_retired.pop_back();
-        } else i++;
-    const u64 tex_before = tex_memory, goal = tex_memory / 2;
+    const u64 goal = exhaust ? 0 : tex_memory / 2;
     while (tex_memory > goal && !textures.empty()) {
         auto it = std::min_element(textures.begin(), textures.end(), [](const auto &a, const auto &b) { return a->last_use < b->last_use; });
         if ((*it)->last_use >= use_counter) break;  // this frame's
@@ -1401,9 +1860,30 @@ void relieve_memory(u32 wanted) {
         mem::host_free((*it)->spare);
         tex_index.erase(tex_key((*it)->addr, (*it)->w, (*it)->h, (*it)->fmt, (*it)->levels));
         textures.erase(it);
-        if (freed > 4ull * wanted && freed > (8u << 20)) break;
+        if (!exhaust && freed > 4ull * wanted && freed > (8u << 20)) break;
     }
-    if (kMeasure) LOG("[gx2] memory full (%u bytes wanted): textures %u KB -> %u KB, the vertex cache now %u KB\n", wanted, (u32)(tex_before >> 10), (u32)(tex_memory >> 10),
+    return freed;
+}
+
+// The heap is full: once the GPU is done, everything the vertex cache holds that this frame hasn't used, the buffers it let go, and the textures this
+// frame hasn't used, the least recently used first, down to half of what they take, or until what's wanted is free
+void relieve_memory(u32 wanted) {
+    const u32 now = (u32)st_flips;
+    draw_done();
+    for (auto it = vtx_cache.begin(); it != vtx_cache.end();)
+        if (it->second.used != now) {
+            vtx_retire(it->second);
+            it = vtx_cache.erase(it);
+        } else ++it;
+    for (size_t i = 0; i < vtx_retired.size();)
+        if (vtx_retired[i].second != now + 4) {  // let go before this frame, so no draw of this one reads it
+            free(vtx_retired[i].first);
+            vtx_retired[i] = vtx_retired.back();
+            vtx_retired.pop_back();
+        } else i++;
+    const u64 tex_before = tex_memory;
+    trim_idle_textures(wanted, false);
+    LOG("[gx2] memory full (%u bytes wanted): textures %u KB -> %u KB, the vertex cache now %u KB\n", wanted, (u32)(tex_before >> 10), (u32)(tex_memory >> 10),
         (u32)(vtx_cache_size >> 10));
 }
 
@@ -1494,7 +1974,7 @@ void upload_texture(Tex &e, const u32 *rows = nullptr) {
         st_upload_bytes += e.bytes;
     }
     st_uploads++;
-    if (kMeasure) {
+    if (t0) {
         const u32 dt = (u32)(OSGetSystemTime() - t0);
         prof[P_TEXUP] += dt;
         st_upload_ms += OSTicksToMicroseconds((u64)dt) / 1000.0;
@@ -1514,11 +1994,18 @@ GX2Texture *get_texture(u32 addr, u32 w, u32 h, u32 fmt, u32 levels, Surface **f
     const u64 tkey = tex_key(addr, w, h, fmt, levels);
     if (auto hit = tex_index.find(tkey); hit != tex_index.end()) {
         Tex &e = *hit->second;
-        if (stale_check && e.last_use != use_counter && !e.dirty && !e.maybe_dirty && !e.hash_stale && hash_guest(pptr(addr), e.bytes, std::array<u32, SLICES>().data()) != e.hash) {
+        // Brain Age's A4 handwriting canvas changes without a flush. The generic
+        // periodic check can delay the first stroke; check this canvas every flip.
+        const bool handwriting_canvas = g_game.program_id == 0x00040000000b3c00ULL
+            && w == 512 && h == 256 && fmt == 11 && levels == 1;
+        if ((stale_check || handwriting_canvas) && e.last_use != use_counter && !e.dirty && !e.maybe_dirty && !e.hash_stale
+            && hash_guest(pptr(addr), e.bytes, std::array<u32, SLICES>().data()) != e.hash) {
             static u32 logged;
-            if (logged++ < 400) LOG("STALE tex %08x %ux%u fmt %u levels %u bytes %u, flip %llu\n", addr, w, h, fmt, levels, e.bytes, (unsigned long long)st_flips);
+            if (stale_check && logged++ < 400) LOG("STALE tex %08x %ux%u fmt %u levels %u bytes %u, flip %llu\n", addr, w, h, fmt, levels, e.bytes, (unsigned long long)st_flips);
             e.maybe_dirty = true;
         }
+        // A later scene can reuse the same guest allocation without flushing it.
+        if (use_counter - e.last_use >= TURN_FLIPS) e.maybe_dirty = true;
         bool turn = false;
         if (e.unflushed && use_counter - e.changed_at > TURN_QUIET) e.unflushed = false;
         if (e.last_use != use_counter && !e.dirty && !e.maybe_dirty
@@ -1533,9 +2020,9 @@ GX2Texture *get_texture(u32 addr, u32 w, u32 h, u32 fmt, u32 levels, Surface **f
         if (e.heap_flushes != heap_flushes) {
             e.heap_flushes = heap_flushes;
             const OSTime th = prof_now();
-            if (sample_guest(pptr(addr), e.bytes) != e.sample) {
+            if (e.hash_stale || sample_guest(pptr(addr), e.bytes) != e.sample) {
                 e.maybe_dirty = true;
-            } else if (!e.hash_stale) {
+            } else {
                 // The sample reads one word in 32 or fewer, so a few changed tiles can leave it as it was. Every byte gets checked too: all of
                 // them when such flushes are rare (after a file is read), and a run of them per flush when a game flushes every frame, which
                 // finds any change within SLICES flushes at a 32nd of a full hash's cost (4 ms a MB on a console).
@@ -1557,12 +2044,16 @@ GX2Texture *get_texture(u32 addr, u32 w, u32 h, u32 fmt, u32 levels, Surface **f
             // Hashed unless a definite write said so: an upload on a changed sample alone used to leave the hash unknown too, and the next
             // write whose sample happened to match (two characters' textures, transparent at the sampled points) was taken for no change.
             // Dream Team drew Goombas with Luigi's head that way (2026-11-08).
-            const u32 hh = e.dirty ? 0 : hash_guest(pptr(addr), e.bytes, e.slice);
+            const bool part = e.dirty && !e.maybe_dirty && e.levels == 1 && e.h <= 1024 && !((e.w | e.h) & 7);
+            const bool partial_hash = part && !e.hash_stale;
+            u32 rows[4];
+            memcpy(rows, e.dirty_rows, sizeof rows);
+            const u32 hh = partial_hash ? hash_partial_upload(e, pptr(addr), rows)
+                         : e.dirty && !e.maybe_dirty ? 0 : hash_guest(pptr(addr), e.bytes, e.slice);
             e.sample = sample;
             prof_add(P_HASH, th);
-            // A stale hash (the last upload took a definite write's word for it) with the same sample: the image is current, only the hash is
-            // unknown, so it's taken now. Uploading instead redid NSMB2's whole 1 MB atlas after nearly every partial update.
-            if (changed || (!e.hash_stale && hh != e.hash)) {
+            // A sample match cannot prove the contents of a texture with no valid baseline.
+            if (changed || e.hash_stale || hh != e.hash) {
                 if (turn) {
                     e.unflushed = true;
                     e.changed_at = use_counter;
@@ -1572,18 +2063,17 @@ GX2Texture *get_texture(u32 addr, u32 w, u32 h, u32 fmt, u32 levels, Surface **f
                 last_reupload = {addr, w, h, fmt, levels, e.dirty};
                 // definite writes to part of a one-level texture: only the rows they touched, and the rows the other image missed meanwhile.
                 // A GPU-decoded one is written in order with the draws that read it: nothing to wait for and nothing to spare.
-                const bool part = e.dirty && !e.maybe_dirty && e.levels == 1 && e.h <= 1024;
-                u32 rows[4];
-                memcpy(rows, e.dirty_rows, sizeof rows);
                 if (!e.gpu && replace_image(e)) {
+                    u32 uploaded[4];
+                    memcpy(uploaded, rows, sizeof rows);
                     for (u32 k = 0; k < 4; k++) rows[k] |= e.lag_rows[k];
-                    if (part) memcpy(e.lag_rows, e.dirty_rows, sizeof rows);
+                    if (part) memcpy(e.lag_rows, uploaded, sizeof uploaded);
                     else memset(e.lag_rows, 0xff, sizeof rows);
                 }
                 upload_texture(e, part ? rows : nullptr);
             }
             e.hash = hh;
-            e.hash_stale = e.dirty;
+            e.hash_stale = e.dirty && !e.maybe_dirty && !partial_hash;
             e.dirty = e.maybe_dirty = false;
             memset(e.dirty_rows, 0, sizeof e.dirty_rows);
         }
@@ -1697,9 +2187,8 @@ GX2Sampler *get_sampler(const TexUnitState &t, u32 levels) {
     auto s = std::make_unique<GX2Sampler>();
     GX2InitSampler(s.get(), GX2_TEX_CLAMP_MODE_CLAMP, GX2_TEX_XY_FILTER_MODE_LINEAR);
     GX2InitSamplerClamping(s.get(), clamp_mode(t.wrap_s), clamp_mode(t.wrap_t), GX2_TEX_CLAMP_MODE_CLAMP);
-    GX2InitSamplerXYFilter(s.get(), GX2_TEX_XY_FILTER_MODE_LINEAR,
-                           GX2_TEX_XY_FILTER_MODE_LINEAR,
-                           GX2_TEX_ANISO_RATIO_NONE);
+    GX2InitSamplerXYFilter(s.get(), t.mag_linear ? GX2_TEX_XY_FILTER_MODE_LINEAR : GX2_TEX_XY_FILTER_MODE_POINT,
+                           t.min_linear ? GX2_TEX_XY_FILTER_MODE_LINEAR : GX2_TEX_XY_FILTER_MODE_POINT, GX2_TEX_ANISO_RATIO_NONE);
     GX2InitSamplerZMFilter(s.get(), GX2_TEX_Z_FILTER_MODE_POINT,
                            levels > 1 ? (t.mip_linear ? GX2_TEX_MIP_FILTER_MODE_LINEAR : GX2_TEX_MIP_FILTER_MODE_POINT) : GX2_TEX_MIP_FILTER_MODE_NONE);
     GX2InitSamplerLOD(s.get(), 0.0f, (float)(levels - 1), levels > 1 ? t.bias : 0.0f);
@@ -1754,7 +2243,7 @@ GX2Texture make_float_lut(u32 w, u32 h) {
     t.compMap = 0x00010203;
     GX2CalcSurfaceSizeAndAlignment(&f);
     GX2InitTextureRegs(&t);
-    f.image = memalign(f.alignment, f.imageSize);
+    f.image = gpu_memalign(f.alignment, f.imageSize);
     return t;
 }
 
@@ -1790,9 +2279,13 @@ bool find_lut(std::vector<LutTex> &pool, u32 max, u64 key, u32 w, u32 h, LutTex 
         }
     if (pool.capacity() < max) pool.reserve(max);  // draws hold pointers to these
     if (pool.size() < max) {
-        pool.emplace_back();
-        pool.back().t = make_float_lut(w, h);
+        GX2Texture texture = make_float_lut(w, h);
+        if (texture.surface.image) {
+            pool.emplace_back();
+            pool.back().t = texture;
+        }
     }
+    if (pool.empty()) FATAL("out of memory for a %ux%u lookup texture\n", w, h);
     auto it = std::min_element(pool.begin(), pool.end(), [](const LutTex &a, const LutTex &b) { return a.last_use < b.last_use; });
     st_luts++;
     if (it->valid && it->last_use + 2 >= use_counter) draw_done();
@@ -1872,7 +2365,7 @@ void bind_targets(const RTConfig &rt, const DrawState *ds = nullptr) {
     }
     c->copy = false;         // drawn into: a target like any other
     c->guest_newer = false;  // shortcut: a target the game writes into after its first use keeps what the GPU drew, as in Cemu; upload it too once a game shows it must
-    c->written_lo = c->written_hi = 0;
+    c->written.clear();
     if (d && d->guest_newer) d->guest_newer = false;
     if (c != cur_color) {
         if (gxt()) LOG("[gxt] target %08x %ux%u fmt %u, depth %08x\n", rt.color_addr, rt.w, rt.h, rt.color_fmt, rt.depth_addr);
@@ -1891,15 +2384,16 @@ void bind_targets(const RTConfig &rt, const DrawState *ds = nullptr) {
     gt_mark(GT_DRAW, c->addr);
 }
 
-// A draw is about to use the depth buffer just bound. If it's in the shared block, it needs its pending clear now. If it has neither that nor the block's contents, the game
-// came back to it without clearing it and these two can't share: this frame's depth is lost, and from now on it has memory of its own.
+// A draw is about to use the depth buffer just bound. If it's in the shared block, or new and never filled, it needs its pending clear now. If a shared one has neither
+// that nor the block's contents, the game came back to it without clearing it and these two can't share: this frame's depth is lost, and from now on it has memory of its own.
 void take_depth_block(const RTConfig &rt) {
     Surface &d = *cur_depth;
-    if (!d.shared_depth) return;
-    if (depth_owner != &d && !d.clear_pending) {
+    if (!d.shared_depth && !d.clear_pending) return;
+    if (d.shared_depth && depth_owner != &d && !d.clear_pending) {
         LOG("[gx2] depth %08x %ux%u came back with no clear: giving it its own memory\n", d.addr, d.w, d.h);
         GX2Surface &f = d.db.surface;
-        f.image = alloc_surface_mem(f.imageSize, f.alignment, d.mem1, false);
+        const GX2Surface storage = depth_storage_layout(d);
+        f.image = alloc_surface_mem(storage.imageSize, storage.alignment, d.mem1, false);
         DCFlushRange(f.image, f.imageSize);
         d.shared_depth = false;
         d.clear_pending = true;
@@ -1918,12 +2412,28 @@ void send_state(const DrawState &ds, Surface &c, bool has_depth, bool stencil) {
     const float Sx = c.sx, Sy = c.sy;
     // At 4.5 times the 3DS's size every other 3DS pixel edge lands on the centre of a TV pixel, where two quads meeting at that edge can both leave the pixel to the other: the
     // console drew Dream Team's text boxes with a thin line where their pieces meet, and Cemu's GPU never did. A quarter of a pixel moves every edge off the centres.
-    const float nudge = Sx != floorf(Sx) || Sy != floorf(Sy) ? 0.25f : 0.0f;
-    GX2SetViewport(ds.vp_x * Sx + nudge, ds.vp_y * Sy + c.row0 + nudge, 2 * ds.vp_hw * Sx, 2 * ds.vp_hh * Sy, 0.0f, 1.0f);
+    const int requested_nudge = viewport_nudge_override.load(std::memory_order_relaxed);
+    const float nudge = requested_nudge >= 0 ? requested_nudge / 100.0f :
+        (Sx != floorf(Sx) || Sy != floorf(Sy) ? 0.25f : 0.0f);
+    GX2ViewportReg viewport;
+    GX2InitViewportReg(&viewport, ds.vp_x * Sx + nudge, ds.vp_y * Sy + c.row0 + nudge, 2 * ds.vp_hw * Sx, 2 * ds.vp_hh * Sy, 0.0f, 1.0f);
+    depth_viewport::pica_range(viewport);
+    GX2SetViewportReg(&viewport);
     if (ds.scissor_mode == 3) {
         const s32 x1 = std::clamp<s32>(ds.sc_x1, 0, c.w), x2 = std::clamp<s32>(ds.sc_x2, 0, c.w);
         const s32 y1 = std::clamp<s32>(ds.sc_y1, 0, c.h), y2 = std::clamp<s32>(ds.sc_y2, 0, c.h);
-        GX2SetScissor((u32)(x1 * Sx), (u32)(y1 * Sy) + c.row0, (u32)((x2 - x1) * Sx), (u32)((y2 - y1) * Sy));
+        if (copy_rect_experiment.load(std::memory_order_relaxed)) {
+            // Clip pixel centres, including the viewport's alignment offset.
+            // Copy extents use floor endpoints; that is too small for a
+            // fractional raster clip and can turn a slice's last pixel black.
+            auto x = gx2_copy::raster_span(x1, x2 - x1, Sx, nudge);
+            auto y = gx2_copy::raster_span(y1, y2 - y1, Sy, nudge);
+            x.first=std::min(x.first,c.sw); x.last=std::min(x.last,c.sw);
+            y.first=std::min(y.first,c.sh-c.row0); y.last=std::min(y.last,c.sh-c.row0);
+            GX2SetScissor(x.first, y.first + c.row0, x.size(), y.size());
+        } else {
+            GX2SetScissor((u32)(x1 * Sx), (u32)(y1 * Sy) + c.row0, (u32)((x2 - x1) * Sx), (u32)((y2 - y1) * Sy));
+        }
     } else {
         GX2SetScissor(0, c.row0, c.sw, c.sh - c.row0);
     }
@@ -1935,8 +2445,10 @@ void send_state(const DrawState &ds, Surface &c, bool has_depth, bool stencil) {
     if (m & 0xff) mask |= GX2_CHANNEL_MASK_R;
     if (m & 0xff00) mask |= GX2_CHANNEL_MASK_G;
     if (m & 0xff0000) mask |= GX2_CHANNEL_MASK_B;
-    if (m & 0xff000000u) mask |= GX2_CHANNEL_MASK_A;
-    if (!ds.color_write) mask = 0;
+    const bool alpha = color_has_alpha(c.fmt);
+    if (alpha && (m & 0xff000000u)) mask |= GX2_CHANNEL_MASK_A;
+    // PICA's no-op preserves every color channel. Leave the draw's depth and stencil writes active.
+    if (!ds.color_write || (!ds.blend && (ds.logic_op & 15) == 6)) mask = 0;
     GX2SetTargetChannelMasks((GX2ChannelMask)mask, (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0,
                              (GX2ChannelMask)0, (GX2ChannelMask)0);
     static const u8 k_rop[16] = {0x00, 0x88, 0x44, 0xCC, 0xFF, 0x33, 0xAA, 0x55, 0x77, 0xEE, 0x11, 0x66, 0x99, 0x22, 0xDD, 0xBB};
@@ -1958,7 +2470,14 @@ void send_state(const DrawState &ds, Surface &c, bool has_depth, bool stencil) {
             if (f == 11) return GX2_BLEND_MODE_INV_CONSTANT_ALPHA;
             return k_factor[f & 15 ? std::min<u32>(f, 14) : 0];
         };
-        GX2SetBlendControl(GX2_RENDER_TARGET_0, k_factor[std::min<u32>(ds.sf_rgb, 14)], k_factor[std::min<u32>(ds.df_rgb, 14)], k_eq[std::min<u32>(ds.eq_rgb, 4)], TRUE,
+        auto rgb_factor = [&](u32 f) {
+            if (!alpha) {
+                if (f == 8) return GX2_BLEND_MODE_ONE;  // destination alpha is one
+                if (f == 9 || f == 14) return GX2_BLEND_MODE_ZERO;
+            }
+            return k_factor[std::min<u32>(f, 14)];
+        };
+        GX2SetBlendControl(GX2_RENDER_TARGET_0, rgb_factor(ds.sf_rgb), rgb_factor(ds.df_rgb), k_eq[std::min<u32>(ds.eq_rgb, 4)], TRUE,
                            alpha_factor(ds.sf_a), alpha_factor(ds.df_a), k_eq[std::min<u32>(ds.eq_a, 4)]);
         const u32 bc = ds.blend_color;
         GX2SetBlendConstantColor((bc & 255) / 255.0f, ((bc >> 8) & 255) / 255.0f, ((bc >> 16) & 255) / 255.0f, (bc >> 24) / 255.0f);
@@ -1983,7 +2502,7 @@ struct StateSent {
     u32 row0, sw, sh, w, h;
     s32 sc[4];
     u32 color_mask, blend_color, st[3];
-    u8 scissor_mode, cull, color_write, blend, logic_op, f[6], depth_test, depth_write, depth_func, stencil, st_ops[4];
+    u8 scissor_mode, cull, color_write, color_fmt, blend, logic_op, f[6], depth_test, depth_write, depth_func, stencil, st_ops[4];
 };
 StateSent state_sent;
 
@@ -2003,6 +2522,7 @@ void set_state(const DrawState &ds) {
     now.cull = (u8)ds.cull;
     now.color_mask = ds.color_mask;
     now.color_write = ds.color_write;
+    now.color_fmt = (u8)c.fmt;
     now.blend = ds.blend;
     now.logic_op = (u8)ds.logic_op;
     if (ds.blend) {
@@ -2033,6 +2553,9 @@ void set_state(const DrawState &ds) {
     if (has_depth && (ds.depth_write || (stencil && ds.st_mask_w))) cur_depth->written_since_flush = cur_depth->gpu_newer = true;
 }
 
+// Opt-in globally; enabled by the measured Dark Moon title policy below.
+std::atomic<bool> light_guard_experiment{false};
+
 struct PsUni {
     u32 depth[4];
     u32 scissor[4];
@@ -2049,7 +2572,7 @@ struct PsUber {
     u32 csrc[6][4], cmod[6][4], asrc[6][4], amod[6][4], stage[6][4];
     u32 tex_coord[3][4], tex_add[3][4], wrap[3][4];
     u32 uber[4];
-    u32 lit[4], lit2[4], lit3[4], lit4[4], sel[7][4], light[4][4], light2[4][4];  // only the lit one reads these
+    u32 lit[4], lit2[4], lit3[4], lit4[4], sel[7][4], light[8][4], light2[8][4];  // only the lit one reads these
 };
 // the procedural texture's settings, after PsUni for the shaders that read it (uPt in shadergen.cpp)
 struct PsProctex {
@@ -2092,6 +2615,7 @@ GX2Texture *proctex_rand_tex() {
     static GX2Texture t = [] {
         GX2Texture n = make_float_lut(144, 144);
         GX2Surface &f = n.surface;
+        if (!f.image) FATAL("out of memory for the procedural noise texture\n");
         u32 *d = (u32 *)f.image;
         for (u32 y = 0; y < 144; y++, d += f.pitch)
             for (u32 x = 0; x < 144; x++) d[x] = (u32)((proctex_rand(x, y) + 1.0f) * 127.5f + 0.5f) << 24;
@@ -2130,7 +2654,7 @@ inline void put3(u32 *d, const float *v, float w = 0) {
 
 // fragment uniforms and textures for this draw
 void set_fragment(const DrawState &ds, bool uber) {
-    const u32 lights = !ds.lighting ? 0 : uber ? std::min<u32>(ds.light.num_lights, 4) : ds.light.num_lights;
+    const u32 lights = !ds.lighting ? 0 : std::min<u32>(ds.light.num_lights, 8);
     const bool proctex = !uber && ds.need_shade && uses_proctex(ds);
     const u32 size = uber ? sizeof(PsUni) + sizeof(PsUber) : proctex ? sizeof(PsUni) + sizeof(PsProctex) : offsetof(PsUni, lights) + lights * sizeof(PsUni::lights[0]);
     auto *u = (PsUni *)ring_alloc((std::max<u32>(size, 256) + 255) & ~255u, 256);
@@ -2155,7 +2679,7 @@ void set_fragment(const DrawState &ds, bool uber) {
         const LutSel *sels[7] = {&l.d0, &l.d1, &l.sp, &l.fr, &l.rb, &l.rg, &l.rr};
         for (u32 k = 0; k < 4; k++) u->lscale0[k] = swap_float(sels[k]->scale);
         for (u32 k = 0; k < 3; k++) u->lscale1[k] = swap_float(sels[k + 4]->scale);
-        u->lscale1[3] = 0;
+        u->lscale1[3] = swap_float(light_guard_experiment.load(std::memory_order_relaxed) ? 1.0f : 0.0f);
         put3(u->ambient, l.global_ambient);
         for (u32 k = 0; k < lights; k++) {
             const LightState &s = l.lights[k];
@@ -2168,7 +2692,9 @@ void set_fragment(const DrawState &ds, bool uber) {
             put3(d.spot, s.spot);
             d.att[0] = swap_float(s.da_scale);
             d.att[1] = swap_float(s.da_bias);
-            d.att[2] = d.att[3] = 0;
+            // Shared specialized shaders branch on this per-draw enable.
+            d.att[2] = swap_float(s.spot_atten ? 1.0f : 0.0f);
+            d.att[3] = 0;
         }
     }
     if (uber) {
@@ -2193,7 +2719,8 @@ void set_fragment(const DrawState &ds, bool uber) {
             const float use[4] = {t.coord == 0 ? 1.0f : 0.0f, t.coord == 1 ? 1.0f : 0.0f, t.coord >= 2 ? 1.0f : 0.0f, on ? 1.0f : 0.0f};
             for (u32 c = 0; c < 4; c++) b->tex_coord[k][c] = swap_float(use[c]);
             put_rgba(b->tex_add[k], ds.need_tex[k] && t.null_tex ? 0xff000000u : 0);
-            put_i(b->wrap[k], on ? t.wrap_s : 0, on ? t.wrap_t : 0, 0, 0);
+            put_i(b->wrap[k], on ? t.wrap_s : 0, on ? t.wrap_t : 0,
+                  k == 0 && on ? t.type : 0, k == 2 ? (u32)fallback_uv_select.load(std::memory_order_relaxed) : (u32)(k == 0 && on && t.shadow_ortho));
         }
         put_i(b->uber, ds.tev_count, ds.alpha_test ? ds.alpha_func : ~0u, ds.fog ? (ds.fog_flip ? 2 : 1) : 0, ds.need_tex[0] && !ds.tex[0].null_tex && ds.tex[0].type == 3);
         if (ds.lighting) {
@@ -2344,16 +2871,120 @@ void decode_textures_first(const DrawState &ds) {
     }
 }
 
-void begin_draw_common(const DrawState &ds, GX2PixelShader *ps) {
+// Sample one frame every 30 presents. Only the card thread emits the trace.
+constexpr u32 DRAW_TRACE_INTERVAL = 30;
+constexpr u32 DRAW_TRACE_CAPACITY = 64;
+bool draw_trace_enabled;
+struct DrawTraceState {
+    u64 vs, fs;
+    u32 color, depth, width, height, depth_scale, depth_offset, flags, blend, color_mask;
+    u32 shader;
+    std::array<u32, 12> textures;
+    std::array<float, 4> viewport;
+    bool operator==(const DrawTraceState &) const = default;
+};
+struct DrawTraceFrame {
+    u64 frame;
+    u32 count, overflow;
+    std::array<DrawTraceState, DRAW_TRACE_CAPACITY> draws;
+    std::array<std::array<u32, FS_KEY_WORDS>, DRAW_TRACE_CAPACITY> keys;
+    std::array<u32, DRAW_TRACE_CAPACITY> key_words{};
+};
+DrawTraceFrame draw_trace_current{}, draw_trace_ready{};
+std::mutex draw_trace_mutex;
+std::atomic<bool> capture_materials{false};
+
+void trace_draw(const DrawState &ds, GX2PixelShader *ps, u64 vs) {
+    focused_shader_key = 0;
+    const bool materials = capture_materials.load(std::memory_order_relaxed);
+    const bool list = (draw_trace_enabled || materials) && !(st_flips % DRAW_TRACE_INTERVAL);
+    const bool timing = shader_gpu_timing.load(std::memory_order_relaxed) &&
+                        live_gpu_timing.load(std::memory_order_relaxed);
+    if (!list && !timing) return;
+    u32 words[FS_KEY_WORDS];
+    const auto word_count = fs_key_words(ds, words);
+    const u64 key = fnv64(words, word_count * sizeof(u32));
+    if (timing) {
+        const u32 filter = shader_timing_filter.load(std::memory_order_relaxed);
+        if (!filter) gt_mark(GT_SHADER, key);
+        else if (u32(key) == filter) focused_shader_key = key;
+    }
+    if (!list) return;
+    u32 shader = MISSED;
+    if (ps && generic_pixel_shaders.contains(ps)) shader = ds.lighting ? MISSED - 2 : MISSED - 1;
+    else if (ps == ps_fallback_tex) shader = MISSED - 3;
+    else if (ps && ps != ps_fallback) {
+        auto entry = ps_table.find(key);
+        if (entry == ps_table.end() || entry->second.shader != ps) {
+            const std::string normal = fs_key(fs_normal(ds));
+            entry = ps_table.find(fnv64(normal.data(), normal.size()));
+        }
+        if (entry != ps_table.end() && entry->second.shader == ps)
+            shader = entry->second.index;
+        else
+            shader = MISSED - 4;  // a specialized shader with no matching table entry
+    }
+
+    u32 scale, offset;
+    memcpy(&scale, &ds.depth_scale, sizeof scale);
+    memcpy(&offset, &ds.depth_offset, sizeof offset);
+    const u32 flags = (u32)ds.wbuffer | (u32)ds.depth_test << 1 | (u32)ds.depth_write << 2 |
+                      (u32)ds.stencil << 3 | (u32)ds.alpha_test << 4 | (u32)ds.blend << 5 |
+                      (u32)ds.early_z << 6 | (u32)ds.depth_func << 8 | ds.depth_bits << 16;
+    const u32 blend = (u32)ds.eq_rgb | (u32)ds.eq_a << 4 | (u32)ds.sf_rgb << 8 |
+                      (u32)ds.df_rgb << 12 | (u32)ds.sf_a << 16 | (u32)ds.df_a << 20;
+    const DrawTraceState state{vs, key, ds.rt.color_addr, ds.rt.depth_addr, ds.rt.w, ds.rt.h,
+                              scale, offset, flags, blend, ds.color_mask, shader,
+                              {ds.tex[0].face_addr[0], ds.tex[0].w, ds.tex[0].h, ds.tex[0].fmt,
+                               ds.tex[1].face_addr[0], ds.tex[1].w, ds.tex[1].h, ds.tex[1].fmt,
+                               ds.tex[2].face_addr[0], ds.tex[2].w, ds.tex[2].h, ds.tex[2].fmt},
+                              {ds.vp_x, ds.vp_y, 2 * ds.vp_hw, 2 * ds.vp_hh}};
+    auto &frame = draw_trace_current;
+    for (u32 i = 0; i < frame.count; ++i)
+        if (frame.draws[i] == state)
+            return;
+    if (frame.count == frame.draws.size()) {
+        ++frame.overflow;
+        return;
+    }
+    frame.key_words[frame.count] = materials ? word_count : 0;
+    if (materials) std::copy_n(words, word_count, frame.keys[frame.count].begin());
+    frame.draws[frame.count++] = state;
+}
+
+void publish_draw_trace() {
+    auto &frame = draw_trace_current;
+    if (!frame.count)
+        return;
+    frame.frame = st_flips;
+    if (std::unique_lock lock(draw_trace_mutex, std::try_to_lock); lock.owns_lock()) {
+        draw_trace_ready = frame;
+        if (frame.key_words[0]) capture_materials.store(false, std::memory_order_relaxed);
+    }
+    frame.count = frame.overflow = 0;
+}
+
+void begin_draw_common(const DrawState &ds, GX2PixelShader *ps, u64 vs = 0) {
+    const bool generic = ps && generic_pixel_shaders.contains(ps);
+    if (generic) {
+        ++st_fragment_fallback[ds.lighting != 0];
+        st_material_draws += material_pixel_shaders.contains(ps);
+        st_lighting_draws += lighting_pixel_shaders.contains(ps);
+        st_extension_draws += extension_pixel_shaders.contains(ps);
+        if (ds.tev_count <= 6) ++st_fallback_shape[ds.lighting != 0][ds.tev_count]
+            [ds.lighting ? uber_light_bucket(std::min<u32>(ds.light.num_lights, 8)) : 0];
+    } else if (ps && ps != ps_fallback && ps != ps_fallback_tex) ++st_fragment_specialized;
+    else ++st_fragment_simple;
+    trace_draw(ds, ps, vs);
     if (state_lost) {
-        set_ub_shader_mode();
+        shader_mode();
         state_lost = false;
         state_sent_valid = false;
     }
     set_state(ds);
     GX2SetPixelShader(ps);
     lap(P_STATE);
-    set_fragment(ds, ps && (ps == ps_uber || ps == ps_uber_lit));
+    set_fragment(ds, generic);
 }
 }  // namespace
 
@@ -2451,10 +3082,11 @@ bool gx2_gsx_ready(const Gx2Draw &d) {
     return false;
 }
 
-bool gx2_draw(const Gx2Draw &d) {
+bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
     const DrawState &ds = *d.ds;
     if (ds.skip || ds.shadow_mode || ds.gas || !ds.rt.color_addr || !pptr(ds.rt.color_addr) || (ds.rt.color_fmt & 0x80)) return true;
-    if (gxt_cpu_vs) return false;  // debug aid: tells a wrong vertex shader from anything else
+    gpu_fallback_why=GPUF_MISSING_VS;gpu_fallback_key=0;
+    if (gxt_cpu_vs) {gpu_fallback_why=GPUF_FORCED;return false;}  // debug aid: tells a wrong vertex shader from anything else
     lap_start();
     // usually the same vertex program as the last draw
     static struct {
@@ -2472,8 +3104,9 @@ bool gx2_draw(const Gx2Draw &d) {
         vk.key = vs_variant_key(d.prog, d.entry, g.vs.b, d.slot_src);
     }
     const u64 key = d.gs ? gsx_key(d) : vk.key;
+    gpu_fallback_key=key;
     auto it = vs_table.find(key);
-    if (d.gs && (it == vs_table.end() || it->second.index == MISSED)) return false;  // (gx2_gsx_ready has logged the miss)
+    if (d.gs && (it == vs_table.end() || it->second.index == MISSED)) {gpu_fallback_why=GPUF_MISSING_GS;return false;}  // (gx2_gsx_ready has logged the miss)
     if (it == vs_table.end()) {
         // No shader for this draw's own set of bools. Where its entry reads more of them than a build makes every set of, the pack has one
         // that reads them as it runs (kVsBoolsMade), and this draw's key gets that shader.
@@ -2508,12 +3141,20 @@ bool gx2_draw(const Gx2Draw &d) {
         // The console compiles the shader itself, as it does pixel shaders (install_compiled puts it in the table), and this draw and the
         // next ones go the CPU way meanwhile. A build's dump scan misses programs a game keeps outside shader binaries: 63 of
         // the 64 vertex shaders runs met and builds lacked (2026-11-10).
-        if (glsl_vs && shader_compile_on()) {
+        const bool compiler_on = shader_compile_on();
+        if (glsl_vs && compiler_on) {
             u32 bools = 0, inputs = 0;
             for (u32 i = 0; i < 16; i++)
                 if (g.vs.b[i]) bools |= 1u << i;
+            shader_glsl_fail_line = 0;
+            shader_glsl_fail_at = 0;
             std::string glsl = gen_vs_glsl(d.prog, d.entry, bools, g.vs.i, d.slot_src, &inputs);
             if (!glsl.empty()) shader_compile_request(true, key, std::move(glsl), inputs);
+            else LOG("[gx2] vertex %016llx entry %u not requested: empty GLSL, shader.cpp line %d instruction %u\n",
+                     (unsigned long long)key, d.entry, shader_glsl_fail_line, shader_glsl_fail_at);
+        } else {
+            LOG("[gx2] vertex %016llx entry %u not requested: glsl_vs=%u compiler_on=%u\n",
+                (unsigned long long)key, d.entry, (u32)glsl_vs, (u32)compiler_on);
         }
         return false;
     }
@@ -2528,7 +3169,7 @@ bool gx2_draw(const Gx2Draw &d) {
         u32 streams = 0;
         for (u32 k = 0; k < run_vertices; k++)
             for (u32 r = 0; r < 16; r++) streams += (vs.inputs >> r & 1) && (k ? vs.vertex_loc[k - 1][r] : vs.location[r]) >= 0;
-        if (vs.corner < 0 || streams > 15 || ((u64)(d.count / run_vertices) * streams + 3 * (vs.inputs >> 16)) * 16 > (4u << 20)) return false;
+        if (vs.corner < 0 || streams > 15 || ((u64)(d.count / run_vertices) * streams + 3 * (vs.inputs >> 16)) * 16 > (4u << 20)) {gpu_fallback_why=GPUF_LIMIT;return false;}
     }
     gx2_flush_cpu_batch();
     const u8 *ip = nullptr;
@@ -2550,7 +3191,7 @@ bool gx2_draw(const Gx2Draw &d) {
     lap(P_BIND);
     GX2PixelShader *const ps = find_ps(ds);
     lap(P_PS);
-    begin_draw_common(ds, ps);
+    begin_draw_common(ds, ps, key);
     GX2SetVertexShader(vs.shader);
     if (d.outline_color) {
         // Both sides, pushed back by as much as the mesh's slope gives over the outline's width, plus enough to cover two shaders rounding
@@ -2633,29 +3274,23 @@ bool gx2_draw(const Gx2Draw &d) {
         return true;
     }
 
-    // the range of vertices used, to make sure the GPU sees them
-    u32 minv, maxv;
-    if (d.indexed) {
+    // the range of vertices used, to make sure the GPU sees them, and the indices as it reads them
+    if (!draw_count) return true;  // no vertices
+    u32 minv = d.first, maxv = d.first + d.count - 1;
+    const void *gpu_ip = ip;
+    if (d.indexed && d.outline_color) {  // an outline's list, in the ring already
         minv = 0xffff;
         maxv = 0;
-        if (index_u16) {
-            for (u32 i = 0; i < draw_count; i++) {
-                u16 v;
-                memcpy(&v, ip + 2 * i, 2);
-                v = le16(v);
-                if (v < minv) minv = v;
-                if (v > maxv) maxv = v;
-            }
-        } else {
-            for (u32 i = 0; i < draw_count; i++) {
-                const u32 v = ip[i];
-                if (v < minv) minv = v;
-                if (v > maxv) maxv = v;
-            }
+        for (u32 i = 0; i < draw_count; i++) {
+            u16 v;
+            memcpy(&v, ip + 2 * i, 2);
+            v = le16(v);
+            if (v < minv) minv = v;
+            if (v > maxv) maxv = v;
         }
-    } else {
-        minv = d.first;
-        maxv = d.first + d.count - 1;
+        DCFlushRange((void *)ip, draw_count * 2);
+    } else if (d.indexed) {
+        gpu_ip = draw_indices(d.index_addr, ip, draw_count, index_u16, minv, maxv);
     }
 
     lap(P_RANGE);
@@ -2672,7 +3307,7 @@ bool gx2_draw(const Gx2Draw &d) {
     VertexArray arrays[16];
     u32 n_arrays = 0;
     u8 reg_array[16] = {};  // the array each input register's attribute went into
-    for (u32 r = 0; r < 16; r++) {
+    if (!immediate) for (u32 r = 0; r < 16; r++) {
         if (!(vs.inputs & (1u << r)) || vs.location[r] < 0 || reg_attr[r] < 0) continue;
         const Gx2Attr &at = d.attr[reg_attr[r]];
         if (!at.is_default && at.elems && at.stride && gpu_fetched(at)) reg_array[r] = (u8)join_vertex_array(arrays, n_arrays, at);
@@ -2682,15 +3317,21 @@ bool gx2_draw(const Gx2Draw &d) {
     for (u32 r = 0; r < 16; r++) {
         if (!(vs.inputs & (1u << r)) || vs.location[r] < 0) continue;
         const s32 a = reg_attr[r];
+        if (immediate) {
+            V4 *values = (V4 *)ring_alloc(d.count * sizeof(V4), 64);
+            for (u32 vertex = 0; vertex < d.count; vertex++) values[vertex] = a >= 0 ? immediate[vertex * 16 + a] : V4{};
+            DCFlushRange(values, d.count * sizeof(V4));
+            GX2SetAttribBuffer(buf, d.count * sizeof(V4), sizeof(V4), values);
+            fk.s[fk.count++] = float4_stream(vs.location[r], buf++, 0, false);
+            continue;
+        }
         const Gx2Attr *at = a >= 0 ? &d.attr[a] : nullptr;
         const bool constant = !at || at->is_default || at->elems == 0 || at->stride == 0;
         if (constant) {
             static const float k_zero[4] = {0, 0, 0, 0}, k_unit[4] = {0, 0, 0, 1};
-            const float *v = !at ? k_zero : at->is_default ? g.default_attr[a].v : k_unit;
-            float *c = (float *)ring_alloc(64, 64);
-            memcpy(c, v, 16);
-            DCFlushRange(c, 16);
-            GX2SetAttribBuffer(buf, 16, 16, c);
+            const float *v = !at ? (memcmp(g.default_attr[r].v, k_zero, 16) ? g.default_attr[r].v : k_unit)
+                                 : at->is_default ? g.default_attr[a].v : k_unit;
+            GX2SetAttribBuffer(buf, 16, 16, constant_vertex(v));
             fk.s[fk.count++] = float4_stream(vs.location[r], buf, 0, true);
             buf++;
             continue;
@@ -2705,14 +3346,14 @@ bool gx2_draw(const Gx2Draw &d) {
                 // In steps of a multiple of 4 bytes, which is all a real GPU takes (vertex_arrays.h). The copy is kept (vtx_cached) until the game says it
                 // wrote there: Luigi's Mansion: Dark Moon's draws reach 1300 to 4100 vertices, and copying each draw's arrays again took 20 to 50 MB a frame.
                 const u32 count = maxv - minv + 1, bytes = gpu_array_bytes(x, count), step = gpu_stride(x.stride);
-                if (kMeasure) {  // for the [prof] lines
+                if (cpu_timing_enabled()) {  // for the [prof] lines
                     st_attr_verts += count;
                     st_attr_bytes += bytes;
                     st_attr_streams++;
                 }
                 const u8 *copy = (const u8 *)vtx_cached(d.base + x.lo + x.stride * minv, src + x.stride * minv, x.stride, count, 0x80, bytes,
                                                         [&](void *out, const u8 *from) { copy_vertex_array((u8 *)out, from, x, count); },
-                                                        vertex_array_bytes(x, count));
+                                                        vertex_array_bytes(x, count), !d.outline_color);
                 bound = (s32)buf++;
                 // addressed as if it held vertex 0 too, as the indices count from there
                 GX2SetAttribBuffer((u32)bound, (maxv + 1) * step + 64, step, copy - minv * step);
@@ -2743,7 +3384,7 @@ bool gx2_draw(const Gx2Draw &d) {
             // rather than depending on how each GPU path fetches little-endian integers. Only floats are read in place.
             const u32 stride = at->elems * 4;
             const u32 count = maxv - minv + 1;
-            if (kMeasure) {  // for the [prof] lines
+            if (cpu_timing_enabled()) {  // for the [prof] lines
                 st_attr_verts += count;
                 st_attr_bytes += (u64)count * at->stride;
                 st_attr_streams++;
@@ -2763,7 +3404,7 @@ bool gx2_draw(const Gx2Draw &d) {
                     for (u32 v = 0; v < count; v++, src += src_stride)
                         for (u32 c = 0; c < elems; c++) *dst++ = int_floats.s8s[src[c]];
                 }
-            });
+            }, 0, !d.outline_color);
             // the buffer is addressed as if it held vertex 0 too, as the indices count from there
             GX2SetAttribBuffer(buf, (maxv + 1) * stride, stride, (const u8 *)w - minv * stride);
             GX2AttribStream s{};
@@ -2791,7 +3432,7 @@ bool gx2_draw(const Gx2Draw &d) {
         {
             // Copied, not read where it is: the game may rewrite it as soon as its list's interrupt comes, and a real GPU only gets to it later (see gx2_finish_list).
             const u32 elems = at->elems, stride = (elems == 1 ? 2 : elems) * 4, count = maxv - minv + 1, src_stride = at->stride;
-            if (kMeasure) {  // for the [prof] lines
+            if (cpu_timing_enabled()) {  // for the [prof] lines
                 st_attr_verts += count;
                 st_attr_bytes += (u64)count * src_stride;
                 st_attr_streams++;
@@ -2804,7 +3445,7 @@ bool gx2_draw(const Gx2Draw &d) {
                     dst += elems;
                     if (elems == 1) *dst++ = 0;
                 }
-            });
+            }, 0, !d.outline_color);
             GX2SetAttribBuffer(buf, (maxv + 1) * stride, stride, (const u8 *)copy - minv * stride);
             s.offset = 0;
         }
@@ -2822,28 +3463,19 @@ bool gx2_draw(const Gx2Draw &d) {
     lap(P_ATTR);
     GX2SetFetchShader(get_fetch(fk));
     const GX2PrimitiveMode mode = d.topology == 1 ? GX2_PRIMITIVE_MODE_TRIANGLE_STRIP : d.topology == 2 ? GX2_PRIMITIVE_MODE_TRIANGLE_FAN : GX2_PRIMITIVE_MODE_TRIANGLES;
-    if (d.indexed) {
-        if (index_u16) {
-            void *w = (void *)ip;  // an outline's list is in the ring already
-            if (!d.outline_color) {
-                w = ring_alloc(draw_count * 2 + 64, 64);
-                memcpy(w, ip, draw_count * 2);
-            }
-            DCFlushRange(w, draw_count * 2);
-            GX2DrawIndexedEx(mode, draw_count, GX2_INDEX_TYPE_U16_LE, w, 0, 1);
-        } else {
-            u16 *w = (u16 *)ring_alloc(d.count * 2 + 64, 64);
-            for (u32 i = 0; i < d.count; i++) w[i] = ip[i];
-            DCFlushRange(w, d.count * 2);
-            GX2DrawIndexedEx(mode, d.count, GX2_INDEX_TYPE_U16, w, 0, 1);
-        }
-    } else {
+    if (focused_shader_key) gt_mark(GT_SHADER, focused_shader_key);
+    if (d.indexed)
+        GX2DrawIndexedEx(mode, draw_count, index_u16 ? GX2_INDEX_TYPE_U16_LE : GX2_INDEX_TYPE_U16, (void *)gpu_ip, 0, 1);
+    else
         GX2DrawEx(mode, d.count, d.first, 1);
-    }
+    if (focused_shader_key) gt_mark(GT_OTHER, 0);
     lap(P_DRAW);
     st_draws++;
+    if (immediate) st_immediate_draws++;
     return true;
 }
+
+bool gx2_draw(const Gx2Draw &d) { return gx2_draw(d, nullptr); }
 
 // ---------------------------------------------------------------- draws shaded on the CPU
 void gx2_flush_cpu_batch() {
@@ -2964,15 +3596,6 @@ static void mark_textures(u32 paddr, u32 size, bool definite) {
     }
 }
 
-// The game wrote these bytes of a surface's memory: newer than what the GPU holds there. The span starts again once GPU work has made the
-// surface newer since (a draw, a fill, a copy on the GPU: each clears guest_newer).
-static void guest_wrote(Surface &s, u32 paddr, u32 size) {
-    const bool fresh = !s.guest_newer || !s.written_hi;
-    s.written_lo = fresh ? paddr : std::min(s.written_lo, paddr);
-    s.written_hi = fresh ? paddr + size : std::max(s.written_hi, paddr + size);
-    s.guest_newer = true;
-}
-
 // The game's last texture copies and display transfers through guest memory (gpu/transfer.cpp), numbered: a top screen the game puts together
 // in its LCD buffer itself is shown from there (show_lcd_from_memory). Copies under 4 KB are a few tiles, never a screen's rows, and fills
 // don't count: a game may clear an LCD buffer that a transfer fills later.
@@ -3019,13 +3642,13 @@ void metal_guest_written(u32 paddr, u32 size, bool definite) {
     mark_textures(paddr, size, definite);
     if (definite)
         for (auto &s : surfaces)
-            if (s->addr < paddr + size && paddr < s->addr + s->bytes()) guest_wrote(*s, paddr, size);
+            if (surface_readback::overlaps(surface_readback::bounds(s->addr, s->bytes()), surface_readback::bounds(paddr, size)))
+                surface_readback::guest_wrote(*s, paddr, size);
 }
 
 // ---------------------------------------------------------------- reading the GPU's work back to guest memory
 namespace {
-void write_back(Surface &s) {
-    if (s.depth || !s.gpu_newer) return;
+bool read_back_pixels(Surface &s, u8 *dst) {
     st_readbacks++;
     static u32 notes;
     static u32 told;
@@ -3048,9 +3671,7 @@ void write_back(Surface &s) {
     st.tileMode = in_cemu ? GX2_TILE_MODE_LINEAR_SPECIAL : GX2_TILE_MODE_LINEAR_ALIGNED;
     GX2CalcSurfaceSizeAndAlignment(&st);
     st.image = memalign(st.alignment, st.imageSize);
-    if (!st.image) return;  // still newer on the GPU: the next read back tries again
-    s.gpu_newer = false;
-    s.written_lo = s.written_hi = 0;
+    if (!st.image) return false;  // still newer on the GPU: the next read back tries again
     DCInvalidateRange(st.image, st.imageSize);
     if (in_cemu) draw_done();
     GX2CopySurface(&s.cb.surface, 0, 0, &st, 0, 0);
@@ -3058,11 +3679,9 @@ void write_back(Surface &s) {
     draw_done();
     if (notes < 4) wiiu::note("read back %u done", ++notes);
     DCInvalidateRange(st.image, st.imageSize);
-    u8 *dst = pptr(s.addr);
     const u32 pf = cbuf_to_pixfmt(s.fmt);
     const u32 bpp = pixel_bytes(pf);
     if (dst) {
-        memory_fills.forget(s.addr, s.bytes());
         // Azran's title and save screens read the whole screen back every frame, so the usual format doesn't go through a pixel at a time
         u16 column[1024];
         if (pf == 0)
@@ -3088,47 +3707,47 @@ void write_back(Surface &s) {
                 encode_pixel(pf, rgba(c >> 24, (c >> 16) & 255, (c >> 8) & 255, c & 255), dst + tiled_offset(x, my, s.w, bpp));
             }
         }
-        DCFlushRange(dst, s.bytes());
     }
     free(st.image);
+    return true;
+}
+
+void write_back(Surface &s, const surface_readback::Spans &owned) {
+    if (s.depth || !s.gpu_newer || owned.empty()) return;
+    u8 *guest = pptr(s.addr);
+    if (!guest) return;
+    const bool whole = owned.size() == 1 && owned[0].lo == s.addr && owned[0].hi == (u64)s.addr + s.bytes();
+    std::unique_ptr<u8, decltype(&free)> converted(whole ? nullptr : (u8 *)malloc(s.bytes()), &free);
+    if (!whole && !converted) return;  // keep GPU ownership if a partial readback cannot be staged
+    if (!read_back_pixels(s, whole ? guest : converted.get())) return;
+    surface_readback::copy_owned(guest, whole ? guest : converted.get(), s.addr, owned, vtx_invalidate);
+    memory_fills.forget(s.addr, s.bytes());
+    DCFlushRange(guest, s.bytes());
+    s.gpu_newer = false;
+    s.written.clear();
 }
 }  // namespace
 
-// Of the targets a read covers, the one the GPU wrote last holds what the memory would: Luigi's Mansion 2 draws its bottom screen (240x320) and
-// each part of its top screen (256x416, 128x416) at 18000000. Not read back where the game has written over it since the GPU drew it (texture
-// copies, transfers through memory, fills): memory holds the newer picture there.
+// Read every target contributing bytes, keeping newer aliases and later guest writes intact. A target is converted in full so a partial
+// request also materializes its other owned bytes before gpu_newer is cleared.
 void metal_guest_read(u32 paddr, u32 size) {
-    Surface *last = nullptr;
-    for (auto &s : surfaces)
-        if (!s->depth && s->gpu_newer && s->addr < paddr + size && paddr < s->addr + s->bytes() && (!last || s->drawn > last->drawn)) last = s.get();
-    if (!last) return;
-    const u32 lo = std::max(paddr, last->addr), hi = std::min(paddr + size, last->addr + last->bytes());  // the read, of this surface's bytes
-    if (last->guest_newer && last->written_lo <= lo && hi <= last->written_hi) return;
-    used(*last);
-    write_back(*last);
+    surface_readback::read(surfaces, paddr, size, [](Surface &s, const surface_readback::Spans &owned) {
+        used(s);
+        write_back(s, owned);
+    });
 }
 void metal_guest_prewrite(u32, u32) {}
 
 // the last transfer was the top screen's left eye, and a right eye has been seen straight after one (see right_eye_transfer)
 static bool left_done, right_follows_left;
 
-// Some games draw a right eye with 3D off, and that's half of each frame's work. Once a top-screen-sized transfer to the right eye has come straight after a left
-// eye, the next right eye isn't drawn, up to its transfer. Where the right eye went says where its pass starts:
-// - into the right LCD's framebuffer (New Super Mario Bros. 2, Animal Crossing): its pass follows the left eye's transfer at once (right_eye_transfer);
-// - into a framebuffer no screen shows (the Laytons, which clear their targets, draw the scene again, and on the title and save screens read it back and make
-//   mipmaps of it too): it starts with the first clear after the left eye, unless that's the bottom screen's, which those games draw first when there's no right eye.
-static bool right_eye_hidden;
+static bool skip_seen;  // a pass was left undrawn since the last top screen picture (note_top_picture)
 
 // a fill of a whole render target is a clear
 bool gx2_memory_fill(u32 start, u32 end, u32 value, u32 control) {
-    if (left_done && right_follows_left && right_eye_hidden) {
-        const u32 size = end - start;
-        if (size == 240 * 320 * 4 || size == 240 * 320 * 3) left_done = false;  // on to the bottom screen, so no right eye this time
-        else gx2_skip_pass = gx2_skip_copies = true;
-    }
     if (gx2_skip_pass) return true;
     const Fill f{start, end, value, control};
-    bool any = false, other = false;
+    bool any = false, other = false, depth_only = true;
     // A target that lies wholly inside the fill is filled too, as its memory would be: Luigi's Mansion: Dark Moon keeps its top screen's target, its bottom
     // screen's and two linear pictures at 0x18000000, and clearing one meant clearing 416 KB in guest memory with the CPU, a few times a frame
     // (a quarter of the GPU thread's time on a console). Only a target the fill covers in part still needs guest memory filled.
@@ -3136,17 +3755,21 @@ bool gx2_memory_fill(u32 start, u32 end, u32 value, u32 control) {
         if (s->addr == start && end - start >= s->bytes() && end - start < s->bytes() + 64) {
             apply_fill(*s, f);
             any = true;
+            depth_only &= s->depth;
         } else if (s->addr < end && start < s->addr + s->bytes()) {
-            if (fill_inside && s->addr >= start && s->addr + s->bytes() <= end) apply_fill(*s, f);
-            else other = true;
+            if (fill_inside && s->addr >= start && s->addr + s->bytes() <= end) {
+                apply_fill(*s, f);
+                depth_only &= s->depth;
+            } else other = true;
         }
     // A target the fill covers only in part needs its memory filled only if something reads that memory: a texture there. Dark Moon clears its bottom
     // screen (300 KB at 0x18000000) inside its top screen's target, which it clears on the GPU before every use: that was 300 KB with the CPU a frame.
-    if (any && other && fill_inside) {
+    // A depth clear cannot supply a color texture sampled from the same guest bytes.
+    if (any && (other || depth_only) && fill_inside) {
         bool read = false;
         for (const auto &t : textures)
             if (t->addr < end && start < t->addr + t->bytes) read = true;
-        if (!read) other = false;
+        other = read;
     }
     // A texture the game fills whole with the same value every frame (Dark Moon: 256 KB of white at 0x183e8000), which nothing else wrote since: its memory
     // and its image already hold that, so the fill is done. Otherwise it's filled in guest memory, and noted, so the next one can be skipped.
@@ -3170,7 +3793,7 @@ bool gx2_memory_fill(u32 start, u32 end, u32 value, u32 control) {
     }
     if (memory_fills.holds(f, pptr(start))) {  // nothing to write, and a texture made from those bytes is current; surfaces there are older than memory, as metal_guest_written would mark them
         for (auto &s : surfaces)
-            if (s->addr < end && start < s->addr + s->bytes()) guest_wrote(*s, start, end - start);
+            if (s->addr < end && start < s->addr + s->bytes()) surface_readback::guest_wrote(*s, start, end - start);
         return true;
     }
     if (any) mark_textures(start, end - start, true);
@@ -3190,6 +3813,7 @@ GX2ColorBuffer *tv_cb, *drc_cb;
 float *quad;
 GX2FetchShader *blit_fetch;
 GX2Sampler blit_sampler;
+static std::atomic<bool> screen_smooth{true};
 volatile bool vblank_pending;
 
 // a quad on the current colour buffer showing a screen's surface: rotated, as the LCDs are mounted sideways
@@ -3204,12 +3828,12 @@ void draw_screen(const Screen &s, u32 x, u32 y, u32 w, u32 h) {
     DCFlushRange(q, sizeof data);
     GX2SetAttribBuffer(0, sizeof data, 16, q);
     GX2SetPixelTexture(s.tex, 0);
-    GX2SetPixelSampler(&blit_sampler, 0);
+    GX2SetPixelSampler(screen_smooth.load(std::memory_order_relaxed) ? &blit_sampler : &lut_sampler, 0);
     GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLE_STRIP, 4, 0, 1);
 }
 
 void begin_blit() {
-    set_ub_shader_mode();
+    shader_mode();
     GX2SetVertexShader(vs_blit);
     GX2SetPixelShader(ps_blit);
     GX2SetFetchShader(blit_fetch);
@@ -3232,6 +3856,7 @@ void begin_blit() {
 // has to get here before it sets up anything: decode_textures_first.
 u64 st_gpu_decodes;
 void gpu_decode(Tex &e, const u32 *rows) {
+    gt_mark(GT_DECODE, e.addr);
     GX2Surface &s = e.stage.surface;
     const u8 *src = pptr(e.addr);
     const u32 th = e.h / 8, row_bytes = s.width * 4, stride = s.pitch * 4, per_tile = stage_rows(e.fmt);
@@ -3275,6 +3900,7 @@ void gpu_decode(Tex &e, const u32 *rows) {
     }
     GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE), e.t.surface.image, e.t.surface.imageSize);
     state_lost = true;
+    gt_mark(GT_OTHER, 0);
     st_gpu_decodes++;
 }
 
@@ -3292,12 +3918,15 @@ std::vector<u8> surface_ppm(GX2Surface &src, u32 step) {
     st.format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
     st.aa = GX2_AA_MODE1X;
     st.use = GX2_SURFACE_USE_TEXTURE;
-    st.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
+    // In Cemu a copy to a LINEAR_ALIGNED surface lands some draws later (its read-back is scheduled), so a render target came back black
+    // or stale; LINEAR_SPECIAL finishes at once once the queue is drained, as write_back does
+    st.tileMode = in_cemu ? GX2_TILE_MODE_LINEAR_SPECIAL : GX2_TILE_MODE_LINEAR_ALIGNED;
     GX2CalcSurfaceSizeAndAlignment(&st);
     st.image = memalign(st.alignment, st.imageSize);
     if (!st.image) return out;
     memset(st.image, 0, st.imageSize);
     DCFlushRange(st.image, st.imageSize);
+    if (in_cemu) draw_done();
     GX2CopySurface(&src, 0, 0, &st, 0, 0);
     GX2DrawDone();
     DCInvalidateRange(st.image, st.imageSize);
@@ -3339,9 +3968,12 @@ bool dyn_test;  // a file named "dynres" in the data folder: changes level every
 // fails (back below within 20 seconds) makes the next wait twice as long, up to about 3 minutes.
 void dyn_res_update() {
     if (dyn_force >= 0 || (top_rows <= 720 && !dyn_720)) {  // at 1080p ("top1080"), or when asked: 720p targets fit, and mostly draw at full size
-        if (dyn_force >= 0 && (u32)dyn_force != dyn_level) {
-            if (kMeasure) LOG("[gx2] top screen held at %s size\n", dyn_force ? "the lower" : "full");
-            dyn_level = (u32)dyn_force;
+        // Returning from a forced lower level must also restore full size
+        // when automatic scaling is disabled at the selected resolution.
+        const u32 wanted = dyn_force >= 0 ? (u32)dyn_force : 0;
+        if (wanted != dyn_level) {
+            if (kMeasure) LOG("[gx2] top screen held at %s size\n", wanted ? "the lower" : "full");
+            dyn_level = wanted;
         }
         dyn_waited = 0;
         return;
@@ -3389,24 +4021,59 @@ void to_screen(GX2ColorBuffer *from, GX2ScanTarget target) {
         else GX2InitColorBufferRegs(&to);
     }
     if (to.surface.image) GX2CopySurface(&from->surface, 0, 0, &to.surface, 0, 0);
+#ifdef RECOMP_RESUMABLE
+    const bool saving_overlay = checkpoint::saving_to_disk() || wiiu::state_loading_visible();
+#else
+    const bool saving_overlay = false;
+#endif
+    const bool chat_overlay = target == GX2_SCAN_TARGET_DRC && wiiu::chat_visible();
+    const bool overlay = saving_overlay || chat_overlay;
+    static bool visible[2];
+    const unsigned screen = target == GX2_SCAN_TARGET_DRC;
+    if (overlay != visible[screen]) {
+        LOG("[state-overlay] %s %s: %ux%u, backup %s\n", screen ? "GamePad" : "TV",
+            overlay ? "show" : "clear", from->surface.width, from->surface.height,
+            to.surface.image ? "ready" : "unavailable");
+        visible[screen] = overlay;
+    }
+    if (to.surface.image && overlay) {
+        // The scanout copy already holds the clean picture. Draw on that
+        // disposable target so no full-screen restore copy is needed.
+        // Native GX2CopySurface changes GX2 state, so rebind before drawing.
+        restore_context();
+        GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, to.surface.image, to.surface.imageSize);
+        if (chat_overlay) wiiu::draw_chat_on(&to);
+#ifdef RECOMP_RESUMABLE
+        if (saving_overlay) wiiu::draw_state_saving_on(&to);
+#endif
+    }
     GX2CopyColorBufferToScanBuffer(to.surface.image ? &to : from, target);
 }
 
-// Render targets a game made and stopped using (a course or a scene left behind) are freed. Kept for good, Mario Kart 7 had 88 after three
-// races where it began with 21, each holding its GPU memory (fast memory filled, and later targets went to slow memory), and every walk of the
-// list took longer: games slowed the longer they were played. One unused for kForgetAfter presents goes, what the GPU drew there that memory
-// lacks written back first, so nothing the game may still read is lost. One a present, as a write back waits for the GPU.
+// Check one idle target per present for retirement. Writing pixels back on a timeout can overwrite reused guest memory.
+bool transfer_source(const Surface &s);
+size_t next_surface_retirement;
+
 void forget_unused() {
     constexpr u64 kForgetAfter = 1800;  // presents: half a minute at 60, a minute at 30
-    for (auto it = surfaces.begin(); it != surfaces.end(); ++it) {
+    for (size_t checked = 0; checked < surfaces.size(); ++checked) {
+        if (next_surface_retirement >= surfaces.size()) next_surface_retirement = 0;
+        auto it = surfaces.begin() + next_surface_retirement++;
         Surface &s = **it;
-        if (s.last_use + kForgetAfter > use_counter || &s == cur_color || &s == cur_depth || s.in_list || s.shared_depth) continue;
-        if (!s.depth && s.gpu_newer && !s.guest_newer) write_back(s);
-        if (void *image = s.image()) {
+#ifdef RECOMP_RESUMABLE
+        // A live session checkpoint owns this target until replaced/discarded.
+        // Idle cache eviction must not invalidate a previously successful save.
+        if (s.checkpoint_pins) continue;
+#endif
+        if (s.last_use + kForgetAfter > use_counter || &s == cur_color || &s == cur_depth || s.in_list || &s == depth_owner || transfer_source(s)) continue;
+        if (!surface_readback::retire(s, surfaces)) return;
+        // Shared depth descriptors borrow depth_block; retiring one must not free it.
+        if (void *image = s.shared_depth ? nullptr : s.image()) {
             if (!s.mem1) free(image);
             else if (GfxHeapFreeMEM1) GfxHeapFreeMEM1(image);
         }
         surfaces.erase(it);
+        --next_surface_retirement;
         state_sent_valid = false;
         state_lost = true;
         return;
@@ -3415,8 +4082,39 @@ void forget_unused() {
 
 void draw_fps();  // the frame rate counter (below, beside the text it draws)
 
+// Two clock reads per present, independent of the expensive draw timers. Average
+// FPS alone hides a movie alternating normal frames and 15 FPS stretches. These
+// disjoint gap buckets remain in the PC runtime log without taking screenshots.
+static void report_frame_pacing(OSTime began) {
+    static OSTime previous, start;
+    static u32 buckets[6], count, longest;
+    const OSTime now = OSGetSystemTime();
+    if (!previous) { previous = start = now; return; }
+    const u32 gap = (u32)OSTicksToMicroseconds(now - previous);
+    if (gap > 50000) {
+        LOG("[pace-gap] gap %u us; before present %u us; present %u us\n", gap,
+            (u32)OSTicksToMicroseconds(began - previous), (u32)OSTicksToMicroseconds(now - began));
+        if (wiiu::av_timing_enabled()) kernel::gsp_report_frame_gap();
+    }
+    previous = now;
+    longest = std::max(longest, gap);
+    const u32 bucket = gap <= 20000 ? 0 : gap <= 35000 ? 1 : gap <= 50000 ? 2 : gap <= 67000 ? 3 : gap <= 100000 ? 4 : 5;
+    buckets[bucket]++;
+    count++;
+    if (now - start < OSSecondsToTicks(2)) return;
+    LOG("[pace] %u frames in %u ms; max gap %u us; gaps <=20/35/50/67/100/>100 ms: %u %u %u %u %u %u\n",
+        count, (u32)OSTicksToMilliseconds(now - start), longest,
+        buckets[0], buckets[1], buckets[2], buckets[3], buckets[4], buckets[5]);
+    start = now;
+    count = longest = 0;
+    memset(buckets, 0, sizeof buckets);
+}
+
+static OSTime renderer_started;
 void present() {
-    const OSTime tp = prof_now();
+    const OSTime pacing_begin = OSGetSystemTime();
+    if (!renderer_started) renderer_started = pacing_begin;
+    const OSTime tp = cpu_timing_enabled() ? pacing_begin : 0;
     gt_mark(GT_PRESENT, 0);
     if (dump_enabled && st_flips % 120 == 0) {
         dump_surface(tv_cb->surface, (wiiu::data_dir() + "/tv.ppm").c_str(), 2);
@@ -3447,18 +4145,24 @@ void present() {
     }
     if (forget_ps) {
         forget_ps = false;
-        ps_seen.clear();
+        ++ps_fallback_epoch;
         ps_last_ds = nullptr;
     }
     if (g_settings.show_fps) draw_fps();
+    // Split the GPU timestamps without changing what is sent to either screen.
+    gt_mark(GT_PRESENT, GX2_SCAN_TARGET_TV);
     to_screen(tv_cb, GX2_SCAN_TARGET_TV);
+    gt_mark(GT_PRESENT, GX2_SCAN_TARGET_DRC);
     to_screen(drc_cb, GX2_SCAN_TARGET_DRC);
+    gt_mark(GT_PRESENT, 0);
     restore_context();
     GX2SwapScanBuffers();
     GX2Flush();
     GX2SetTVEnable(TRUE);
     GX2SetDRCEnable(TRUE);
+    publish_draw_trace();
     st_flips++;
+    if (st_flips == 1) OSReport("[3dii-u startup] first GPU present submitted\n");
     use_counter++;
     turn_budget = TURN_BYTES;
     forget_unused();
@@ -3466,7 +4170,17 @@ void present() {
     gt_flip(cur_color ? cur_color->addr : 0);
     dyn_res_update();
     vtx_cache_flip();
+    if (kMeasure) {  // how long the last new picture stayed up: a steady game's are all alike (2 at thirty a second), 0 never reached the TV
+        static u64 seen;
+        static u32 since;
+        if (st_top_pictures != seen) {
+            st_pace[std::min((u32)g_frame - since, 4u)]++;
+            seen = st_top_pictures;
+            since = (u32)g_frame;
+        }
+    }
     prof_add(P_PRESENT, tp);
+    report_frame_pacing(pacing_begin);
 }
 
 bool screen_fresh;
@@ -3480,6 +4194,15 @@ PresentRule present_rule;  // when a finished frame is shown (present_rule.h, gf
 // is up, with what it has queued sent to the GPU first; the game waits for the GPU thread as it does for a 3DS's GPU.
 // Which games: by program ID, until there's a way to know a game's own rate. "set capfps N" (0: none) from the PC.
 u32 cap_fps, cap_game;  // what it's held to now, and what this game is held to when it is (the options menu turns it off and on)
+bool has_darkmoon_profile() { return wiiu_render::darkmoon(g_game.program_id); }
+void apply_darkmoon_profile() {
+    if (!has_darkmoon_profile()) return;
+    const auto p = wiiu_render::darkmoon_policy(g_settings.wiiu_render_mode, top_rows);
+    cap_game = 30;
+    cap_fps = p.fps;
+    dyn_low = p.scale;
+    dyn_force = p.force;
+}
 void frame_cap_wait() {
     if (!cap_fps) return;
     static OSTime next;
@@ -3493,18 +4216,17 @@ void frame_cap_wait() {
     }
 }
 
-u32 st_pictures[2];  // pictures the game has sent to each screen since the last report: its own frame rate, which flips aren't (a present can show one screen's)
+u32 st_pictures[2];  // screen compositions since the last report, including multiple transfers to the same screen
 // What the TV and the GamePad show (screen_layouts.h): the options menu's TV and GAMEPAD lines change them at once, and settings.ini keeps them.
 // A touch reaches the game where the GamePad shows the bottom screen.
 volatile int tv_layout, pad_layout;  // the menu's (input thread)
-volatile bool stretch_fill;          // false = original aspect ratio (black bars/bezel), true = 16:9 fill
 int tv_layout_shown = -1;            // what the TV buffer has been drawn for (GPU thread): another clears it first
 using screens::Rect;
 
 void draw_rect(u32 w, u32 h, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1);
 
 void show_screen(int which, GX2Texture *tex, bool flip, float v_lo = 0, float v_hi = 1, float u_hi = 1) {
-    if (which == 0) top_shown = true;
+    if (which == 0) top_shown = true, st_top_pictures++;
     else frame_cap_wait();
     st_pictures[which]++;
     GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, tex->surface.image, tex->surface.imageSize);
@@ -3515,17 +4237,13 @@ void show_screen(int which, GX2Texture *tex, bool flip, float v_lo = 0, float v_
     sc.v_hi = v_hi;
     sc.u_hi = u_hi;
     const int layout = tv_layout;
-    const bool fill = stretch_fill;
-    const int tv_state = (layout << 1) | (fill ? 1 : 0);
-    if (tv_state != tv_layout_shown) {  // what was beside the pictures before goes
+    if (layout != tv_layout_shown) {  // what was beside the pictures before goes
         GX2ClearColor(tv_cb, 0, 0, 0, 1);
         restore_context();
-        tv_layout_shown = tv_state;
+        tv_layout_shown = layout;
     }
     Rect r;
-    const bool tv_has = fill ? screens::tv_rect_fill(layout, which, tv_cb->surface.width, tv_cb->surface.height, r)
-                             : screens::tv_rect(layout, which, tv_cb->surface.width, tv_cb->surface.height, r);
-    if (tv_has) {
+    if (screens::tv_rect(layout, which, tv_cb->surface.width, tv_cb->surface.height, r)) {
         GX2SetColorBuffer(tv_cb, GX2_RENDER_TARGET_0);
         cur_color = nullptr;
         begin_blit();
@@ -3533,22 +4251,25 @@ void show_screen(int which, GX2Texture *tex, bool flip, float v_lo = 0, float v_
         GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, tv_cb->surface.image, tv_cb->surface.imageSize);
     }
     const u32 dw = drc_cb->surface.width, dh = drc_cb->surface.height;
-    u32 band0, band1;
-    const bool pad_has = fill ? screens::pad_rect_fill(pad_layout, which, dw, dh, r, band0, band1)
-                              : screens::pad_rect(pad_layout, which, dw, dh, r, band0, band1);
-    if (pad_has) {
+    Rect own;
+    if (screens::pad_rect(pad_layout, which, dw, dh, r, own)) {
         GX2SetColorBuffer(drc_cb, GX2_RENDER_TARGET_0);
         cur_color = nullptr;
         begin_blit();
-        // beside the screen in its rows, the bezel picture, or black: what another layout, the menu or the keyboard left there goes, and never
-        // the other screen
+        // around the screen in the part of the GamePad it alone has, the bezel picture, or black: what another layout, the menu or the keyboard
+        // left there goes, and never the other screen
         GX2SetViewport(0, 0, (float)dw, (float)dh, 0, 1);
         GX2SetScissor(0, 0, dw, dh);
         GX2SetPixelTexture(pad_bezel.surface.image ? &pad_bezel : &black_tex, 0);
         GX2SetPixelSampler(&blit_sampler, 0);
-        const float v0 = (float)band0 / dh, v1 = (float)band1 / dh, u_left = (float)r.x / dw, u_right = (float)(r.x + r.w) / dw;
-        draw_rect(dw, dh, 0, (float)band0, (float)r.x, (float)band1, 0, v0, u_left, v1);
-        draw_rect(dw, dh, (float)(r.x + r.w), (float)band0, (float)dw, (float)band1, u_right, v0, 1, v1);
+        auto paint = [&](u32 x0, u32 y0, u32 x1, u32 y1) {
+            if (x0 < x1 && y0 < y1) draw_rect(dw, dh, (float)x0, (float)y0, (float)x1, (float)y1, (float)x0 / dw, (float)y0 / dh, (float)x1 / dw, (float)y1 / dh);
+        };
+        const u32 ox1 = own.x + own.w, oy1 = own.y + own.h, rx1 = r.x + r.w, ry1 = r.y + r.h;
+        paint(own.x, own.y, r.x, oy1);  // left of it
+        paint(rx1, own.y, ox1, oy1);    // right
+        paint(r.x, own.y, rx1, r.y);    // above
+        paint(r.x, ry1, rx1, oy1);      // below
         draw_screen(sc, r.x, r.y, r.w, r.h);
         GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, drc_cb->surface.image, drc_cb->surface.imageSize);
     }
@@ -3558,7 +4279,7 @@ void show_screen(int which, GX2Texture *tex, bool flip, float v_lo = 0, float v_
 }
 
 // ---- the options menu: drawn over whatever the GamePad shows, with a small built-in font
-constexpr char k_font_chars[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789%:.-/>abcdefghijklmnopqrstuvwxyz,'!?()&+_<~";
+constexpr char k_font_chars[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789%:.-/>abcdefghijklmnopqrstuvwxyz,'!?()&+_<";
 const u8 k_font[][7] = {
     {0, 0, 0, 0, 0, 0, 0},
     {14, 17, 17, 31, 17, 17, 17}, {30, 17, 17, 30, 17, 17, 30}, {14, 17, 16, 16, 16, 17, 14}, {30, 17, 17, 17, 17, 17, 30},
@@ -3578,7 +4299,7 @@ const u8 k_font[][7] = {
     {0, 0, 17, 17, 17, 19, 13}, {0, 0, 17, 17, 17, 10, 4}, {0, 0, 17, 17, 21, 21, 10}, {0, 0, 17, 10, 4, 10, 17}, {0, 0, 17, 17, 15, 1, 14},
     {0, 0, 31, 2, 4, 8, 31}, {0, 0, 0, 0, 12, 4, 8}, {12, 4, 8, 0, 0, 0, 0}, {4, 4, 4, 4, 4, 0, 4}, {14, 17, 1, 2, 4, 0, 4},
     {2, 4, 8, 8, 8, 4, 2}, {8, 4, 2, 2, 2, 4, 8}, {12, 18, 20, 8, 21, 18, 13}, {0, 4, 4, 31, 4, 4, 0}, {0, 0, 0, 0, 0, 0, 31},
-    {2, 4, 8, 16, 8, 4, 2}, {14, 0, 17, 25, 21, 19, 17},  // '<', '~' (renders as Ñ for Spanish UI)
+    {2, 4, 8, 16, 8, 4, 2},
 };
 GX2Texture font_tex;
 
@@ -3637,6 +4358,49 @@ void draw_text(u32 w, u32 h, const char *text, float x, float y, float scale) {
         draw_rect(w, h, x, y, x + 5 * scale, y + 7 * scale, g2 * cu, 0, g2 * cu + 5.0f / (n * 6), 7.0f / 8);
     }
 }
+
+// The menu's round shapes, white with their coverage as alpha, smooth at the edges: a disk, whose quarters are the corners of round
+// rectangles and whose middle is solid, and an arrow pointing right
+GX2Texture disk_tex, arrow_tex;
+void make_shape(GX2Texture &t, u32 n, float (*coverage)(float x, float y, float n)) {
+    GX2Surface &s = t.surface;
+    s.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+    s.width = s.height = n;
+    s.depth = s.mipLevels = 1;
+    s.format = GX2_SURFACE_FORMAT_UNORM_R8;
+    s.aa = GX2_AA_MODE1X;
+    s.use = GX2_SURFACE_USE_TEXTURE;
+    s.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
+    t.viewNumMips = t.viewNumSlices = 1;
+    t.compMap = 0x05050500;  // white, the coverage as alpha
+    GX2CalcSurfaceSizeAndAlignment(&s);
+    GX2InitTextureRegs(&t);
+    s.image = memalign(s.alignment, s.imageSize);
+    if (!s.image) return;
+    for (u32 y = 0; y < n; y++)
+        for (u32 x = 0; x < n; x++) ((u8 *)s.image)[y * s.pitch + x] = (u8)(std::clamp(coverage(x + 0.5f, y + 0.5f, (float)n), 0.0f, 1.0f) * 255);
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, s.image, s.imageSize);
+}
+void make_shapes() {
+    make_shape(disk_tex, 64, [](float x, float y, float n) { return n / 2 - std::hypot(x - n / 2, y - n / 2); });
+    make_shape(arrow_tex, 32, [](float x, float y, float) {  // the triangle (4,4) (28,16) (4,28)
+        const float left = x - 4, top = (y - 4) - (x - 4) / 2, bottom = (28 - y) - (x - 4) / 2;
+        return std::min({left, top * 0.894f, bottom * 0.894f}) + 0.5f;  // 0.894: 1/|(1, 1/2)|, a distance from the slanted sides
+    });
+}
+
+// a rectangle with round corners of radius r, in the colour set_blit_colors gave, disk_tex bound
+void draw_round_rect(u32 w, u32 h, float x0, float y0, float x1, float y1, float r) {
+    r = std::max(0.0f, std::min(r, std::min(x1 - x0, y1 - y0) / 2));
+    const float c = 0.5f;  // the disk's middle
+    draw_rect(w, h, x0 + r, y0, x1 - r, y1, c, c, c, c);
+    draw_rect(w, h, x0, y0 + r, x0 + r, y1 - r, c, c, c, c);
+    draw_rect(w, h, x1 - r, y0 + r, x1, y1 - r, c, c, c, c);
+    draw_rect(w, h, x0, y0, x0 + r, y0 + r, 0, 0, c, c);
+    draw_rect(w, h, x1 - r, y0, x1, y0 + r, c, 0, 1, c);
+    draw_rect(w, h, x0, y1 - r, x0 + r, y1, 0, c, c, 1);
+    draw_rect(w, h, x1 - r, y1 - r, x1, y1, c, c, 1, 1);
+}
 // The frame rate counter, the menu's FPS COUNTER: frames shown in the last second, white on black in the top left of the TV and the GamePad
 void draw_fps() {
     static OSTime since;
@@ -3652,6 +4416,7 @@ void draw_fps() {
     snprintf(text, sizeof text, "%u FPS", fps);
     const float wide = 6 * 3 * strlen(text);
     for (GX2ColorBuffer *cb : {tv_cb, drc_cb}) {
+        if (cb == drc_cb && wiiu::mii_selector_open()) continue;
         GX2SetColorBuffer(cb, GX2_RENDER_TARGET_0);
         cur_color = nullptr;
         begin_blit();
@@ -3682,6 +4447,38 @@ struct LastTransfer {
     u32 in_paddr = 0, out_paddr = 0, in_dims = 0, out_dims = 0, flags = 0, out_size = 0;
 } last_transfer[3];
 
+// Opt-in hardware comparison. Disable and relaunch to restore existing targets.
+std::atomic<bool> screen_slice_experiment{false};
+float screen_slice_scale(u32 in_w, u32 in_h, u32 out_w, u32 out_h, u32 scaling, u32 rows) {
+    if (rows != 480 || scaling != 1 || in_w != out_w * 2 || in_h != out_h ||
+        (in_w != 240 && in_w != 256) || (in_h != 400 && in_h != 416)) return 0;
+    return rows / 240.0f;
+}
+
+namespace {
+bool transfer_source(const Surface &s) {
+    // These three delayed copies still need their source image if the CPU reads the output.
+    for (const LastTransfer &t : last_transfer)
+        if (t.src == &s) return true;
+    return false;
+}
+}  // namespace
+
+static Surface *display_transfer_source(u32 addr, u32 w, u32 h, bool own_size, bool depth_copy) {
+    const auto compatible = [&](const Surface &s) {
+        return s.w == w && s.h == h && !s.guest_newer && (s.sy > 1 || s.gpu_chain || (own_size && s.gpu_newer));
+    };
+    if (!depth_copy) return find_surface(addr, false, compatible);
+
+    // Depth draws do not advance the color write counter used by find_surface.
+    Surface *src = nullptr;
+    for (auto &s : surfaces)
+        if (s->addr == addr && (!s->depth || s->fmt == 3) && compatible(*s))
+            src = s.get();
+    if (src) used(*src);
+    return src;
+}
+
 // A transfer between two surfaces the game draws at screen size stays on the GPU, at their higher resolution. Paper Mario draws its 3D at
 // double width, scales it down into a buffer, and copies that into the target it draws the 2D on. Through guest memory that would be a
 // readback every frame at the original resolution, and Cemu doesn't read the GPU's work back at all.
@@ -3689,7 +4486,8 @@ struct LastTransfer {
 // read: Pokémon Ultra Sun halves a small picture of its scene into one every frame, and through guest memory that is a read back, which
 // waits for the GPU, and an upload. The texture's bytes aren't in guest memory then: a lookup there of another size or format than the
 // transfer's reads what was there before, and what the game puts there later counts as newer (Surface::copy).
-static bool gpu_copy_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u32 flags) {
+static bool gpu_copy_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u32 flags, Surface **copied = nullptr) {
+    gx2_flush_cpu_batch();
     gt_mark(GT_TRANSFER, out_paddr);
     const u32 in_w = in_dims & 0xffff, in_h = in_dims >> 16, out_w0 = out_dims & 0xffff, out_h0 = out_dims >> 16;
     const u32 scaling = (flags >> 24) & 3;
@@ -3700,20 +4498,38 @@ static bool gpu_copy_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_
     // tiles in, tiles out (0x20 without 0x02): a texture
     const bool own_size = sy <= 1 && (flags & 0x22) == 0x20 && out_paddr >= mem::VRAM_PADDR && out_paddr < mem::VRAM_PADDR + mem::VRAM_SIZE;
     if ((flip && crop) || in_w < out_w0 || in_h < out_h0) return false;
-    Surface *src = nullptr;
-    for (auto &x : surfaces)
-        if (!x->depth && x->addr == in_paddr && x->w == in_w && x->h == in_h && !x->guest_newer &&
-            (x->sy > 1 || x->gpu_chain || (own_size && x->gpu_newer)))
-            src = x.get();
+    // Ever Oasis copies D24S8 as RGBA8 for its focus mask. Guest memory
+    // contains the clear value, not the GPU's depth; a CPU transfer therefore
+    // blurs the whole scene. Keep this experimental path limited to the
+    // observed title/format until stencil-preserving transfers are supported.
+    const bool depth_copy = ps_depth_copy && g_game.program_id == 0x00040000001a4800ULL
+        && (flags & 0x7722) == 0x20;
+    Surface *src = display_transfer_source(in_paddr, in_w, in_h, own_size, depth_copy);
     if (!src) return false;
-    used(*src);
-    const bool own_size_copy = own_size && src->sy <= 1 && !src->gpu_chain;
+    // A small destination still accepts a downsample of an enlarged source.
+    // Requiring the source to be 1:1 rejected every such effect pass and
+    // forced a GPU readback followed by a CPU conversion and texture upload.
+    const bool own_size_copy = own_size && !src->gpu_chain;
     if (sy <= 1 && !src->gpu_chain && !own_size_copy) return false;
     // Neither bit 1 (linear in) nor bit 5 (left tiled): the picture lands in memory row by row, for whatever reads its bytes. Paper Mario's goes on to another
     // transfer here on the GPU; Luigi's Mansion 2's top screen halves go to texture copies into its LCD buffer, which read them back, and tiled they came out black.
     const bool linear_out = !(flags & 0x22);
     Surface *dst = get_surface(out_paddr, out_w, out_h, cbuf_to_pixfmt((flags >> 12) & 7), false, src->gpu_chain ? src : nullptr, nullptr, nullptr, linear_out);
     if (dst == src) return false;
+    if (half_ss && screen_slice_experiment.load(std::memory_order_relaxed)) {
+        const float scale = screen_slice_scale(src->w, src->h, out_w, out_h, scaling, top_rows);
+        if (scale && dst->base_sx >= scale && dst->base_sy >= scale &&
+            (dst->base_sx > scale || dst->base_sy > scale)) {
+            // Shrink only: the original allocation remains large enough. The
+            // transfer below rewrites its picture; clear padding before it does.
+            GX2DrawDone();
+            dst->base_sx = dst->base_sy = scale;
+            apply_scale(*dst);
+            dst->first_use = true;
+            state_lost = true;
+            LOG("[gx2] screen-slice experiment: %08x %ux%u at %.1fx selected scale\n", out_paddr, out_w, out_h, scale);
+        }
+    }
     dst->gpu_chain |= src->gpu_chain;
     dst->copy = own_size_copy;
     dst->linear = linear_out;
@@ -3723,11 +4539,37 @@ static bool gpu_copy_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_
     if (notes++ < 2) wiiu::note("copying surface %08x to %08x on the GPU", in_paddr, out_paddr);
     st_gpu_copies++;
     gx2_flush_cpu_batch();
+    // The copied window can be shorter than its power-of-two texture.
+    // Initialize the untouched rows too: real MEM2 allocations are not zeroed,
+    // and Ever Oasis's blur/bloom samples otherwise spread stale padding into
+    // the foreground. The other GPU texture-copy paths do this as well.
+    if (dst->first_use) {
+        dst->first_use = false;
+        GX2ClearColor(&dst->cb, 0, 0, 0, 0);
+        restore_context();
+    }
     flush_surface(*src);
-    GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, src->tex.surface.image, src->tex.surface.imageSize);
+    if (!src->depth) GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, src->tex.surface.image, src->tex.surface.imageSize);
     GX2SetColorBuffer(&dst->cb, GX2_RENDER_TARGET_0);
     cur_color = nullptr;
     begin_blit();
+    GX2Texture depth_tex;
+    if (src->depth) {
+        memset(&depth_tex, 0, sizeof depth_tex);
+        depth_tex.surface = src->db.surface;
+        depth_tex.surface.use = (GX2SurfaceUse)(GX2_SURFACE_USE_DEPTH_BUFFER | GX2_SURFACE_USE_TEXTURE);
+        depth_tex.viewNumMips = depth_tex.viewNumSlices = 1;
+        depth_tex.compMap = 0x00010203;
+        GX2InitTextureRegs(&depth_tex);
+        GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, depth_tex.surface.image, depth_tex.surface.imageSize);
+        GX2SetPixelShader(ps_depth_copy);
+        auto *u = (u32 *)ring_alloc(256, 256);
+        memset(u, 0, 256);
+        u[0] = swap_float(scaling ? 0.5f / in_w : 0.0f);
+        u[1] = swap_float(scaling == 2 ? 0.5f / src->tex_h : 0.0f);
+        GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_CPU | GX2_INVALIDATE_MODE_UNIFORM_BLOCK), u, 32);
+        GX2SetPixelUniformBlock(0, 32, u);
+    }
     GX2SetViewport(0, (float)dst->row0, (float)dst->sw, (float)(dst->sh - dst->row0), 0, 1);
     GX2SetScissor(0, dst->row0, dst->sw, dst->sh - dst->row0);
     float *q = (float *)ring_alloc(4 * 16 + 64, 64);
@@ -3738,14 +4580,15 @@ static bool gpu_copy_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_
     memcpy(q, data, sizeof data);
     DCFlushRange(q, sizeof data);
     GX2SetAttribBuffer(0, sizeof data, 16, q);
-    GX2SetPixelTexture(&src->tex, 0);
-    GX2SetPixelSampler(&blit_sampler, 0);
+    GX2SetPixelTexture(src->depth ? &depth_tex : &src->tex, 0);
+    GX2SetPixelSampler(src->depth ? &lut_sampler : &blit_sampler, 0);
     GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLE_STRIP, 4, 0, 1);
     state_lost = true;
     dst->gpu_newer = true;
     dst->drawn = ++gpu_writes;
     dst->guest_newer = false;
     dst->written_since_flush = true;
+    if (copied) *copied = dst;
     note_downscaled(*src, *dst, scaling);  // from its next frame on
     return true;
 }
@@ -3807,6 +4650,9 @@ static bool linear_copy_on_gpu(u32 in_paddr, u32 out_paddr, u32 size, u32 in_wid
     if (dst == src || first_col + cols > dst->w) return false;
     used(*dst);
     take_dyn_level(*dst);
+    const auto dx = gx2_copy::span(first_col, cols, dst->sx), dy = gx2_copy::span(first_row, rows, dst->sy);
+    const auto sx = gx2_copy::span(src_col0, cols, src->sx), sy = gx2_copy::span(src_row0, rows, src->sy);
+    if (!dx.size() || !dy.size() || !sx.size() || !sy.size()) return false;
     static u32 notes;
     if (notes++ < 4) wiiu::note("copying rows on the GPU: %08x into %08x, %u columns from %u", in_paddr, base, cols, first_col);
     st_gpu_copies++;
@@ -3822,12 +4668,12 @@ static bool linear_copy_on_gpu(u32 in_paddr, u32 out_paddr, u32 size, u32 in_wid
     cur_color = nullptr;
     begin_blit();
     // memory row 0 at the top of a surface's rows, as gpu_copy_transfer draws them
-    const u32 x0 = (u32)(first_col * dst->sx), y0 = dst->row0 + (u32)(first_row * dst->sy), w = (u32)(cols * dst->sx), h = (u32)(rows * dst->sy);
+    const u32 x0 = dx.first, y0 = dst->row0 + dy.first, w = dx.size(), h = dy.size();
     GX2SetViewport((float)x0, (float)y0, (float)w, (float)h, 0, 1);
     GX2SetScissor(x0, y0, w, h);
     float *q = (float *)ring_alloc(4 * 16 + 64, 64);
-    const float th = (float)src->tex_h, u0 = (float)src_col0 / src->w, u1 = (float)(src_col0 + cols) / src->w;
-    const float v0 = (th - src->h + src_row0) / th, v1 = (th - src->h + src_row0 + rows) / th;
+    const float u0 = (float)sx.first / src->sw, u1 = (float)sx.last / src->sw;
+    const float v0 = (float)(src->row0 + sy.first) / src->sh, v1 = (float)(src->row0 + sy.last) / src->sh;
     const float data[16] = {-1, 1, u0, v0, 1, 1, u1, v0, -1, -1, u0, v1, 1, -1, u1, v1};
     memcpy(q, data, sizeof data);
     DCFlushRange(q, sizeof data);
@@ -3917,12 +4763,21 @@ bool gx2_texture_copy(u32 in_paddr, u32 out_paddr, u32 size, u32 in_width_gap, u
     const u32 bpp = src->bytes() / (src->w * src->h), tile_row = src->w * 8 * bpp;
     const u32 in_w = (in_width_gap & 0xffff) * 16, in_gap = (in_width_gap >> 16) * 16;
     const u32 out_w = (out_width_gap & 0xffff) * 16, out_gap = (out_width_gap >> 16) * 16;
-    const bool whole = !in_gap && !out_gap && !(src->h & (src->h - 1)) && out_paddr >= mem::VRAM_PADDR && out_paddr < mem::VRAM_PADDR + mem::VRAM_SIZE;
+    // A complete tiled framebuffer copy keeps its logical size, including non-power-of-two LCD targets.
+    const bool whole = !in_gap && !out_gap && !src->linear && out_paddr >= mem::VRAM_PADDR &&
+                       (u64)out_paddr + size <= mem::VRAM_PADDR + mem::VRAM_SIZE;
+    if (whole) {
+        const auto source = surface_readback::bounds(in_paddr, size);
+        for (const auto &alias : surfaces)
+            if (!alias->depth && alias->drawn > src->drawn &&
+                surface_readback::overlaps(source, surface_readback::bounds(alias->addr, alias->bytes())))
+                return false;
+    }
     if (!whole && ((in_gap && in_w != tile_row) || out_w != tile_row || !out_gap || (out_w + out_gap) % (8 * bpp))) return false;
     const u32 w = whole ? src->w : (out_w + out_gap) / (8 * bpp);
     u32 h = src->h;
-    while (h & (h - 1)) h += h & -h;
-    if ((w & (w - 1)) || w > 1024 || h > 1024) return false;
+    while (!whole && (h & (h - 1))) h += h & -h;
+    if ((!whole && (w & (w - 1))) || w > 1024 || h > 1024) return false;
     Surface *dst = get_surface(out_paddr, w, h, src->fmt, false, src);
     if (dst == src) return false;
     take_dyn_level(*dst);
@@ -3937,7 +4792,10 @@ bool gx2_texture_copy(u32 in_paddr, u32 out_paddr, u32 size, u32 in_width_gap, u
         restore_context();
     }
     dst->gpu_chain = true;
-    if (whole) dst->copy = true;
+    if (whole) {
+        dst->copy = true;
+        dst->linear = dst->lcd_bottom = false;
+    }
     flush_surface(*src);
     GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, src->tex.surface.image, src->tex.surface.imageSize);
     GX2SetColorBuffer(&dst->cb, GX2_RENDER_TARGET_0);
@@ -4009,13 +4867,21 @@ static int screen_of(u32 paddr, u32 size, u32 rows, u32 &skip) {
     };
     static Seen seen[3][4];
     static u32 next[3], clock;
+    if (!rows || size < rows || size % rows) return -1;
+    const u32 row_bytes = size / rows;
+    const auto covers = [&](u32 pa, u32 visible_rows) {
+        return rows >= visible_rows && pa >= paddr && (pa - paddr) % row_bytes == 0 &&
+               (pa - paddr) / row_bytes <= rows - visible_rows;
+    };
     clock++;
+    u32 current_bottom = 0;
     const u32 swaps[3] = {kernel::gsp_swaps(0), kernel::gsp_swaps(1), kernel::gsp_swaps(0)};
     for (int s = 0; s < 3; s++) {
         const kernel::FramebufferInfo f = kernel::gsp_framebuffer(s == 2 ? 0 : s);
         const u32 addr = s == 2 && f.addr_right != f.addr_left ? f.addr_right : s == 2 ? 0 : f.addr_left;
         const u32 pa = f.valid && addr ? mem::vaddr_to_paddr(addr) : 0;
         if (!pa) continue;
+        if (s == 1) current_bottom = pa;
         Seen *e = nullptr;
         for (Seen &x : seen[s])
             if (x.pa == pa) e = &x;
@@ -4028,69 +4894,64 @@ static int screen_of(u32 paddr, u32 size, u32 rows, u32 &skip) {
     for (int s = 0; s < 3; s++) {
         if ((s == 1) != bottom_rows) continue;  // only the screens of the picture's height
         for (const Seen &x : seen[s])
-            if (x.pa && swaps[s] - x.swaps <= 8 && x.pa >= paddr && x.pa - paddr < size && x.when >= best) {  // a tie goes to the later screen
+            if (x.pa && swaps[s] - x.swaps <= 8 && covers(x.pa, s == 1 ? 320 : 400) && x.when >= best) {  // a tie goes to the later screen
                 found = s;
                 best = x.when;
                 skip = x.pa - paddr;
             }
     }
+    // Some games, including Extreme Butoden, give both LCDs a padded 400-row buffer.
+    // With no ordinary match, the current bottom address can identify its 320 visible rows.
+    if (found < 0 && !bottom_rows && rows <= 400 && current_bottom && covers(current_bottom, 320)) {
+        skip = current_bottom - paddr;
+        return 1;
+    }
     return found;
 }
 
-bool gx2_skip_pass, gx2_skip_copies;
+bool gx2_skip_pass;
+static u64 shown_bottom_draw;
+
+static bool packed_bottom(const kernel::FramebufferInfo &f, u32 fmt) {
+    return f.valid && fmt == (f.format & 7) && (!f.stride || f.stride == 240 * pixel_bytes(fmt));
+}
 
 // New Super Mario Bros. 2 draws a right eye every frame though the slider says 3D is off, and the Wii U couldn't show it: half its draws.
-// Once a right eye is seen right after a left one, the pass between those transfers isn't drawn. If something else turns up there, it stops.
-// Returns true if this transfer needs nothing more.
+// The pass between a left eye's transfer and the right eye's after it isn't drawn once 30 frames in a row have drawn both eyes, each with
+// draws of its own and the left at least a quarter of the right. Metroid: Samus Returns sends a picture to the right LCD and then to the
+// left, its scene drawn before the first and next to nothing between them: there the pass after a left eye is the next frame's scene, and
+// leaving it undrawn showed the TV runs of frames with nothing in them (2026-11-16). A left eye with next to nothing drawn since the right
+// one stops it, as does a pass left undrawn that no right eye follows. Returns true if this transfer needs nothing more.
 static bool right_eye_transfer(int screen) {
+    static u64 at_left, at_right;  // st_draws at the last left and right eye transfers
+    static u32 right_draws;        // the draws of the last right eye drawn
+    static u32 stereo;             // frames in a row that drew both eyes in full
+    static bool right_seen;        // a right eye straight after the last left one
     const bool was_skipping = gx2_skip_pass;
-    gx2_skip_pass = gx2_skip_copies = false;
+    gx2_skip_pass = false;
     if (screen == 2) {
+        if (left_done && !was_skipping) right_draws = (u32)(st_draws - at_left);
+        right_seen = left_done;
         right_follows_left |= left_done;
+        at_right = st_draws;
         left_done = false;
         return true;
     }
-    if (was_skipping) right_follows_left = false;
+    if (was_skipping) {
+        right_follows_left = false;
+        stereo = 0;
+    }
+    if (screen == 0) {
+        const u32 left_draws = (u32)(st_draws - at_right);
+        stereo = right_seen && right_draws >= 4 && left_draws >= 4 && left_draws * 4 >= right_draws ? stereo + 1 : 0;
+        right_seen = false;
+        at_left = st_draws;
+    }
     left_done = screen == 0;
-    gx2_skip_pass = left_done && right_follows_left && !right_eye_hidden;
+    gx2_skip_pass = left_done && right_follows_left && stereo >= 30;
+    skip_seen |= gx2_skip_pass;
     return false;
 }
-
-// A right eye drawn where no screen shows (the Laytons) is the first screen-sized picture after a left eye, transferred the way the left eye was. Copies in
-// between don't count (Azran's mipmaps); it may go to either of two buffers (both Laytons), and Miracle Mask sends every other one to the right LCD. Other
-// pictures come that way now and then: a top screen's next buffer before its LCD first shows it (Metroid: Samus Returns at start-up, which lost that picture
-// and the copies after it, its objects vanishing for a moment on a console, 2026-11-09). So it takes 60 of them, no more than two left eyes apart, and a
-// buffer an LCD shows ends it.
-struct HiddenRightEye {
-    enum Kind { OTHER, CANDIDATE, RIGHT_EYE, ON_A_SCREEN };
-    bool after_left = false;  // a left eye has gone, and no screen-sized picture since
-    u32 left_flags = 0, lefts_since = 0, runs = 0, dst[4] = {}, next = 0;
-
-    bool remembered(u32 pa) const { return std::find(std::begin(dst), std::end(dst), pa) != std::end(dst); }
-
-    // What a transfer is: a right eye to leave undrawn (the 60th of a run, or one whose pass was skipped already, as that drew nothing to show), one
-    // more of a run, or a remembered buffer an LCD shows after all, which ends the run
-    Kind see(int screen, bool top_sized, bool screen_sized, u32 flags, u32 pa, bool pass_skipped) {
-        Kind kind = OTHER;
-        if (after_left && top_sized && screen < 0 && flags == left_flags) {
-            runs = lefts_since <= 2 ? runs + 1 : 1;  // frames without a right eye in between start the count again
-            lefts_since = 0;
-            if (!remembered(pa)) dst[next++ % 4] = pa;
-            kind = runs >= 60 || pass_skipped ? RIGHT_EYE : CANDIDATE;
-        } else if (screen >= 0 && remembered(pa)) {
-            runs = 0;
-            std::fill(std::begin(dst), std::end(dst), 0u);
-            kind = ON_A_SCREEN;
-        }
-        if (screen == 0) {
-            lefts_since++;
-            left_flags = flags;
-        }
-        if (screen_sized) after_left = screen == 0;
-        return kind;
-    }
-};
-static HiddenRightEye hidden_right_eye;
 
 // whether a destination no LCD has shown has come before, when its screen's count of pictures stood elsewhere
 static bool passed_over(u32 pa, u32 count) {
@@ -4105,11 +4966,32 @@ static bool passed_over(u32 pa, u32 count) {
     return false;
 }
 
+// (measuring builds) a top screen picture with far fewer draws behind it than the ones before: what a frame missing its scene looks like on
+// the TV, with what might have left it out
+static void note_top_picture(u32 src, u32 out_paddr, int known_screen) {
+    static u64 last_draws;
+    static u32 last_src;
+    static float usual;
+    static u32 told;
+    const u32 n = (u32)(st_draws - last_draws);
+    last_draws = st_draws;
+    const bool again = src == last_src && !n;  // the same picture sent to the other buffer too (Metroid: Samus Returns): nothing missing
+    last_src = src;
+    if (again) return;
+    if (usual > 20 && n < usual / 4 && told++ < 300)
+        LOG("[gx2] thin picture at frame %u: %u draws (usually %.0f), %08x to %08x screen %d, pass skipped %d, right eye %d %d\n", (u32)g_frame, n,
+            usual, src, out_paddr, known_screen, skip_seen, right_follows_left, left_done);
+    usual = usual ? usual * 0.9f + n * 0.1f : (float)n;
+    skip_seen = false;
+}
+
 bool metal_defer_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u32 flags, u32 out_size) {
     const u32 in_w = in_dims & 0xffff, in_h = in_dims >> 16, out_w = out_dims & 0xffff, out_h = out_dims >> 16;
     // the output size is given before the transfer's downscale (the flags' bits 24-25), so a 2x wide target has out_w 480 too
-    const bool crop = flags & 4;
-    const u32 rows = out_h >> ((flags >> 24 & 3) == 2);  // the picture's height, after a 2x2 downscale
+    const bool crop = flags & 4, flip = flags & 1;
+    const u32 scaling = (flags >> 24) & 3, hs = scaling != 0, vs = scaling == 2;
+    const u32 rows = out_h >> vs;
+    if (!rows || out_size < rows) return false;
     u32 skip_bytes = 0;
     const int known_screen = screen_of(out_paddr, out_size, rows, skip_bytes);
     if (gxt()) {
@@ -4117,36 +4999,23 @@ bool metal_defer_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims
         LOG("[gxt] transfer %08x -> %08x in %ux%u out %ux%u flags %08x screen %d (LCDs %08x %08x)\n", in_paddr, out_paddr, in_w, in_h, out_w, out_h, flags, known_screen,
             t.valid ? mem::vaddr_to_paddr(t.addr_left) : 0, b.valid ? mem::vaddr_to_paddr(b.addr_left) : 0);
     }
-    const bool top_sized = in_w == 240 && in_h == 400 && out_w == 240 && out_h == 400;
-    if (gx2_skip_copies && !top_sized && known_screen < 0) return true;  // the mipmaps of a right eye that wasn't drawn
-    const bool screen_sized = top_sized || known_screen >= 0 || rows == 320;
-    switch (hidden_right_eye.see(known_screen, top_sized, screen_sized, flags, out_paddr, gx2_skip_pass)) {
-    case HiddenRightEye::RIGHT_EYE:  // nothing to draw or copy from its next clear to this transfer (gx2_memory_fill)
-        if (!right_eye_hidden) {
-            static u32 logged;
-            if (logged++ < 20) LOG("[gx2] right eye goes where no screen shows: transfer %08x -> %08x\n", in_paddr, out_paddr);
-        }
-        right_eye_hidden = right_follows_left = true;
-        gx2_skip_pass = gx2_skip_copies = left_done = false;
-        return true;
-    case HiddenRightEye::ON_A_SCREEN:
-        if (right_eye_hidden) {
-            static u32 logged;
-            if (logged++ < 20) LOG("[gx2] right eye: %08x is a screen's buffer after all\n", out_paddr);
-            right_eye_hidden = right_follows_left = false;
-        }
-        break;
-    default:
-        break;
-    }
-    if (known_screen == 2 && right_eye_hidden) {
-        static u32 logged;
-        if (logged++ < 20) LOG("[gx2] right eye goes to the right LCD: transfer %08x -> %08x\n", in_paddr, out_paddr);
-        right_eye_hidden = false;
-    }
+    // An unregistered LCD-sized destination can be a future framebuffer or a texture the game still needs.
     if (right_eye_transfer(known_screen)) return true;
+    // Preserve both GamePad framebuffer images when a game writes more than one between LCD refreshes.
+    if (known_screen == 1 && !skip_bytes && !scaling && !(flags & 0x22) && in_dims == out_dims && out_w == 240 && rows == 320 &&
+        packed_bottom(kernel::gsp_framebuffer(1), (flags >> 12) & 7)) {
+        Surface *dst = nullptr;
+        if (gpu_copy_transfer(in_paddr, out_paddr, in_dims, out_dims, flags, &dst)) {
+            // A deferred CPU read must not restore an older image over this new destination.
+            for (LastTransfer &t : last_transfer)
+                if (t.out_paddr == out_paddr && t.out_size <= out_size) t.src = nullptr;
+            dst->lcd_bottom = true;
+            return true;
+        }
+    }
     // New Super Mario Bros. 2's framebuffers are 256 wide, and the LCD shows 240 columns of them
-    const u32 shown_w = out_w == 256 && (crop || known_screen >= 0) ? 240 : out_w;
+    const u32 output_w = out_w >> hs;
+    const u32 shown_w = output_w == 256 && (crop || known_screen >= 0) ? 240 << hs : out_w;
     const u32 shown_h = known_screen == 0 ? 400 : known_screen == 1 ? 320 : out_h;
     const u32 skip_rows = skip_bytes / (out_size / rows);
     if ((crop ? in_w < out_w : in_w != out_w) || (shown_w != 240 && shown_w != 480) || (shown_h != 400 && shown_h != 320) || (in_h != out_h && !crop)) {
@@ -4162,7 +5031,7 @@ bool metal_defer_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims
     for (auto &x : surfaces) {
         if (x->depth || x->w != in_w || in_paddr < x->addr || in_paddr >= x->addr + x->bytes()) continue;
         const u32 row_bytes = x->bytes() / x->h, off = in_paddr - x->addr;
-        if (off % row_bytes || off / row_bytes + out_h > x->h) continue;
+        if (off % row_bytes || off / row_bytes + out_h > x->h || (s && x->drawn <= s->drawn)) continue;
         s = x.get();
         first_row = off / row_bytes;
     }
@@ -4179,22 +5048,44 @@ bool metal_defer_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims
     static u32 shown[2];  // pictures sent to each screen's own buffers
     const bool spare = known_screen < 0 && passed_over(out_paddr, shown[which]);
     if (known_screen >= 0) shown[which]++;
-    if (!spare) show_screen(which, &s->tex, flags & 1, (h - first_row - skip_rows - shown_h) / h, (h - first_row - skip_rows) / h, (float)shown_w / in_w);
+    const u32 source_rows = known_screen >= 0 ? shown_h << vs : shown_h;
+    const u32 source_skip = flip && known_screen >= 0 ? ((rows - skip_rows - shown_h) << vs) : skip_rows << vs;
+    const u32 start_row = first_row + source_skip;
+    if (gxt()) LOG("[gxt] transfer source %08x %ux%u fmt %u draw %llu rows %u+%u, %s%s\n", s->addr, s->w, s->h, s->fmt,
+                   (unsigned long long)s->drawn, start_row, source_rows, spare ? "off-screen" : which == 0 ? "TV" : "GamePad",
+                   s->guest_newer ? " guest-written" : "");
+    if (!spare) {
+        if (which == 1) {
+            shown_bottom_draw = 0;
+            const auto written = surface_readback::bounds(out_paddr, out_size);
+            for (auto &surface : surfaces)
+                if (surface->lcd_bottom && surface_readback::overlaps(written, surface_readback::bounds(surface->addr, surface->bytes())))
+                    surface->lcd_bottom = false;
+        }
+        show_screen(which, &s->tex, flip, (h - start_row - source_rows) / h, (h - start_row) / h, (float)shown_w / in_w);
+    }
+    if (kMeasure && !spare && which == 0) note_top_picture(in_paddr, out_paddr, known_screen);
     last_transfer[spare ? 2 : which] = {s, in_paddr, out_paddr, in_dims, out_dims, flags, out_size};
     return true;
 }
 
 void gx2_cpu_will_read(u32 paddr, u32 size) {
-    for (const LastTransfer &t : last_transfer) {
-        if (!t.src || !(t.out_paddr < paddr + size && paddr < t.out_paddr + t.out_size)) continue;
-        t.src->gpu_newer = true;
-        write_back(*t.src);
-        const u8 *src = pptr(t.in_paddr);
+    for (LastTransfer &t : last_transfer) {
+        if (!t.src || !surface_readback::overlaps(surface_readback::bounds(t.out_paddr, t.out_size), surface_readback::bounds(paddr, size))) continue;
+        // This is the transfer's source picture, not necessarily the newest view of its old guest address.
+        if (t.in_paddr < t.src->addr) continue;
+        const u64 offset = (u64)t.in_paddr - t.src->addr;
+        const u64 source_bytes = (u64)(t.in_dims & 0xffff) * (t.out_dims >> 16) * pixel_bytes((t.flags >> 8) & 7);
+        if (offset + source_bytes > t.src->bytes()) continue;
+        std::unique_ptr<u8, decltype(&free)> snapshot((u8 *)malloc(t.src->bytes()), &free);
+        if (!snapshot || !read_back_pixels(*t.src, snapshot.get())) continue;
+        const u8 *src = snapshot.get() + offset;
         u8 *dst = pptr(t.out_paddr);
         if (src && dst) {
             memory_fills.forget(t.out_paddr, t.out_size);
             transfer_convert(src, dst, t.in_dims, t.out_dims, t.flags);
             DCFlushRange(dst, t.out_size);
+            t.src = nullptr;  // The whole copy is now in memory; replaying it would undo newer writes.
         }
     }
     metal_guest_read(paddr, size);
@@ -4214,14 +5105,257 @@ void gx2_finish_list() {
     for (Surface *s : read_targets) {
         s->in_list = false;
         if (s->was_sampled) continue;
-        write_back(*s);
+        write_back(*s, surface_readback::owned(*s, surfaces));
         mark_textures(s->addr, s->bytes(), true);  // other textures in that memory are whatever it holds now
     }
     read_targets.clear();
     GX2Flush();
+    if (!++vtx_list) vtx_invalidate(0, ~0u);
 }
 
 bool get_display_image_for(u32, u32, u32, const u32 **, int *, int *) { return false; }
+
+
+#ifdef RECOMP_RESUMABLE
+bool gx2_checkpoint(checkpoint::Image &im);
+static void release_state_surface(Surface &s) {
+    if (!s.shared_depth && s.image()) {
+        if (!s.mem1) free(s.image()); else if (GfxHeapFreeMEM1) GfxHeapFreeMEM1(s.image());
+    }
+}
+static void portable_surface_fields(checkpoint::Archive &a, Surface &s) {
+    a.fields(s.addr, s.w, s.h, s.fmt, s.depth, s.sx, s.sy, s.base_sx, s.base_sy,
+             s.dyn_level, s.dyn_f, s.sw, s.sh, s.tex_h, s.row0, s.gpu_newer, s.guest_newer,
+             s.written_since_flush, s.first_use, s.gpu_chain, s.copy, s.written, s.written_after,
+             s.drawn, s.last_use, s.linear, s.lcd_bottom, s.clear_pending, s.in_list, s.sampled, s.was_sampled);
+}
+struct PersistentTargets {
+    std::vector<std::unique_ptr<Surface>> owned;
+    std::vector<Surface *> pointers;
+    bool installed = false;
+    ~PersistentTargets() { for (auto &s : owned) release_state_surface(*s); }
+};
+static bool allocate_state_surface(Surface &s) {
+    // Fresh native resources: the file contains no GX2 object layouts/pointers.
+    GX2Surface &f = s.depth ? s.db.surface : s.cb.surface;
+    f = {}; f.dim = GX2_SURFACE_DIM_TEXTURE_2D; f.width = s.sw; f.height = s.sh;
+    f.depth = 1; f.mipLevels = 1; f.aa = GX2_AA_MODE1X; f.tileMode = GX2_TILE_MODE_DEFAULT;
+    if (s.depth) {
+        const bool sampled = s.fmt == 3 && g_game.program_id == 0x00040000001a4800ULL;
+        f.format = sampled ? GX2_SURFACE_FORMAT_FLOAT_X8_X24 : GX2_SURFACE_FORMAT_UNORM_R24_X8;
+        f.use = sampled ? (GX2SurfaceUse)(GX2_SURFACE_USE_DEPTH_BUFFER | GX2_SURFACE_USE_TEXTURE) : GX2_SURFACE_USE_DEPTH_BUFFER;
+        s.db.viewNumSlices = 1; s.db.depthClear = 1.0f;
+    } else {
+        f.format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
+        f.use = (GX2SurfaceUse)(GX2_SURFACE_USE_COLOR_BUFFER | GX2_SURFACE_USE_TEXTURE);
+        s.cb.viewNumSlices = 1;
+    }
+    GX2CalcSurfaceSizeAndAlignment(&f);
+    if (!f.imageSize || f.imageSize > 64u << 20) return false;
+    f.image = memalign(f.alignment, f.imageSize);
+    if (!f.image) return false;
+    for_gpu_writes(f.image, f.imageSize);
+    s.mem1 = s.shared_depth = false;
+    if (s.depth) GX2InitDepthBufferRegs(&s.db);
+    else {
+        GX2InitColorBufferRegs(&s.cb);
+        s.tex = {}; s.tex.surface = f; s.tex.viewNumMips = 1; s.tex.viewNumSlices = 1; s.tex.compMap = 0x00010203;
+        GX2InitTextureRegs(&s.tex);
+    }
+    return true;
+}
+static bool gx2_persist(checkpoint::Image &im) {
+    auto &a = *im.archive;
+    gx2_flush_cpu_batch(); GX2DrawDone();
+    u32 count = a.reading ? 0 : (u32)surfaces.size(); a.io(count);
+    if (count > 256) { a.fail("too many saved GPU surfaces"); return false; }
+    auto targets = std::make_shared<PersistentTargets>();
+    for (u32 i=0; a.ok && i<count; ++i) {
+        auto fresh = std::make_unique<Surface>();
+        Surface *p = a.reading ? fresh.get() : surfaces[i].get();
+        portable_surface_fields(a, *p);
+        if (!a.ok) return false;
+        if (!p->w || !p->h || p->w>4096 || p->h>4096 || !p->sw || !p->sh || p->sw>4096 || p->sh>4096 ||
+            p->tex_h < p->h || p->fmt>(p->depth ? 3u : 4u) || !std::isfinite(p->sx) || !std::isfinite(p->sy) || p->sx<=0 || p->sy<=0) {
+            a.fail("invalid saved GPU surface"); return false;
+        }
+        if (a.reading) {
+            if (!allocate_state_surface(*p)) { a.fail("cannot allocate saved GPU surface"); return false; }
+            targets->pointers.push_back(p); targets->owned.push_back(std::move(fresh));
+        }
+        GX2Surface linear = p->depth ? p->db.surface : p->cb.surface;
+        linear.tileMode = in_cemu ? GX2_TILE_MODE_LINEAR_SPECIAL : GX2_TILE_MODE_LINEAR_ALIGNED;
+        linear.image = linear.mipmaps = nullptr;
+        GX2CalcSurfaceSizeAndAlignment(&linear);
+        u32 size = linear.imageSize; a.io(size);
+        if (!a.ok || size != linear.imageSize || size>64u<<20) { a.fail("invalid saved GPU image size"); return false; }
+        if (!a.reading) {
+            linear.image = memalign(linear.alignment,size);
+            if (!linear.image) { a.fail("cannot stage saved GPU image"); return false; }
+            DCInvalidateRange(linear.image,size);
+            GX2CopySurface(p->depth ? &p->db.surface : &p->cb.surface,0,0,&linear,0,0);
+            restore_context(); draw_done(); DCInvalidateRange(linear.image,size);
+            a.raw(linear.image,size); free(linear.image); linear.image=nullptr;
+        } else {
+            auto pixels = im.copy_bytes(nullptr,size);
+            if (!pixels) return false;
+            a.raw(pixels->data,size);
+            if (!a.ok) return false;
+            auto metadata = std::make_shared<Surface>(*p);
+            auto upload = [p, linear, pixels, metadata] {
+                // Ownership fields describe the freshly allocated resource, not the old process.
+                const u32 pins = p->checkpoint_pins;
+                *p = *metadata; p->checkpoint_pins = pins;
+                GX2Surface from = linear;
+                from.image = memalign(from.alignment,from.imageSize);
+                if (!from.image) FATAL("no memory for restored GPU upload\n");
+                memcpy(from.image,pixels->data,from.imageSize); DCFlushRange(from.image,from.imageSize);
+                GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,from.image,from.imageSize);
+                GX2CopySurface(&from,0,0,p->depth ? &p->db.surface : &p->cb.surface,0,0);
+                restore_context(); draw_done(); free(from.image);
+            };
+            upload(); // Allocate/upload before any guest state is changed.
+            im.restore.push_back(upload);
+            ++p->checkpoint_pins;
+            auto pin = std::shared_ptr<Surface>(p,[targets](Surface *surface) { --surface->checkpoint_pins; });
+            im.validate.push_back([pin, p, targets, metadata] {
+                if (!targets->installed) return true;
+                return std::any_of(surfaces.begin(),surfaces.end(),[p,metadata](const auto &s){
+                    return s.get()==p && s->checkpoint_identity==metadata->checkpoint_identity &&
+                           s->image()==metadata->image() && s->image_size()==metadata->image_size();
+                });
+            });
+        }
+    }
+    auto index = [&](Surface *p) {
+        if (!p) return 0u;
+        for (u32 i=0;i<count;++i) if ((a.reading ? targets->pointers[i] : surfaces[i].get())==p) return i+1;
+        a.fail("saved target reference is not in the surface table"); return 0u;
+    };
+    u32 color = a.reading ? 0 : index(cur_color), depth = a.reading ? 0 : index(cur_depth), owner = a.reading ? 0 : index(depth_owner);
+    a.fields(color,depth,owner);
+    std::vector<u32> reads;
+    if (!a.reading) for (auto *p : read_targets) reads.push_back(index(p));
+    a.io(reads);
+    std::array<LastTransfer,3> transfers{};
+    u32 transfer_indices[3]{};
+    for (u32 i=0;i<3;++i) {
+        if (!a.reading) { transfers[i]=last_transfer[i]; transfer_indices[i]=index(transfers[i].src); }
+        auto &t=transfers[i];
+        a.fields(transfer_indices[i],t.in_paddr,t.out_paddr,t.in_dims,t.out_dims,t.flags,t.out_size);
+    }
+    if (color>count || depth>count || owner>count || reads.size()>256) a.fail("invalid GPU target reference");
+    for (auto i:reads) if (i>count) a.fail("invalid GPU read-target reference");
+    for (auto i:transfer_indices) if (i>count) a.fail("invalid GPU transfer reference");
+    im.fields(gpu_writes,use_counter,memory_write_seq);
+    im.memory(memory_writes,sizeof memory_writes); // numeric physical addresses/lengths only
+    if (a.reading && a.ok) {
+        im.restore.push_back([targets,color,depth,owner,reads,transfers,indices=std::array<u32,3>{transfer_indices[0],transfer_indices[1],transfer_indices[2]}] {
+            std::set<Surface *> keep(targets->pointers.begin(),targets->pointers.end());
+            for (auto it=surfaces.begin();it!=surfaces.end();) {
+                if (keep.count(it->get())) {++it;continue;}
+                release_state_surface(**it); it=surfaces.erase(it);
+            }
+            if (!targets->installed) {
+                for (auto &s:targets->owned) surfaces.push_back(std::move(s));
+                targets->owned.clear(); targets->installed=true;
+            }
+            auto target=[&](u32 i)->Surface* {return i ? targets->pointers[i-1] : nullptr;};
+            cur_color=target(color); cur_depth=target(depth); depth_owner=target(owner);
+            read_targets.clear();for(auto i:reads) read_targets.push_back(target(i));
+            for(u32 i=0;i<3;++i){last_transfer[i]=transfers[i];last_transfer[i].src=target(indices[i]);}
+            memory_fills.standing.clear();memory_fills.notice_due=false; // derived acceleration cache
+            vtx_invalidate(0,~0u);
+            mark_textures(mem::FCRAM_PADDR,mem::LINEAR_SIZE,true);mark_textures(mem::VRAM_PADDR,mem::VRAM_SIZE,true);
+            state_sent_valid=false;state_lost=true;
+        });
+    }
+    if (!a.ok) return false;
+    if (!a.reading) {
+        auto *stream=im.archive;im.archive=nullptr;
+        const bool result=gx2_checkpoint(im);im.archive=stream;
+        return result;
+    }
+    return im.ok;
+}
+
+bool gx2_checkpoint(checkpoint::Image &im) {
+    if (im.archive) return gx2_persist(im);
+    gx2_flush_cpu_batch();
+    GX2DrawDone();
+    std::set<Surface *> saved_targets;
+    for (auto &surface : surfaces) {
+        Surface *p = surface.get();
+        saved_targets.insert(p);
+        const void *image = p->image();
+        const u32 bytes = p->image_size();
+        const u64 identity = p->checkpoint_identity;
+        auto pin = checkpoint_pin(p);
+        im.validate.push_back([pin, p, image, bytes, identity] {
+            for (auto &s : surfaces) if (s.get() == p) {
+                const bool valid = s->checkpoint_identity == identity && s->image() == image && s->image_size() == bytes;
+                if (!valid) LOG("[state] validation failed: GPU surface %08x changed identity/image/size\n", (u32)p);
+                return valid;
+            }
+            LOG("[state] validation failed: saved GPU surface %08x was retired\n", (u32)p);
+            return false;
+        });
+        // Surface has no owning destructor; native image ownership stays with
+        // the renderer. Validate its lifetime before any restore writes.
+        auto metadata = std::make_shared<Surface>(*p);
+        im.restore.push_back([p, metadata] { *p = *metadata; });
+        if (image && bytes) {
+            // Cemu keeps rendered pixels in host GPU textures. Reading its
+            // emulated tiled allocation directly can return stale CPU bytes.
+            // An explicit linear staging copy works on Cemu and hardware.
+            GX2Surface staging = p->depth ? p->db.surface : p->cb.surface;
+            staging.tileMode = in_cemu ? GX2_TILE_MODE_LINEAR_SPECIAL : GX2_TILE_MODE_LINEAR_ALIGNED;
+            staging.image = nullptr;
+            staging.mipmaps = nullptr;
+            GX2CalcSurfaceSizeAndAlignment(&staging);
+            staging.image = memalign(staging.alignment, staging.imageSize);
+            if (!staging.image) return false;
+            DCInvalidateRange(staging.image, staging.imageSize);
+            GX2CopySurface(p->depth ? &p->db.surface : &p->cb.surface, 0, 0, &staging, 0, 0);
+            restore_context(); draw_done();
+            DCInvalidateRange(staging.image, staging.imageSize);
+            auto pixels = im.copy_bytes(staging.image, staging.imageSize);
+            free(staging.image); staging.image = nullptr;
+            if (!pixels) return false;
+            im.restore.push_back([p, staging, pixels] {
+                GX2Surface upload = staging;
+                upload.image = memalign(upload.alignment, upload.imageSize);
+                if (!upload.image) FATAL("no memory for checkpoint GPU upload\n");
+                memcpy(upload.image, pixels->data, upload.imageSize);
+                DCFlushRange(upload.image, upload.imageSize);
+                GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, upload.image, upload.imageSize);
+                GX2CopySurface(&upload, 0, 0, p->depth ? &p->db.surface : &p->cb.surface, 0, 0);
+                restore_context(); draw_done();
+                free(upload.image);
+            });
+        }
+    }
+    im.take(cur_color); im.take(cur_depth); im.take(depth_owner); im.take(read_targets);
+    im.take(gpu_writes); im.take(use_counter); im.take(memory_fills);
+    im.memory(last_transfer, sizeof last_transfer);
+    im.memory(memory_writes, sizeof memory_writes); im.take(memory_write_seq);
+    im.restore.push_back([saved_targets] {
+        for (auto it = surfaces.begin(); it != surfaces.end();) {
+            if (saved_targets.count(it->get())) { ++it; continue; }
+            Surface &s = **it;
+            if (!s.shared_depth && s.image()) {
+                if (!s.mem1) free(s.image()); else if (GfxHeapFreeMEM1) GfxHeapFreeMEM1(s.image());
+            }
+            it = surfaces.erase(it);
+        }
+        vtx_invalidate(0, ~0u);
+        mark_textures(mem::FCRAM_PADDR, mem::LINEAR_SIZE, true);
+        mark_textures(mem::VRAM_PADDR, mem::VRAM_SIZE, true);
+        state_sent_valid = false;
+    });
+    return true;
+}
+#endif
 
 }  // namespace gpu
 
@@ -4319,32 +5453,37 @@ static void relieve_mem1() {
         // only screens' targets have fast memory; none means its memory is being made (gfx_reacquire), so it goes where that puts it
         if (!s->depth || !s->mem1 || s->shared_depth || !f.image) continue;
         GfxHeapFreeMEM1(f.image);
-        if (share_depth_block(f)) s->shared_depth = s->clear_pending = true;
-        else f.image = alloc_surface_mem(f.imageSize, f.alignment, s->mem1, false);
+        GX2Surface storage = depth_storage_layout(*s);
+        s->shared_depth = share_depth_block(storage);
+        f.image = s->shared_depth ? storage.image : alloc_surface_mem(storage.imageSize, storage.alignment, s->mem1, false);
+        s->clear_pending = true;
         if (cur_depth == s.get()) GX2SetDepthBuffer(&s->db);
     }
 }
 
 void gfx_thread_init() {
+    OSReport("[3dii-u startup] initializing GX2\n");
     int_floats.fill();
     WHBGfxInit();
     free_whb_depth();
     ctx = (GX2ContextState *)memalign(GX2_CONTEXT_STATE_ALIGNMENT, sizeof(GX2ContextState));
     GX2SetupContextStateEx(ctx, TRUE);
     GX2SetContextState(ctx);
-    set_ub_shader_mode();
-    GX2SetRasterizerClipControlEx(TRUE, TRUE, TRUE);
+    shader_mode();
     GX2SetSwapInterval(1);
     ring = (u8 *)memalign(0x1000, RING_SIZE);
     if (!ring) FATAL("out of memory for the GPU ring\n");
     junk(ring, RING_SIZE, 4);
     ring_off = 0;
+    ring_constant = nullptr;
     ring_end = RING_SIZE / 3;
     tv_cb = WHBGfxGetTVColourBuffer();
     drc_cb = WHBGfxGetDRCColourBuffer();
     tv_720 = tv_to_720();
     tv_buffer_to_mem2();
+    OSReport("[3dii-u startup] loading shader tables\n");
     load_shader_tables();
+    OSReport("[3dii-u startup] shader tables loaded\n");
     load_pad_bezel();
     shader_compile_init();  // what the set lacks, the console compiles as it goes
     vs_ubo_loc = vs_passthrough->uniformBlockCount ? vs_passthrough->uniformBlocks[0].offset : 0;
@@ -4354,6 +5493,7 @@ void gfx_thread_init() {
     for (u32 i = 0; i < ps_blit->uniformBlockCount; i++) LOG("[gx2] ps block %s at %u size %u\n", ps_blit->uniformBlocks[i].name, ps_blit->uniformBlocks[i].offset, ps_blit->uniformBlocks[i].size);
     for (u32 i = 0; i < ps_blit->samplerVarCount; i++) LOG("[gx2] ps sampler %s at %u\n", ps_blit->samplerVars[i].name, ps_blit->samplerVars[i].location);
     make_font();
+    make_shapes();
     GX2InitSampler(&blit_sampler, GX2_TEX_CLAMP_MODE_CLAMP, GX2_TEX_XY_FILTER_MODE_LINEAR);
     GX2InitSampler(&lut_sampler, GX2_TEX_CLAMP_MODE_CLAMP, GX2_TEX_XY_FILTER_MODE_POINT);
     {
@@ -4380,6 +5520,10 @@ void gfx_thread_init() {
     GX2ClearColor(drc_cb, 0, 0, 0, 1);
     restore_context();
     wiiu::fs_begin(0xC006);
+    draw_trace_enabled = wiiu::debug_flag("drawtrace");
+    if (draw_trace_enabled)
+        OSReport("[3dii-u draw] enabled: one frame per %u presents, up to %u distinct states\n",
+                 DRAW_TRACE_INTERVAL, DRAW_TRACE_CAPACITY);
     if (wiiu::debug_flag("dump")) dump_enabled = true;
     if (wiiu::debug_flag("cpuvs")) gxt_cpu_vs = true;
     if (wiiu::debug_flag("cputex")) gxt_cpu_tex = true;
@@ -4390,13 +5534,11 @@ void gfx_thread_init() {
     // (NSMB2's world map lost its ground, 2026-11-11): there the CPU makes them. The console's GPU fetches them itself.
     in_cemu = wiiu::debug_flag("cemu");
     if (in_cemu) gxt_cpu_attr |= 1;
+    screen_smooth.store(g_settings.smooth, std::memory_order_relaxed);
     tv_layout = std::clamp(g_settings.tv_layout, 0, screens::kTvLayouts - 1);
     pad_layout = std::clamp(g_settings.pad_layout, 0, screens::kPadLayouts - 1);
-    stretch_fill = g_settings.stretch_fill;
-    top_rows = start_resolution = g_settings.resolution == 480 ? 480 : 720;  // "top1080" below can still change top_rows
+    top_rows = start_resolution = g_settings.resolution == 240 || g_settings.resolution == 440 || g_settings.resolution == 480 ? g_settings.resolution : 720;  // "top1080" below can still change top_rows
     if (wiiu::debug_flag("dynres")) dyn_test = true;
-    if (wiiu::debug_flag("nocap")) cap_fps = 0;
-    if (cap_fps) LOG("[gx2] this game is held to %u frames a second\n", cap_fps);
     if (wiiu::debug_flag("uberall")) uber_all = true;
     if (wiiu::debug_flag("glslforce")) glsl_force = true;
     if (wiiu::debug_flag("noglslvs")) glsl_vs = false;
@@ -4412,6 +5554,21 @@ void gfx_thread_init() {
         top_rows = 1080;
         LOG("[gx2] top screen drawn at 1800x1080\n");
     }
+    // Pokémon X's measured scene spends more time validating and replacing
+    // cache entries than staging fresh vertex copies. Keep the live A/B switch.
+    if (g_game.program_id == 0x0004000000055D00ULL) {
+        use_vtx_cache = false;
+        LOG("[gx2] Pokémon X: vertex cache bypass enabled\n");
+    }
+    if (has_darkmoon_profile()) {
+        light_guard_experiment.store(true, std::memory_order_relaxed);
+        copy_rect_experiment.store(true, std::memory_order_relaxed);
+        apply_darkmoon_profile();
+        LOG("[gx2] Dark Moon render mode %d: limit %u, selected scale %.2f\n",
+            std::clamp(g_settings.wiiu_render_mode, 0, 2), cap_fps, dyn_low);
+    }
+    if (wiiu::debug_flag("nocap")) cap_fps = 0;
+    if (cap_fps) LOG("[gx2] this game is held to %u frames a second\n", cap_fps);
     if (wiiu::debug_flag("stalecheck")) stale_check = true;
     if (FILE *f = fopen((wiiu::data_dir() + "/gxtrace").c_str(), "rb")) {
         if (fscanf(f, "%u %u", &gxt_from, &gxt_left) != 2) gxt_left = 0;
@@ -4423,6 +5580,43 @@ void gfx_thread_init() {
 }
 
 bool gfx_ready() { return gfx_is_ready; }
+
+void gfx_report_draw_trace() {
+    static DrawTraceFrame frame;  // card thread only; keep capture payload off its stack
+    {
+        std::lock_guard lock(draw_trace_mutex);
+        if (!draw_trace_ready.count)
+            return;
+        frame = draw_trace_ready;
+        draw_trace_ready.count = 0;
+    }
+    OSReport("[3dii-u draw] frame=%llu states=%u omitted_draws=%u\n",
+             (unsigned long long)frame.frame, frame.count, frame.overflow);
+    for (u32 i = 0; i < frame.count; ++i) {
+        const auto &d = frame.draws[i];
+        if (frame.key_words[i]) {
+            static constexpr char hex[] = "0123456789abcdef";
+            char encoded[FS_KEY_WORDS * 8 + 1];
+            const auto *bytes = reinterpret_cast<const u8 *>(frame.keys[i].data());
+            const u32 size = frame.key_words[i] * sizeof(u32);
+            for (u32 j = 0; j < size; ++j) {
+                encoded[2 * j] = hex[bytes[j] >> 4];
+                encoded[2 * j + 1] = hex[bytes[j] & 15];
+            }
+            encoded[2 * size] = 0;
+            LOG("[material-key] %016llx %s\n", (unsigned long long)d.fs, encoded);
+        }
+        OSReport("[3dii-u draw] %u vs=%016llx fs=%016llx ps=%08x rt=%08x/%08x %ux%u depth=%08x/%08x flags=%06x blend=%06x mask=%08x\n",
+                 i, (unsigned long long)d.vs, (unsigned long long)d.fs, d.shader,
+                 d.color, d.depth, d.width, d.height, d.depth_scale, d.depth_offset,
+                 d.flags, d.blend, d.color_mask);
+        OSReport("[3dii-u draw] %u viewport=%.1f,%.1f,%.1f,%.1f tex0=%08x/%ux%u/%u tex1=%08x/%ux%u/%u tex2=%08x/%ux%u/%u\n",
+                 i, d.viewport[0], d.viewport[1], d.viewport[2], d.viewport[3],
+                 d.textures[0], d.textures[1], d.textures[2], d.textures[3],
+                 d.textures[4], d.textures[5], d.textures[6], d.textures[7],
+                 d.textures[8], d.textures[9], d.textures[10], d.textures[11]);
+    }
+}
 
 void gfx_take_misses(std::vector<u8> &out) {
     std::lock_guard<std::mutex> lk(miss_m);
@@ -4443,20 +5637,35 @@ void gfx_vblank() { vblank_pending = true; }
 // ---- options menu state; the input thread changes it, the GPU thread draws it
 // A game that's held to a frame rate (cap_game) has a line to let it run free, between the volume and quitting: its cutscenes are timed for
 // that rate, the rest of it may look better without (the user, 2026-11-14)
-static int menu_items() { return cap_game ? 11 : 10; }
+static bool menu_can_restart;
+static overlay::Rows menu_rows() {
+    return overlay::Rows(cap_game,
+#ifdef RECOMP_RESUMABLE
+        true,
+#else
+        false,
+#endif
+#ifdef RECOMP_CLASSIC_MENU
+        false,
+#else
+        true,
+#endif
+        menu_can_restart);
+}
 static volatile bool menu_is_open;
 static volatile int menu_item, menu_speed = 100, menu_volume = 100;
+static std::atomic<int> debug_menu_request{-1}, debug_speed_request{0};
 static volatile bool menu_quit;
 
 // The game's language from its next start, as cfg.cpp will pick it (services/languages.h). settings.ini keeps a choice; the card thread
 // writes it (frontend_wiiu.cpp), as this one, the input thread, would wait out any save being written.
-static int menu_language() { return kernel::pick_language(kernel::cfg_languages(), g_settings.language, kernel::g_system_language); }
+static int menu_language() { return kernel::cfg_menu_language(g_settings.language); }
 static void next_language(int dir) {
     const u32 offered = kernel::cfg_languages();
     int l = menu_language();
     do l = (l + dir + 12) % 12;
     while (!(offered >> l & 1));
-    const int keep = l == kernel::pick_language(offered, -1, kernel::g_system_language) ? -1 : l;  // the console's own: following it again
+    const int keep = l == kernel::cfg_menu_language(-1) ? -1 : l;
     if (keep == g_settings.language) return;
     g_settings.language = keep;
     wiiu::settings_due = true;
@@ -4468,13 +5677,16 @@ static void next_tv_layout(int dir) {
     wiiu::settings_due = true;
 }
 static void next_pad_layout(int dir) {
-    pad_layout = g_settings.pad_layout = (pad_layout + dir + screens::kPadLayouts) % screens::kPadLayouts;
+    pad_layout = g_settings.pad_layout = screens::next_pad_layout(pad_layout, dir);
     wiiu::settings_due = true;
 }
 
 // the rows the top screen is drawn at (top_rows), from the next start: the targets already made keep their size
-static void next_resolution() {
-    g_settings.resolution = g_settings.resolution == 480 ? 720 : 480;
+static void next_resolution(int dir) {
+    const int choices[] = {240, 440, 480, 720};
+    const int *it = std::find(choices, choices + 4, g_settings.resolution);
+    const int index = it == choices + 4 ? 3 : it - choices;
+    g_settings.resolution = choices[(index + (dir > 0 ? 1 : 3)) % 4];
     wiiu::settings_due = true;
 }
 
@@ -4484,17 +5696,217 @@ void menu_disable() { menu_allowed = false; }
 int game_speed() { return menu_speed; }
 bool menu_wants_quit() { return menu_quit; }
 void menu_quit_now() { menu_quit = true; }
+void menu_enable_restart() { menu_can_restart = true; }
+static bool menu_restart;
+bool menu_wants_restart() { return menu_restart; }
 
-void menu_input(u32 pressed) {
+#ifndef RECOMP_CLASSIC_MENU
+static std::atomic<int> menu_confirm{-1};
+static volatile int menu_tab = 0;  // 0=Game, 1=Display, 2=System, 3=Network
+static volatile bool ctrl_menu_is_open = false;
+static volatile int ctrl_menu_sel = 0;
+
+enum MenuActionId {
+    MA_BACK = 0, MA_SAVE_STATE, MA_LOAD_STATE, MA_SPEED, MA_RESTART, MA_QUIT,
+    MA_TV, MA_PAD, MA_RES, MA_FILTER, MA_FPS, MA_CAP,
+    MA_VOL, MA_LANG, MA_BACKUP, MA_RESTORE,
+    MA_NETWORK
+};
+
+static int menu_tab_items(int tab, int *out_ids) {
+    int n = 0;
+    if (tab == 0) {
+        out_ids[n++] = MA_BACK;
+#ifdef RECOMP_RESUMABLE
+        out_ids[n++] = MA_SAVE_STATE;
+        out_ids[n++] = MA_LOAD_STATE;
+#endif
+        out_ids[n++] = MA_SPEED;
+        if (menu_can_restart) out_ids[n++] = MA_RESTART;
+        out_ids[n++] = MA_QUIT;
+    } else if (tab == 1) {
+        out_ids[n++] = MA_TV;
+        out_ids[n++] = MA_PAD;
+        out_ids[n++] = MA_RES;
+        out_ids[n++] = MA_FILTER;
+        out_ids[n++] = MA_FPS;
+        if (cap_game) out_ids[n++] = MA_CAP;
+    } else if (tab == 2) {
+        out_ids[n++] = MA_VOL;
+        out_ids[n++] = MA_LANG;
+        out_ids[n++] = MA_BACKUP;
+        out_ids[n++] = MA_RESTORE;
+    } else {
+        out_ids[n++] = MA_NETWORK;
+    }
+    return n;
+}
+
+static bool menu_action_adjustable(int aid) {
+    return aid == MA_SPEED || aid == MA_TV || aid == MA_PAD || aid == MA_RES ||
+           aid == MA_FILTER || aid == MA_FPS || aid == MA_CAP || aid == MA_VOL || aid == MA_LANG;
+}
+
+bool ctrl_menu_open() { return ctrl_menu_is_open; }
+
+void ctrl_menu_input(u32 pressed, bool toggle) {
+    if (!ctrl_menu_is_open) {
+        if (menu_allowed && toggle && !menu_is_open) {
+            ctrl_menu_sel = mod_ui::active_ctrl.load(std::memory_order_relaxed);
+            ctrl_menu_is_open = true;
+            audio::menu_click();
+        }
+        return;
+    }
+    if (toggle || (pressed & VPAD_BUTTON_B)) {
+        ctrl_menu_is_open = false;
+        audio::menu_click();
+        return;
+    }
+    constexpr int count = (int)mod_ui::CtrlMode::Count;
+    if (pressed & VPAD_BUTTON_UP) {
+        ctrl_menu_sel = (ctrl_menu_sel + count - 1) % count;
+        audio::menu_click();
+    }
+    if (pressed & VPAD_BUTTON_DOWN) {
+        ctrl_menu_sel = (ctrl_menu_sel + 1) % count;
+        audio::menu_click();
+    }
+    if (pressed & VPAD_BUTTON_A) {
+        mod_ui::active_ctrl.store(ctrl_menu_sel, std::memory_order_relaxed);
+        ctrl_menu_is_open = false;
+        audio::menu_click();
+    }
+}
+
+void ctrl_menu_touch(int x, int y) {
+    if (!ctrl_menu_is_open) return;
+    const int cx0 = 152, cy0 = 54, cx1 = 702;
+    if (x < cx0 + 18 || x > cx1 - 18) return;
+    for (int i = 0; i < (int)mod_ui::CtrlMode::Count; i++) {
+        const int y0 = cy0 + 72 + i * 52;
+        if (y >= y0 && y <= y0 + 44) {
+            if (ctrl_menu_sel != i) {
+                ctrl_menu_sel = i;
+                audio::menu_click();
+            } else {
+                mod_ui::active_ctrl.store(i, std::memory_order_relaxed);
+                ctrl_menu_is_open = false;
+                audio::menu_click();
+            }
+            return;
+        }
+    }
+}
+#else
+bool ctrl_menu_open() { return false; }
+void ctrl_menu_input(u32, bool) {}
+void ctrl_menu_touch(int, int) {}
+#endif
+
+void menu_input(u32 pressed, bool toggle) {
+#ifndef RECOMP_CLASSIC_MENU
+    if (save_backup::requests.view().busy) return;
+    if (toggle || (pressed & (VPAD_BUTTON_UP | VPAD_BUTTON_DOWN | VPAD_BUTTON_LEFT | VPAD_BUTTON_RIGHT | VPAD_BUTTON_L | VPAD_BUTTON_R)))
+        menu_confirm = -1;
+    if (menu_is_open && (pressed & VPAD_BUTTON_B) && menu_confirm.exchange(-1) >= 0) {
+        return;
+    }
     if (!menu_is_open) {
-        if (menu_allowed && (pressed & VPAD_BUTTON_STICK_L)) {
+        if (menu_allowed && toggle && !ctrl_menu_is_open) {
+            menu_item = 0;
+            menu_is_open = true;
+            audio::menu_click();
+        }
+        return;
+    }
+    if (network_menu::active()) {
+        if (toggle && !network_keyboard::active()) { network_menu::close(); return; }
+        network_menu::buttons(pressed);
+        return;
+    }
+    if (toggle || (pressed & VPAD_BUTTON_B)) {
+        menu_is_open = false;
+        audio::menu_click();
+        return;
+    }
+    if (pressed & VPAD_BUTTON_L) {
+        menu_tab = (menu_tab + 3) % 4;
+        menu_item = 0;
+        audio::menu_click();
+        return;
+    }
+    if (pressed & VPAD_BUTTON_R) {
+        menu_tab = (menu_tab + 1) % 4;
+        menu_item = 0;
+        audio::menu_click();
+        return;
+    }
+    int ids[8];
+    const int count = menu_tab_items(menu_tab, ids);
+    if (menu_item >= count) menu_item = 0;
+    if (pressed & (VPAD_BUTTON_UP | VPAD_BUTTON_DOWN | VPAD_BUTTON_LEFT | VPAD_BUTTON_RIGHT | VPAD_BUTTON_A)) audio::menu_click();
+    if (pressed & VPAD_BUTTON_UP) menu_item = (menu_item + count - 1) % count;
+    if (pressed & VPAD_BUTTON_DOWN) menu_item = (menu_item + 1) % count;
+    const int aid = ids[menu_item];
+    const int dir = (pressed & VPAD_BUTTON_RIGHT) ? 1 : (pressed & VPAD_BUTTON_LEFT) ? -1 : 0;
+    if (aid == MA_SPEED && dir) {
+        menu_speed = dir > 0 ? (menu_speed >= 400 ? 400 : menu_speed * 2) : (menu_speed <= 100 ? 100 : menu_speed / 2);
+        kernel::set_clock_speed(menu_speed);
+    } else if (aid == MA_VOL && dir) {
+        menu_volume = std::clamp(menu_volume + dir * 10, 0, 100);
+        audio::set_volume(menu_volume / 100.0f);
+    } else if (aid == MA_LANG && dir) next_language(dir);
+    else if (aid == MA_TV && dir) next_tv_layout(dir);
+    else if (aid == MA_PAD && dir) next_pad_layout(dir);
+    else if (aid == MA_RES && dir) next_resolution(dir);
+    else if (aid == MA_FPS && (dir || (pressed & VPAD_BUTTON_A))) {
+        g_settings.show_fps = !g_settings.show_fps;
+        wiiu::settings_due = true;
+    } else if (aid == MA_CAP && (dir || (pressed & VPAD_BUTTON_A))) {
+        if (has_darkmoon_profile()) {
+            g_settings.wiiu_render_mode = (std::clamp(g_settings.wiiu_render_mode, 0, 2) + (dir < 0 ? 2 : 1)) % 3;
+            apply_darkmoon_profile();
+            wiiu::settings_due = true;
+        } else cap_fps = cap_fps ? 0 : cap_game;
+    } else if (aid == MA_FILTER && (dir || (pressed & VPAD_BUTTON_A))) {
+        g_settings.smooth = !g_settings.smooth;
+        screen_smooth.store(g_settings.smooth, std::memory_order_relaxed);
+        wiiu::settings_due = true;
+    } else if (pressed & VPAD_BUTTON_A) {
+        if (aid == MA_BACK) menu_is_open = false;
+        else if (aid == MA_NETWORK) { network_menu::open(); return; }
+#ifdef RECOMP_RESUMABLE
+        else if (aid == MA_SAVE_STATE || aid == MA_LOAD_STATE) {
+            checkpoint::request(aid == MA_SAVE_STATE ? 4 : 2);
+            menu_is_open = false;
+        }
+#endif
+        else if (aid == MA_BACKUP) save_backup::requests.request(save_backup::Action::Export);
+        else if (aid == MA_RESTORE || aid == MA_RESTART) {
+            if (menu_confirm == aid) {
+                if (aid == MA_RESTORE) save_backup::requests.request(save_backup::Action::StageRestore);
+                else menu_restart = true;
+                menu_confirm = -1;
+            } else menu_confirm = aid;
+        } else if (aid == MA_QUIT) menu_quit = true;
+    }
+#else
+    if (!menu_is_open) {
+        if (menu_allowed && toggle) {
             menu_item = 0;
             menu_is_open = true;
         }
         return;
     }
-    if (pressed & (VPAD_BUTTON_STICK_L | VPAD_BUTTON_B)) menu_is_open = false;
-    const int count = menu_items();
+    if (network_menu::active()) {
+        if(toggle && !network_keyboard::active()) {network_menu::close();return;}
+        network_menu::buttons(pressed);return;
+    }
+    if (toggle || (pressed & VPAD_BUTTON_B)) { menu_is_open = false; return; }
+    const auto rows = menu_rows();
+    const int count = rows.count();
+    if(menu_item==rows.network && (pressed&VPAD_BUTTON_A)) {network_menu::open();return;}
     if (pressed & VPAD_BUTTON_UP) menu_item = (menu_item + count - 1) % count;
     if (pressed & VPAD_BUTTON_DOWN) menu_item = (menu_item + 1) % count;
     const int dir = (pressed & VPAD_BUTTON_RIGHT) ? 1 : (pressed & VPAD_BUTTON_LEFT) ? -1 : 0;
@@ -4509,24 +5921,79 @@ void menu_input(u32 pressed) {
     if (menu_item == 3 && dir) next_language(dir);
     if (menu_item == 4 && dir) next_tv_layout(dir);
     if (menu_item == 5 && dir) next_pad_layout(dir);
-    if (menu_item == 6 && (dir || (pressed & VPAD_BUTTON_A))) {  // Original aspect (bars/bezel) vs 16:9 fullscreen fill
-        stretch_fill = g_settings.stretch_fill = !stretch_fill;
-        wiiu::settings_due = true;
-    }
-    if (menu_item == 7 && dir) next_resolution();
-    if (menu_item == 8 && (dir || (pressed & VPAD_BUTTON_A))) {  // the frame rate counter (draw_fps), kept in settings.ini
+    if (menu_item == 6 && dir) next_resolution(dir);
+    if (menu_item == 7 && (dir || (pressed & VPAD_BUTTON_A))) {
         g_settings.show_fps = !g_settings.show_fps;
         wiiu::settings_due = true;
     }
-    if (count == 11 && menu_item == 9 && (dir || (pressed & VPAD_BUTTON_A))) cap_fps = cap_fps ? 0 : cap_game;
+    if (cap_game && menu_item == 8 && (dir || (pressed & VPAD_BUTTON_A))) {
+        if (has_darkmoon_profile()) {
+            g_settings.wiiu_render_mode = (std::clamp(g_settings.wiiu_render_mode, 0, 2) + (dir < 0 ? 2 : 1)) % 3;
+            apply_darkmoon_profile();
+            wiiu::settings_due = true;
+        } else cap_fps = cap_fps ? 0 : cap_game;
+    }
+#ifdef RECOMP_RESUMABLE
+    if (pressed & VPAD_BUTTON_A) {
+        const int save_item = rows.states;
+        if (menu_item == save_item || menu_item == save_item + 1) {
+            checkpoint::request(menu_item == save_item ? 4 : 2);
+            menu_is_open = false;
+        }
+    }
+#endif
     if (pressed & VPAD_BUTTON_A) {
         if (menu_item == 0) menu_is_open = false;
-        if (menu_item == count - 1) menu_quit = true;
+        if (menu_item == rows.quit) menu_quit = true;
     }
+#endif
 }
 
-// The options menu on one picture: laid out in the GamePad's 854x480 and scaled to the buffer, the TV's being 16:9 too. It goes on both: on
-// the GamePad alone, a player looking at the TV saw nothing (the user, 2026-11-15).
+void menu_touch(int x, int y) {
+#ifndef RECOMP_CLASSIC_MENU
+    if (save_backup::requests.view().busy) return;
+    // Check top 4 tabs (y: 72..110)
+    if (y >= 70 && y <= 112) {
+        const float tw = 184.0f, tx0 = (854.0f - (tw * 4 + 36.0f)) / 2.0f;
+        for (int t = 0; t < 4; t++) {
+            const float tx = tx0 + t * (tw + 12.0f);
+            if (x >= tx && x <= tx + tw) {
+                if (menu_tab != t) {
+                    menu_tab = t;
+                    menu_item = 0;
+                    menu_confirm = -1;
+                    audio::menu_click();
+                }
+                return;
+            }
+        }
+    }
+    // Check rows inside card (x: 46..808)
+    if (x < 46 || x > 808) return;
+    int ids[8];
+    const int count = menu_tab_items(menu_tab, ids);
+    const float rh = count <= 5 ? 44.0f : 38.0f;
+    const float gap = count <= 5 ? 8.0f : 6.0f;
+    const float y_start = 138.0f;
+    for (int i = 0; i < count; i++) {
+        const float y0 = y_start + i * (rh + gap);
+        if (y >= y0 && y <= y0 + rh) {
+            if (i != menu_item) {
+                menu_item = i;
+                menu_confirm = -1;
+                audio::menu_click();
+            } else {
+                const bool adj = menu_action_adjustable(ids[i]);
+                menu_input(adj ? (x < 427 ? VPAD_BUTTON_LEFT : VPAD_BUTTON_RIGHT) : VPAD_BUTTON_A, false);
+            }
+            return;
+        }
+    }
+#endif
+}
+
+#ifdef RECOMP_CLASSIC_MENU
+// Keep the original left-stick options overlay, including checkpoint controls.
 static void draw_menu_on(GX2ColorBuffer *cb) {
     const u32 w = 854, h = 480;
     GX2SetColorBuffer(cb, GX2_RENDER_TARGET_0);
@@ -4540,211 +6007,1269 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     draw_rect(w, h, 127, 60, 727, 470, 0, 0, 1, 1);
     set_blit_colors(0, 0, 0, 0.42f, 0.27f, 0.08f);
     draw_rect(w, h, 127, 60, 727, 104, 0, 0, 1, 1);
-    const int count = menu_items();
-    const float rowh = count == 11 ? 30 : 33, top = count == 11 ? 110 : 112;
+    const int count = menu_rows().count();
+    const float rowh = count > 12 ? 24 : count > 10 ? 27 : count == 10 ? 33 : 36, top = 114;  // a tenth line (the frame limit): closer together, in the same box
     set_blit_colors(0, 0, 0, 1.0f, 0.45f, 0.0f);
-    draw_rect(w, h, 145, top + menu_item * rowh - 2, 709, top + menu_item * rowh + (count == 11 ? 29 : 31), 0, 0, 1, 1);
+    draw_rect(w, h, 145, top + menu_item * rowh - 4, 709, top + menu_item * rowh + (count > 10 ? 27 : count == 10 ? 32 : 38), 0, 0, 1, 1);
     GX2SetPixelTexture(&font_tex, 0);
     GX2SetPixelSampler(&lut_sampler, 0);
     GX2SetColorControl(GX2_LOGIC_OP_COPY, 1, FALSE, TRUE);
     GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD, FALSE, GX2_BLEND_MODE_ONE, GX2_BLEND_MODE_ZERO, GX2_BLEND_COMBINE_MODE_ADD);
-    const bool es = menu_language() == 5 || (g_settings.language < 0 && kernel::g_system_language == 5);
     set_blit_colors(1, 1, 1, 0, 0, 0);
-    draw_text(w, h, es ? "OPCIONES" : "OPTIONS", 165, 68, 4);
+    draw_text(w, h, "OPTIONS", 165, 68, 4);
     set_blit_colors(0.2f, 0.1f, 0.0f, 0, 0, 0);
-    static const char *const k_languages_en[12] = {"JAPANESE", "ENGLISH", "FRENCH",  "GERMAN",     "ITALIAN", "SPANISH",
-                                                   "CHINESE",  "KOREAN",  "DUTCH",   "PORTUGUESE", "RUSSIAN", "CHINESE (TW)"};
-    static const char *const k_languages_es[12] = {"JAPONES",  "INGLES",  "FRANCES", "ALEMAN",     "ITALIANO", "ESPA~OL",
-                                                   "CHINO",    "COREANO", "NEERLANDES", "PORTUGUES", "RUSO",   "CHINO (TW)"};
-    static const char *const k_tv_layouts_en[screens::kTvLayouts] = {"TOP SCREEN",      "SIDE BY SIDE",  "STACKED",
-                                                                     "BIG TOP + SMALL", "BOTTOM SCREEN", "BIG BOTTOM + SMALL"};
-    static const char *const k_tv_layouts_es[screens::kTvLayouts] = {"PANTALLA SUP.",      "LADO A LADO",   "APILADAS",
-                                                                     "SUP. GRANDE + INF.", "PANTALLA INF.", "INF. GRANDE + SUP."};
-    static const char *const k_pad_layouts_en[screens::kPadLayouts] = {"BOTTOM SCREEN", "TOP SCREEN", "BOTH SCREENS"};
-    static const char *const k_pad_layouts_es[screens::kPadLayouts] = {"PANTALLA INF.", "PANTALLA SUP.", "AMBAS"};
-    const char *const *k_languages = es ? k_languages_es : k_languages_en;
-    const char *const *k_tv_layouts = es ? k_tv_layouts_es : k_tv_layouts_en;
-    const char *const *k_pad_layouts = es ? k_pad_layouts_es : k_pad_layouts_en;
+    static const char *const k_languages[12] = {"JAPANESE", "ENGLISH", "FRENCH",  "GERMAN",     "ITALIAN", "SPANISH",
+                                                "CHINESE",  "KOREAN",  "DUTCH",   "PORTUGUESE", "RUSSIAN", "CHINESE (TW)"};
+    static const char *const k_tv_layouts[screens::kTvLayouts] = {"TOP SCREEN",      "SIDE BY SIDE",  "STACKED",
+                                                                  "BIG TOP + SMALL", "BOTTOM SCREEN", "BIG BOTTOM + SMALL", "TOP SCREEN (16:9)"};
+    static const char *const k_pad_layouts[screens::kPadLayouts] = {"BOTTOM SCREEN", "TOP SCREEN", "STACKED", "SIDE BY SIDE", "TOP SCREEN (16:9)", "BOTTOM SCREEN (16:9)"};
     char line[48], vol[32], lang[40], tv[40], pad[40], res[32], cap[40];
-    snprintf(line, sizeof line, es ? "VELOCIDAD: %d%%" : "GAME SPEED: %d%%", menu_speed);
-    snprintf(vol, sizeof vol, es ? "VOLUMEN: %d%%" : "VOLUME: %d%%", menu_volume);
-    snprintf(lang, sizeof lang, es ? "IDIOMA: %s" : "LANGUAGE: %s", k_languages[menu_language()]);
+    snprintf(line, sizeof line, "GAME SPEED: %d%%", menu_speed);
+    snprintf(vol, sizeof vol, "VOLUME: %d%%", menu_volume);
+    snprintf(lang, sizeof lang, "LANGUAGE: %s", k_languages[menu_language()]);
     snprintf(tv, sizeof tv, "TV: %s", k_tv_layouts[tv_layout % screens::kTvLayouts]);
     snprintf(pad, sizeof pad, "GAMEPAD: %s", k_pad_layouts[pad_layout % screens::kPadLayouts]);
-    const char *aspect_txt = es ? (stretch_fill ? "PANTALLA: 16:9" : "PANTALLA: ORIGINAL")
-                                : (stretch_fill ? "ASPECT: FULL 16:9" : "ASPECT: ORIGINAL");
-    snprintf(res, sizeof res, es ? "RESOLUCION: %dP" : "RESOLUTION: %dP", g_settings.resolution);
-    if (cap_fps) snprintf(cap, sizeof cap, es ? "LIMITE FPS: %u" : "FRAME LIMIT: %u", (unsigned)cap_fps);
-    else snprintf(cap, sizeof cap, es ? "LIMITE FPS: NO" : "FRAME LIMIT: OFF");
-    const char *quit_txt = es ? "SALIR AL MENU WII U" : "QUIT TO WII U MENU";
-    const char *fps_txt = es ? (g_settings.show_fps ? "CONTADOR FPS: SI" : "CONTADOR FPS: NO")
-                             : (g_settings.show_fps ? "FPS COUNTER: ON" : "FPS COUNTER: OFF");
-    const char *items[11] = {es ? "VOLVER AL JUEGO" : "BACK TO THE GAME", line, vol, lang, tv, pad, aspect_txt, res, fps_txt,
-                             count == 11 ? cap : quit_txt, quit_txt};
-    for (int i = 0; i < count; i++) {
-        draw_text(w, h, items[i], 165, top + i * rowh + 2, 4);
+    snprintf(res, sizeof res, "RESOLUTION: %dP", g_settings.resolution);
+    if (has_darkmoon_profile()) {
+        const char *modes[] = {"BALANCED", "SHARP", "FAST"};
+        snprintf(cap, sizeof cap, "MODE: %s", modes[std::clamp(g_settings.wiiu_render_mode, 0, 2)]);
+    } else if (cap_fps) snprintf(cap, sizeof cap, "FRAME LIMIT: %u", (unsigned)cap_fps);
+    else snprintf(cap, sizeof cap, "FRAME LIMIT: OFF");
+    const char *items[16] = {"BACK TO THE GAME", line, vol, lang, tv, pad, res, g_settings.show_fps ? "FPS COUNTER: ON" : "FPS COUNTER: OFF"};
+    int item_count = 8;
+    if (cap_game) items[item_count++] = cap;
+#ifdef RECOMP_RESUMABLE
+    items[item_count++] = "SAVE STATE";
+    items[item_count++] = checkpoint::has_state() ? "LOAD STATE" : "LOAD STATE (EMPTY)";
+#endif
+    items[item_count++] = "NETWORK SETTINGS";
+    items[item_count++] = "QUIT TO WII U MENU";
+    for (int i = 0; i < item_count; i++) {
+        draw_text(w, h, items[i], 165, top + i * rowh + 4, count > 10 ? 3 : 4);
     }
     set_blit_colors(0.45f, 0.3f, 0.15f, 0, 0, 0);
-    const char *hint = es ? "A: ELEGIR   IZQ/DER: CAMBIAR   B: VOLVER" : "A: CHOOSE   LEFT/RIGHT: CHANGE   B: BACK";
-    if (menu_item == 3 && menu_language() != kernel::cfg_language())
-        hint = es ? "EL IDIOMA CAMBIA AL REINICIAR EL JUEGO" : "THE GAME CHANGES LANGUAGE WHEN IT NEXT STARTS";  // a game takes its language as it starts
-    if (menu_item == 5 && pad_layout == 1)
-        hint = es ? "TACTIL DESACTIVADO CON PANTALLA SUP. EN PAD" : "TOUCH IS OFF WHILE THE GAMEPAD SHOWS THE TOP";
-    if (menu_item == 7 && g_settings.resolution != start_resolution)
-        hint = es ? "LA RESOLUCION CAMBIA AL REINICIAR EL JUEGO" : "RESOLUTION CHANGES WHEN THE GAME NEXT STARTS";  // targets keep their size
+    const char *hint = "A: CHOOSE   LEFT/RIGHT: CHANGE   B: BACK";
+    if (menu_item == 3 && menu_language() != kernel::cfg_language()) hint = "THE GAME CHANGES LANGUAGE WHEN IT NEXT STARTS";  // a game takes its language as it starts
+    if (menu_item == 5 && pad_layout == 1) hint = "TOUCH IS OFF WHILE THE GAMEPAD SHOWS THE TOP";
+    if (menu_item == 8 && has_darkmoon_profile()) {
+        const char *hints[] = {top_rows == 720 ? "BALANCED: 85% SCALE, 30 FPS LIMIT" : "BALANCED: 30 FPS LIMIT",
+                               "SHARP: FULL RESOLUTION, 30 FPS LIMIT", "FAST: UNCAPPED; TIMING MAY CHANGE"};
+        hint = hints[std::clamp(g_settings.wiiu_render_mode, 0, 2)];
+    }
+    if (menu_item == 6 && g_settings.resolution != start_resolution) hint = "RESOLUTION CHANGES WHEN THE GAME NEXT STARTS";  // targets keep their size
+#ifdef RECOMP_RESUMABLE
+    const int state_item = cap_game ? 9 : 8;
+    if (menu_item == state_item || menu_item == state_item + 1)
+        if (const char *result = checkpoint::result_message()) hint = result;
+#endif
     draw_text(w, h, hint, 165, 446, 2);
     GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, cb->surface.image, cb->surface.imageSize);
 }
+#else
+static void draw_menu_on(GX2ColorBuffer *cb) {
+    const float W = (float)cb->surface.width, H = (float)cb->surface.height, k = H / 480;
+    const u32 w = (u32)W, h = (u32)H;
+    const auto at = [&](float v) { return std::floor(v * k + 0.5f); };
+    const bool font = ui_font::load();
+    const auto pixel_scale = [&](float size) { return std::max(1.0f, std::floor(size * k / 8)); };  // the built-in font, without the console's
+    const auto text_w = [&](const char *s, float size) { return font ? ui_font::width(s, size * k) : (6.0f * strlen(s) - 1) * pixel_scale(size); };
+    const auto text = [&](const char *s, float x, float y, float size, float r, float g, float b) {
+        set_blit_colors(r, g, b, 0, 0, 0);
+        if (!font) {
+            GX2SetPixelTexture(&font_tex, 0);
+            GX2SetPixelSampler(&lut_sampler, 0);
+            draw_text(w, h, s, std::floor(x), std::floor(y + (size * k - 7 * pixel_scale(size)) / 2), pixel_scale(size));
+            return;
+        }
+        GX2SetPixelTexture(&ui_font::texture(), 0);
+        GX2SetPixelSampler(&blit_sampler, 0);
+        ui_font::Quad q[64];
+        const int n = ui_font::quads(s, size * k, std::floor(x), std::floor(y), q, 64);
+        for (int i = 0; i < n; i++) draw_rect(w, h, q[i].x0, q[i].y0, q[i].x1, q[i].y1, q[i].u0, q[i].v0, q[i].u1, q[i].v1);
+    };
+    const auto paint = [&](float r, float g, float b) {  // round shapes and plain areas after it
+        GX2SetPixelTexture(&disk_tex, 0);
+        GX2SetPixelSampler(&blit_sampler, 0);
+        set_blit_colors(r, g, b, 0, 0, 0);
+    };
+    const auto fill = [&](float x0, float y0, float x1, float y1) { draw_rect(w, h, x0, y0, x1, y1, 0.5f, 0.5f, 0.5f, 0.5f); };
+    const auto arrow = [&](float x, float y, float size, bool left, float r, float g, float b) {
+        GX2SetPixelTexture(&arrow_tex, 0);
+        GX2SetPixelSampler(&blit_sampler, 0);
+        set_blit_colors(r, g, b, 0, 0, 0);
+        draw_rect(w, h, x, y, x + size, y + size, left ? 1 : 0, 0, left ? 0 : 1, 1);
+    };
+
+    // Propuesta A: Modern 4-tab 3Dii-U Builder MOD Settings Menu (localized to Wii U console language)
+    const int li = mod_ui::active_lang(kernel::g_system_language);
+    const auto &tr = mod_ui::kStrings[li];
+    static const char *const k_languages[12] = {"Japanese", "English", "Français", "Deutsch", "Italiano", "Español",
+                                                "Chinese",  "Korean",  "Nederlands", "Português", "Russian", "Chinese (TW)"};
+    int ids[8];
+    const int tab = std::clamp((int)menu_tab, 0, 3);
+    const int count = menu_tab_items(tab, ids);
+    const int sel = std::clamp((int)menu_item, 0, std::max(0, count - 1));
+    const int confirm = menu_confirm;
+
+    char speed[16], vol[16], res[16], cap[16];
+    snprintf(speed, sizeof speed, "%d%%", menu_speed);
+    snprintf(vol, sizeof vol, "%d%%", menu_volume);
+    snprintf(res, sizeof res, "%dp", g_settings.resolution);
+    if (cap_fps) snprintf(cap, sizeof cap, "%u fps", (unsigned)cap_fps);
+    else snprintf(cap, sizeof cap, "%s", tr.off_txt);
+
+    GX2SetColorBuffer(cb, GX2_RENDER_TARGET_0);
+    cur_color = nullptr;
+    begin_blit();
+    GX2SetViewport(0, 0, W, H, 0, 1);
+    GX2SetScissor(0, 0, w, h);
+    GX2SetColorControl(GX2_LOGIC_OP_COPY, 1, FALSE, TRUE);
+    GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD, FALSE, GX2_BLEND_MODE_ONE,
+                       GX2_BLEND_MODE_ZERO, GX2_BLEND_COMBINE_MODE_ADD);
+
+    // 1. Sleek dark slate vertical gradient background
+    for (int b = 0; b < 16; b++) {
+        const float f = b / 15.0f;
+        paint(0.063f - 0.024f * f, 0.098f - 0.035f * f, 0.169f - 0.055f * f);
+        fill(0, std::floor(H * b / 16), W, std::floor(H * (b + 1) / 16));
+    }
+    // 2. Header bar + Wii U Cyan -> Nintendo Red accent stripe
+    paint(0.075f, 0.133f, 0.227f);
+    fill(0, 0, W, at(56));
+    paint(0.0f, 0.737f, 0.922f);
+    fill(0, at(56), std::floor(W * 0.72f), at(59));
+    paint(0.878f, 0.106f, 0.141f);
+    fill(std::floor(W * 0.72f), at(56), W, at(59));
+
+    // Title (size 22: 22*1.5=33 < 40 so Latin-1 accents render crisply on both GamePad & TV!)
+    text(tr.menu_title, at(26), at(16), 22, 0.96f, 0.97f, 1.0f);
+    const float hw = text_w(tr.menu_hint_top, 15);
+    text(tr.menu_hint_top, W - at(26) - hw, at(20), 15, 0.57f, 0.63f, 0.74f);
+
+    // Status message (save backup / checkpoint / confirm)
+    std::string status = save_backup::requests.view().message;
+#ifdef RECOMP_RESUMABLE
+    if (const char *result = checkpoint::result_message(); status.empty() && result) status = result;
+#endif
+    if (!status.empty()) {
+        text(status.c_str(), (W - text_w(status.c_str(), 14)) / 2, at(39), 14, 0.16f, 0.88f, 1.0f);
+    }
+
+    // 3. Top 4 Tabs (Juego | Pantalla | Sistema | Red)
+    const float tw = 184.0f, tx0 = (854.0f - (tw * 4.0f + 36.0f)) / 2.0f;
+    for (int t = 0; t < 4; t++) {
+        const float tx = tx0 + t * (tw + 12.0f);
+        const bool active = (t == tab);
+        if (active) paint(0.0f, 0.737f, 0.922f);
+        else paint(0.094f, 0.137f, 0.212f);
+        draw_round_rect(w, h, at(tx), at(70), at(tx + tw), at(108), at(12));
+        const float lw = text_w(tr.tabs[t], 18);
+        if (active) text(tr.tabs[t], at(tx) + (at(tw) - lw) / 2, at(80), 18, 0.03f, 0.07f, 0.10f);
+        else text(tr.tabs[t], at(tx) + (at(tw) - lw) / 2, at(80), 18, 0.57f, 0.63f, 0.74f);
+    }
+
+    // 4. Main Card Frame
+    paint(0.149f, 0.204f, 0.294f);
+    draw_round_rect(w, h, at(30), at(122), W - at(30), H - at(54), at(16));
+    paint(0.078f, 0.118f, 0.188f);
+    draw_round_rect(w, h, at(32), at(124), W - at(32), H - at(56), at(14));
+
+    // 5. Rows inside active tab
+    const float rh = count <= 5 ? 44.0f : 38.0f;
+    const float gap = count <= 5 ? 8.0f : 6.0f;
+    const float y_start = 138.0f;
+    const float x0 = at(48), x1 = W - at(48), side = at(18);
+    const float bar = at(9), bar_gap = at(3), arrow_size = at(11);
+    const float tsize = count <= 5 ? 19.0f : 17.0f;
+
+    for (int i = 0; i < count; i++) {
+        const int aid = ids[i];
+        const float y0 = at(y_start + i * (rh + gap));
+        const float y1 = at(y_start + i * (rh + gap) + rh);
+        const float mid = (y0 + y1) / 2.0f;
+        const bool chosen = (i == sel);
+        const bool adj = menu_action_adjustable(aid);
+
+        const char *lbl = "";
+        const char *val = "";
+        bool danger = false;
+        switch (aid) {
+        case MA_BACK: lbl = tr.back_to_game; break;
+        case MA_SAVE_STATE: lbl = tr.save_state; break;
+        case MA_LOAD_STATE:
+#ifdef RECOMP_RESUMABLE
+            lbl = checkpoint::has_state() ? tr.load_state : tr.load_state_empty;
+#else
+            lbl = tr.load_state;
+#endif
+            break;
+        case MA_SPEED: lbl = tr.game_speed; val = speed; break;
+        case MA_RESTART: lbl = (confirm == MA_RESTART) ? tr.confirm_restart : tr.restart_game; danger = (confirm == MA_RESTART); break;
+        case MA_QUIT: lbl = tr.quit_to_wiiu; danger = true; break;
+        case MA_TV: lbl = tr.tv_display; val = tr.tv_layouts[tv_layout % screens::kTvLayouts]; break;
+        case MA_PAD: lbl = tr.pad_display; val = tr.pad_layouts[pad_layout % screens::kPadLayouts]; break;
+        case MA_RES: lbl = tr.resolution; val = res; break;
+        case MA_FILTER: lbl = tr.screen_filter; val = screen_smooth.load(std::memory_order_relaxed) ? tr.filter_smooth : tr.filter_sharp; break;
+        case MA_FPS: lbl = tr.fps_counter; val = g_settings.show_fps ? tr.on_txt : tr.off_txt; break;
+        case MA_CAP:
+            if (has_darkmoon_profile()) {
+                static const char *modes[] = {"Balanced", "Sharp", "Fast"};
+                lbl = tr.render_mode;
+                val = modes[std::clamp(g_settings.wiiu_render_mode, 0, 2)];
+            } else {
+                lbl = tr.frame_limit;
+                val = cap;
+            }
+            break;
+        case MA_VOL: lbl = tr.volume; val = vol; break;
+        case MA_LANG: lbl = tr.language; val = k_languages[menu_language() % 12]; break;
+        case MA_BACKUP: lbl = tr.backup_sd; break;
+        case MA_RESTORE: lbl = (confirm == MA_RESTORE) ? tr.confirm_restore : tr.restore_sd; danger = (confirm == MA_RESTORE); break;
+        case MA_NETWORK: lbl = tr.open_network; break;
+        }
+
+        if (chosen) {
+            paint(danger ? 0.88f : 0.0f, danger ? 0.22f : 0.737f, danger ? 0.28f : 0.922f);
+            draw_round_rect(w, h, x0 - at(2), y0 - at(2), x1 + at(2), y1 + at(2), at(12));
+            paint(danger ? 0.18f : 0.063f, danger ? 0.08f : 0.176f, danger ? 0.11f : 0.243f);
+            draw_round_rect(w, h, x0 + at(1), y0 + at(1), x1 - at(1), y1 - at(1), at(10));
+        } else {
+            paint(danger ? 0.16f : 0.106f, danger ? 0.08f : 0.153f, danger ? 0.11f : 0.239f);
+            draw_round_rect(w, h, x0, y0, x1, y1, at(10));
+        }
+
+        const float ty = mid - tsize * k / 2.0f;
+        if (danger) text(lbl, x0 + side, ty, tsize, 1.0f, 0.35f, 0.42f);
+        else text(lbl, x0 + side, ty, tsize, 0.96f, 0.97f, 1.0f);
+
+        if (adj && val[0]) {
+            float end = x1 - side;
+            if (chosen) {
+                arrow(end - arrow_size, mid - arrow_size / 2, arrow_size, false, 0.16f, 0.88f, 1.0f);
+                end -= arrow_size + at(10);
+            }
+            const float vw = text_w(val, tsize);
+            if (chosen) text(val, end - vw, ty, tsize, 0.16f, 0.88f, 1.0f);
+            else text(val, end - vw, ty, tsize, 0.57f, 0.63f, 0.74f);
+            float start = end - vw;
+            if (aid == MA_VOL) {
+                for (int s = 9; s >= 0; s--) {
+                    const float bx1 = start - at(12) - (9 - s) * (bar + bar_gap);
+                    if (s < menu_volume / 10) paint(0.0f, 0.737f, 0.922f);
+                    else paint(0.22f, 0.28f, 0.38f);
+                    draw_round_rect(w, h, bx1 - bar, mid - at(7), bx1, mid + at(7), at(2));
+                }
+                start -= at(12) + 10 * (bar + bar_gap) - bar_gap;
+            }
+            if (chosen) arrow(start - at(10) - arrow_size, mid - arrow_size / 2, arrow_size, true, 0.16f, 0.88f, 1.0f);
+        }
+    }
+
+    // 6. Dark footer bar
+    const float by0 = H - at(44), by1 = H - at(10), bmid = (by0 + by1) / 2.0f, ball = at(22), note = 15.0f;
+    const char *const k_words[4] = {tr.foot_close, tr.foot_choose, tr.foot_tab, tr.foot_change};
+    float wide_bar = at(18);
+    for (int i = 0; i < 4; i++) wide_bar += (i == 2 ? at(34) : ball) + at(7) + text_w(k_words[i], note) + at(18);
+    paint(0.035f, 0.055f, 0.094f);
+    draw_round_rect(w, h, -at(24), by0, wide_bar, by1, (by1 - by0) / 2.0f);
+    float x = at(18);
+    for (int i = 0; i < 4; i++) {
+        if (i < 2) {
+            paint(0.96f, 0.97f, 1.0f);
+            draw_round_rect(w, h, x, bmid - ball / 2, x + ball, bmid + ball / 2, ball / 2);
+            const char *letter = i == 0 ? "B" : "A";
+            text(letter, x + (ball - text_w(letter, note)) / 2, bmid - note * k / 2, note, 0.05f, 0.07f, 0.11f);
+            x += ball + at(7);
+        } else if (i == 2) {
+            paint(0.114f, 0.157f, 0.231f);
+            draw_round_rect(w, h, x, bmid - ball / 2, x + at(34), bmid + ball / 2, at(10));
+            text("L/R", x + (at(34) - text_w("L/R", 13)) / 2, bmid - 13 * k / 2, 13, 0.16f, 0.88f, 1.0f);
+            x += at(34) + at(7);
+        } else {
+            arrow(x, bmid - ball / 4, ball / 2, true, 0.96f, 0.97f, 1.0f);
+            arrow(x + ball / 2, bmid - ball / 4, ball / 2, false, 0.96f, 0.97f, 1.0f);
+            x += ball + at(7);
+        }
+        text(k_words[i], x, bmid - note * k / 2, note, 0.86f, 0.90f, 0.96f);
+        x += text_w(k_words[i], note) + at(18);
+    }
+    GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, cb->surface.image, cb->surface.imageSize);
+}
+
+// R3 Quick Controller Switcher Overlay (GamePad / Pro / Classic / Wiimote+Nunchuk / Wiimote Horizontal)
+static void draw_ctrl_menu_on(GX2ColorBuffer *cb) {
+    const float W = (float)cb->surface.width, H = (float)cb->surface.height, k = H / 480.0f;
+    const u32 w = (u32)W, h = (u32)H;
+    const auto at = [&](float v) { return std::floor(v * k + 0.5f); };
+    const bool font = ui_font::load();
+    const auto pixel_scale = [&](float size) { return std::max(1.0f, std::floor(size * k / 8)); };
+    const auto text_w = [&](const char *s, float size) { return font ? ui_font::width(s, size * k) : (6.0f * strlen(s) - 1) * pixel_scale(size); };
+    const auto text = [&](const char *s, float x, float y, float size, float r, float g, float b) {
+        set_blit_colors(r, g, b, 0, 0, 0);
+        if (!font) {
+            GX2SetPixelTexture(&font_tex, 0);
+            GX2SetPixelSampler(&lut_sampler, 0);
+            draw_text(w, h, s, std::floor(x), std::floor(y + (size * k - 7 * pixel_scale(size)) / 2), pixel_scale(size));
+            return;
+        }
+        GX2SetPixelTexture(&ui_font::texture(), 0);
+        GX2SetPixelSampler(&blit_sampler, 0);
+        ui_font::Quad q[64];
+        const int n = ui_font::quads(s, size * k, std::floor(x), std::floor(y), q, 64);
+        for (int i = 0; i < n; i++) draw_rect(w, h, q[i].x0, q[i].y0, q[i].x1, q[i].y1, q[i].u0, q[i].v0, q[i].u1, q[i].v1);
+    };
+    const auto paint = [&](float r, float g, float b) {
+        GX2SetPixelTexture(&disk_tex, 0);
+        GX2SetPixelSampler(&blit_sampler, 0);
+        set_blit_colors(r, g, b, 0, 0, 0);
+    };
+    const auto fill = [&](float x0, float y0, float x1, float y1) { draw_rect(w, h, x0, y0, x1, y1, 0.5f, 0.5f, 0.5f, 0.5f); };
+
+    const int li = mod_ui::active_lang(kernel::g_system_language);
+    const auto &tr = mod_ui::kStrings[li];
+    const int active = mod_ui::active_ctrl.load(std::memory_order_relaxed);
+    const int sel = std::clamp((int)ctrl_menu_sel, 0, (int)mod_ui::CtrlMode::Count - 1);
+    const u32 conn = mod_ui::connected_ctrls.load(std::memory_order_relaxed);
+    const u64 tid = mod_ui::running_title_id.load(std::memory_order_relaxed);
+    const bool sideways_ok = mod_ui::wiimote_sideways_viable(tid);
+
+    GX2SetColorBuffer(cb, GX2_RENDER_TARGET_0);
+    cur_color = nullptr;
+    begin_blit();
+    GX2SetViewport(0, 0, W, H, 0, 1);
+    GX2SetScissor(0, 0, w, h);
+    GX2SetColorControl(GX2_LOGIC_OP_COPY, 1, FALSE, TRUE);
+    GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD, FALSE, GX2_BLEND_MODE_ONE,
+                       GX2_BLEND_MODE_ZERO, GX2_BLEND_COMBINE_MODE_ADD);
+
+    paint(0.043f, 0.071f, 0.125f);
+    fill(0, 0, W, H);
+
+    // Centered floating card
+    const float cx0 = at(152), cy0 = at(54), cx1 = W - at(152), cy1 = H - at(54);
+    paint(0.0f, 0.737f, 0.922f);
+    draw_round_rect(w, h, cx0 - at(2), cy0 - at(2), cx1 + at(2), cy1 + at(2), at(18));
+    paint(0.075f, 0.110f, 0.180f);
+    draw_round_rect(w, h, cx0, cy0, cx1, cy1, at(16));
+
+    text(tr.ctrl_title, cx0 + at(22), cy0 + at(14), 19, 0.96f, 0.97f, 1.0f);
+    text(tr.ctrl_sub, cx0 + at(22), cy0 + at(41), 13, 0.57f, 0.63f, 0.74f);
+
+    for (int i = 0; i < (int)mod_ui::CtrlMode::Count; i++) {
+        const float y0 = cy0 + at(72 + i * 52);
+        const float y1 = y0 + at(44);
+        const bool is_sel = (i == sel);
+        const bool is_act = (i == active);
+        const bool is_conn = (conn & (1u << i)) != 0;
+        const bool viable = (i != (int)mod_ui::CtrlMode::Wiimote) || sideways_ok;
+
+        if (is_sel) {
+            paint(0.0f, 0.737f, 0.922f);
+            draw_round_rect(w, h, cx0 + at(18), y0 - at(2), cx1 - at(18), y1 + at(2), at(12));
+            paint(0.063f, 0.176f, 0.243f);
+            draw_round_rect(w, h, cx0 + at(20), y0, cx1 - at(20), y1, at(10));
+        } else {
+            paint(viable ? 0.106f : 0.094f, viable ? 0.149f : 0.106f, viable ? 0.231f : 0.149f);
+            draw_round_rect(w, h, cx0 + at(20), y0, cx1 - at(20), y1, at(10));
+        }
+
+        if (is_sel) text(tr.ctrl_names[i], cx0 + at(36), y0 + at(5), 16, 0.16f, 0.88f, 1.0f);
+        else if (viable) text(tr.ctrl_names[i], cx0 + at(36), y0 + at(5), 16, 0.96f, 0.97f, 1.0f);
+        else text(tr.ctrl_names[i], cx0 + at(36), y0 + at(5), 16, 0.45f, 0.50f, 0.58f);
+
+        const char *sub = !viable ? tr.ctrl_not_rec : (is_conn ? tr.ctrl_connected : tr.ctrl_available);
+        if (!viable) text(sub, cx0 + at(36), y0 + at(24), 12, 0.97f, 0.44f, 0.44f);
+        else if (is_conn) text(sub, cx0 + at(36), y0 + at(24), 12, 0.65f, 0.95f, 0.82f);
+        else text(sub, cx0 + at(36), y0 + at(24), 12, 0.57f, 0.63f, 0.74f);
+
+        if (is_act) {
+            paint(0.133f, 0.847f, 0.667f);
+            draw_round_rect(w, h, cx1 - at(106), y0 + at(11), cx1 - at(32), y0 + at(33), at(11));
+            const float bw = text_w(tr.ctrl_active, 12);
+            text(tr.ctrl_active, cx1 - at(106) + (at(74) - bw) / 2, y0 + at(16), 12, 0.03f, 0.07f, 0.10f);
+        }
+    }
+
+    const float fw = text_w(tr.ctrl_footer, 13);
+    text(tr.ctrl_footer, cx0 + (cx1 - cx0 - fw) / 2, cy1 - at(28), 13, 0.57f, 0.63f, 0.74f);
+    GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, cb->surface.image, cb->surface.imageSize);
+}
+
+static void draw_ctrl_menu() {
+    draw_ctrl_menu_on(drc_cb);
+    draw_ctrl_menu_on(tv_cb);
+    state_lost = true;
+}
+#endif
+#ifdef RECOMP_RESUMABLE
+static bool loading_state_overlay;
+bool state_loading_visible() { return loading_state_overlay; }
+void show_state_loading(bool visible) {
+    loading_state_overlay=visible;
+    gpu::screen_fresh=true;
+    if(visible && tv_cb && drc_cb) {
+        // Submit before disk I/O blocks this GPU thread. Scanout keeps this
+        // immutable copy visible while state reconstruction is paused.
+        gpu::present();
+        GX2DrawDone();
+    }
+}
+void draw_state_saving_on(GX2ColorBuffer *cb) {
+    const u32 w=854,h=480;
+    GX2SetColorBuffer(cb,GX2_RENDER_TARGET_0);cur_color=nullptr;begin_blit();
+    GX2SetViewport(0,0,(float)cb->surface.width,(float)cb->surface.height,0,1);
+    GX2SetScissor(0,0,cb->surface.width,cb->surface.height);
+    GX2SetPixelTexture(&black_tex,0);GX2SetPixelSampler(&blit_sampler,0);
+    set_blit_colors(0,0,0,0.04f,0.04f,0.04f);draw_rect(w,h,630,444,848,478,0,0,1,1);
+    GX2SetPixelTexture(&font_tex,0);GX2SetPixelSampler(&lut_sampler,0);
+    GX2SetColorControl(GX2_LOGIC_OP_COPY,1,FALSE,TRUE);
+    GX2SetBlendControl(GX2_RENDER_TARGET_0,GX2_BLEND_MODE_SRC_ALPHA,GX2_BLEND_MODE_INV_SRC_ALPHA,GX2_BLEND_COMBINE_MODE_ADD,FALSE,GX2_BLEND_MODE_ONE,GX2_BLEND_MODE_ZERO,GX2_BLEND_COMBINE_MODE_ADD);
+    set_blit_colors(1,1,1,0,0,0);
+    char label[]="SAVING STATE  /";
+    label[14]="/-_>"[(OSTicksToMilliseconds(OSGetSystemTime())/150)%4];
+    draw_text(w,h,loading_state_overlay ? "LOADING STATE..." : label,640,452,2);
+    // Publish render-cache writes before the scan-buffer copy, as the menu
+    // and FPS overlays do. Cemu can appear coherent without this on hardware.
+    GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER,cb->surface.image,cb->surface.imageSize);
+}
+#endif
+// Render on the temporary scanout copy so a paused game cannot retain an
+// expired chat card in its borders.
+static std::vector<std::string> border_chat;
+static screens::Rect border_chat_box;
+bool chat_visible() {
+    static u32 last_poll;
+    static int last_layout=-1,last_side;
+    static std::vector<network::ChatLine> lines;
+    if(!network::connected()){last_poll=0;return false;}
+    if(!network::chat_side() || menu_is_open || keyboard_open() || mii_selector_open())return false;
+    if(!network::chat_border(pad_layout,network::chat_side()==1,854,480,border_chat_box))return false;
+    const u32 now=azl::platform::NowMs();
+    const bool poll=!last_poll || now-last_poll>=250;
+    if(poll){lines=network::chat();last_poll=now;}
+    if(!poll && last_layout==pad_layout && last_side==network::chat_side())return !border_chat.empty();
+    last_layout=pad_layout;last_side=network::chat_side();
+    border_chat.clear();
+    const unsigned scale=border_chat_box.w<180?1:2;
+    const unsigned columns=std::max(1u,(border_chat_box.w-12)/(6*scale));
+    const unsigned rows=(border_chat_box.h-12)/(9*scale);
+    for(const auto &line:lines) if(now-line.when<15000) {
+        for(size_t at=0;at<line.text.size();at+=columns)
+            border_chat.push_back(line.text.substr(at,columns));
+    }
+    if(border_chat.size()>rows)border_chat.erase(border_chat.begin(),border_chat.end()-rows);
+    return !border_chat.empty();
+}
+void draw_chat_on(GX2ColorBuffer *cb) {
+    const auto &r=border_chat_box;
+    const unsigned scale=r.w<180?1:2;
+    const u32 height=12+border_chat.size()*9*scale,y=r.y+r.h-height;
+    GX2SetColorBuffer(cb,GX2_RENDER_TARGET_0);cur_color=nullptr;begin_blit();
+    GX2SetViewport(0,0,cb->surface.width,cb->surface.height,0,1);
+    GX2SetScissor(0,0,cb->surface.width,cb->surface.height);
+    GX2SetPixelTexture(&black_tex,0);GX2SetPixelSampler(&blit_sampler,0);
+    set_blit_colors(0,0,0,1,1,1);draw_rect(854,480,r.x,y,r.x+r.w,y+height,0,0,1,1);
+    GX2SetPixelTexture(&font_tex,0);GX2SetPixelSampler(&lut_sampler,0);
+    GX2SetColorControl(GX2_LOGIC_OP_COPY,1,FALSE,TRUE);
+    GX2SetBlendControl(GX2_RENDER_TARGET_0,GX2_BLEND_MODE_SRC_ALPHA,GX2_BLEND_MODE_INV_SRC_ALPHA,GX2_BLEND_COMBINE_MODE_ADD,FALSE,GX2_BLEND_MODE_ONE,GX2_BLEND_MODE_ZERO,GX2_BLEND_COMBINE_MODE_ADD);
+    set_blit_colors(0,0,0,0,0,0);
+    for(size_t i=0;i<border_chat.size();i++)draw_text(854,480,border_chat[i].c_str(),r.x+6,y+6+i*9*scale,scale);
+    GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER,cb->surface.image,cb->surface.imageSize);
+}
+static void draw_network_on(GX2ColorBuffer *cb) {
+    // Redesigned 3Dii-U Builder MOD Network / Multiplayer Menu (matches L3 Settings, R3 Controller & Keyboard aesthetic + console language)
+    const auto view = network_menu::view();
+    const int li = mod_ui::active_lang(kernel::g_system_language);
+    const auto &nt = mod_ui::kNetStrings[li];
+    const u32 w = cb->surface.width, h = cb->surface.height;
+    const float W = (float)w, H = (float)h, k = H / 480.0f;
+    const auto at = [&](float x) { return std::floor(x * k + 0.5f); };
+    const bool font = ui_font::load();
+    const auto pixel_scale = [&](float size) { return std::max(1.0f, std::floor(size * k / 8.0f)); };
+    const auto text_w = [&](const char *s, float size) {
+        return font ? ui_font::width(s, size * k) : (6.0f * strlen(s) - 1.0f) * pixel_scale(size);
+    };
+    const auto draw_str = [&](const char *s, float x, float y, float size, float r, float g, float b) {
+        if (!s || !*s) return;
+        set_blit_colors(r, g, b, 0, 0, 0);
+        if (!font) {
+            GX2SetPixelTexture(&font_tex, 0);
+            GX2SetPixelSampler(&lut_sampler, 0);
+            draw_text(w, h, s, std::floor(x), std::floor(y + (size * k - 7 * pixel_scale(size)) / 2), pixel_scale(size));
+            return;
+        }
+        GX2SetPixelTexture(&ui_font::texture(), 0);
+        GX2SetPixelSampler(&blit_sampler, 0);
+        ui_font::Quad q[96];
+        const int n = ui_font::quads(s, size * k, std::floor(x), std::floor(y), q, 96);
+        for (int i = 0; i < n; i++) draw_rect(w, h, q[i].x0, q[i].y0, q[i].x1, q[i].y1, q[i].u0, q[i].v0, q[i].u1, q[i].v1);
+    };
+    const auto paint = [&](float r, float g, float b) {
+        GX2SetPixelTexture(&disk_tex, 0);
+        GX2SetPixelSampler(&blit_sampler, 0);
+        set_blit_colors(r, g, b, 0, 0, 0);
+    };
+    const auto fill = [&](float x0, float y0, float x1, float y1) { draw_rect(w, h, x0, y0, x1, y1, 0.5f, 0.5f, 0.5f, 0.5f); };
+    auto trim = [](std::string s, size_t max_chars) {
+        for (char &c : s) if (static_cast<unsigned char>(c) < 32) c = ' ';
+        if (s.size() > max_chars) s = s.substr(0, max_chars - 3) + "...";
+        return s;
+    };
+
+    GX2SetColorBuffer(cb, GX2_RENDER_TARGET_0);
+    cur_color = nullptr;
+    begin_blit();
+    GX2SetViewport(0, 0, W, H, 0, 1);
+    GX2SetScissor(0, 0, w, h);
+    GX2SetColorControl(GX2_LOGIC_OP_COPY, 1, FALSE, TRUE);
+    GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD, FALSE,
+                       GX2_BLEND_MODE_ONE, GX2_BLEND_MODE_ZERO, GX2_BLEND_COMBINE_MODE_ADD);
+
+    // 1. Sleek dark slate vertical gradient background
+    for (int b = 0; b < 16; b++) {
+        const float f = b / 15.0f;
+        paint(0.063f - 0.024f * f, 0.098f - 0.035f * f, 0.169f - 0.055f * f);
+        fill(0, std::floor(H * b / 16), W, std::floor(H * (b + 1) / 16));
+    }
+
+    // 2. Header bar + Wii U Cyan -> Nintendo Red accent stripe
+    paint(0.075f, 0.133f, 0.227f);
+    fill(0, 0, W, at(54));
+    paint(0.0f, 0.737f, 0.922f);
+    fill(0, at(54), std::floor(W * 0.72f), at(57));
+    paint(0.878f, 0.106f, 0.141f);
+    fill(std::floor(W * 0.72f), at(54), W, at(57));
+
+    // Header title (left) + active subpage pill (right)
+    draw_str(nt.header_title, at(26), at(15), 21, 0.96f, 0.97f, 1.0f);
+    std::string sub_title = trim(view.title, 28);
+    const float sw = text_w(sub_title.c_str(), 15);
+    const float pill_w = sw + at(22);
+    paint(0.110f, 0.196f, 0.310f);
+    draw_round_rect(w, h, W - at(26) - pill_w, at(13), W - at(26), at(41), at(10));
+    draw_str(sub_title.c_str(), W - at(26) - pill_w + at(11), at(19), 15, 0.16f, 0.88f, 1.0f);
+
+    // 3. Status bar pill (between header and list: y=64..92)
+    paint(0.094f, 0.145f, 0.227f);
+    draw_round_rect(w, h, at(24), at(64), W - at(24), at(92), at(10));
+    std::string status_s = trim(view.status.empty() ? std::string(nt.page_settings) : view.status, 72);
+    draw_str(status_s.c_str(), at(38), at(71), 15, 0.62f, 0.85f, 1.0f);
+
+    // 4. Scrollable list container (exact G::top..G::bottom bounds for touch alignment!)
+    using G = network::ListGesture;
+    paint(0.149f, 0.204f, 0.294f);
+    draw_round_rect(w, h, at(22), at(G::top - 4), at(810), at(G::bottom + 4), at(14));
+    paint(0.078f, 0.118f, 0.188f);
+    draw_round_rect(w, h, at(24), at(G::top - 2), at(808), at(G::bottom + 2), at(12));
+
+    GX2SetScissor(0, (u32)at(G::top), w, (u32)at(G::bottom - G::top));
+    for (unsigned i = 0; i < view.rows.size(); i++) {
+        const float y = G::top + i * G::row - view.scroll;
+        if (y + G::row < G::top || y > G::bottom) continue;
+        const auto &row = view.rows[i];
+        const bool selected = (int)i == view.selected;
+        const float ry0 = at(y + 3), ry1 = at(y + G::row - 4);
+
+        if (selected) {
+            paint(0.0f, 0.737f, 0.922f);
+            draw_round_rect(w, h, at(30), ry0, at(802), ry1, at(10));
+            paint(0.090f, 0.240f, 0.365f);
+            draw_round_rect(w, h, at(32), ry0 + at(2), at(800), ry1 - at(2), at(8));
+        } else {
+            paint(0.110f, 0.161f, 0.243f);
+            draw_round_rect(w, h, at(30), ry0, at(802), ry1, at(10));
+        }
+
+        std::string lbl = trim(row.label, 48);
+        std::string val = trim(row.value, 36);
+        const float lr = row.enabled ? (selected ? 1.0f : 0.92f) : 0.48f;
+        const float lg = row.enabled ? (selected ? 1.0f : 0.94f) : 0.52f;
+        const float lb = row.enabled ? (selected ? 1.0f : 0.98f) : 0.58f;
+
+        if (val.empty()) {
+            draw_str(lbl.c_str(), at(46), at(y + 15), 17, lr, lg, lb);
+        } else {
+            const float vw = text_w(val.c_str(), 15);
+            const float lw = text_w(lbl.c_str(), 17);
+            if (lw + vw + at(60) < at(750)) {
+                // Single-line row with right-aligned value pill (matches L3 Settings Menu)
+                draw_str(lbl.c_str(), at(46), at(y + 15), 17, lr, lg, lb);
+                const float vx0 = at(790) - vw - at(20);
+                paint(selected ? 0.0f : 0.075f, selected ? 0.55f : 0.115f, selected ? 0.72f : 0.185f);
+                draw_round_rect(w, h, vx0, at(y + 9), at(790), at(y + G::row - 10), at(8));
+                draw_str(val.c_str(), vx0 + at(10), at(y + 16), 15, selected ? 1.0f : 0.16f, selected ? 1.0f : 0.88f, selected ? 1.0f : 1.0f);
+            } else {
+                // Two-line compact layout for long room titles/URLs
+                draw_str(lbl.c_str(), at(46), at(y + 6), 16, lr, lg, lb);
+                draw_str(val.c_str(), at(46), at(y + 25), 14, 0.25f, 0.86f, 1.0f);
+            }
+        }
+    }
+    GX2SetScissor(0, 0, w, h);
+
+    // 5. Sleek rounded scrollbar on the right
+    const float area = G::bottom - G::top;
+    const float total = std::max(area, view.rows.size() * G::row);
+    const float thumb = std::clamp(area * area / total, 28.0f, area);
+    const float sy = G::top + (area - thumb) * (view.scroll / std::max(1.0f, total - area));
+    paint(0.110f, 0.157f, 0.235f);
+    draw_round_rect(w, h, at(818), at(G::top), at(834), at(G::bottom), at(8));
+    paint(0.0f, 0.737f, 0.922f);
+    draw_round_rect(w, h, at(820), at(sy + 2), at(832), at(sy + thumb - 2), at(6));
+
+    // 6. Footer bar (localized)
+    paint(0.055f, 0.086f, 0.145f);
+    fill(0, H - at(42), W, H);
+    paint(0.149f, 0.204f, 0.294f);
+    fill(0, H - at(43), W, H - at(42));
+    const char *foot = view.hint.empty() ? nt.footer : view.hint.c_str();
+    const float fw = text_w(foot, 14);
+    draw_str(foot, (W - fw) / 2.0f, H - at(29), 14, 0.65f, 0.76f, 0.90f);
+
+    GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, cb->surface.image, cb->surface.imageSize);
+}
 static void draw_menu() {
+    if(network_menu::active()) {draw_network_on(drc_cb);draw_network_on(tv_cb);tv_layout_shown=-1;state_lost=true;return;}
     draw_menu_on(drc_cb);
     draw_menu_on(tv_cb);
     tv_layout_shown = -1;  // once it closes, the TV is cleared before the game's next picture: the panel stood over the gaps between screens
     state_lost = true;
 }
 
-// ---- the software keyboard the game asks for (names, mostly), on the GamePad: touch, or the D-pad and A
-static const char *const k_kb_rows[2][4] = {
-    {"1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm,.-"},
-    {"!?()&+_:/%", "QWERTYUIOP", "ASDFGHJKL'", "ZXCVBNM,.-"},
-};
-static constexpr int KB_COLS = 10, KB_ROWS = 5;  // row 4: shift, space, delete, cancel, OK
-static constexpr float KB_X = 107, KB_Y = 150, KB_W = 64, KB_H = 62;
-static volatile bool kb_active;
-static volatile int kb_row = 1, kb_col = 0, kb_shift;
-static char kb_text[64];
-static volatile int kb_len;
+// ---- Modern 11-column localized QWERTY/AZERTY/QWERTZ software keyboard (3Dii-U Builder MOD)
+static constexpr int KB_COLS = 11, KB_ROWS = 5;  // rows 0..3: 11 keys; row 4: Accents/Sym, Space, Cancel, Accept
+static constexpr float KB_KW = 64.0f, KB_KH = 46.0f, KB_GAP = 6.0f;
+static constexpr float KB_START_X = (854.0f - (KB_COLS * KB_KW + (KB_COLS - 1) * KB_GAP)) / 2.0f;  // 45.0f
+static constexpr float KB_START_Y = 148.0f;
+static std::mutex kb_m;
+static std::atomic<bool> kb_active;
+static bool kb_network;
+static int kb_row = 1, kb_col = 0;
+static int kb_page = 1;  // 0 = lower, 1 = upper, 2 = accents/symbols
+static std::string kb_text;
 static swkbd::Request kb_req;
 
-// row 4's keys, by column
-static int kb_special(int col) { return col < 2 ? 0 : col < 6 ? 1 : col < 7 ? 2 : col < 8 ? 3 : 4; }
+// Row 4 actions: 0 = Accents/Sym (cols 0..1), 1 = Space (cols 2..6), 2 = Cancel (cols 7..8), 3 = Accept (cols 9..10)
+static int kb_row4_action(int col) { return col < 2 ? 0 : col < 7 ? 1 : col < 9 ? 2 : 3; }
+static int kb_row4_col(int act) { static constexpr int c[4] = {0, 2, 7, 9}; return c[std::clamp(act, 0, 3)]; }
 
-static void kb_press(int row, int col) {
-    const bool numpad = kb_req.numpad;
-    const int maxlen = kb_req.max_len > 0 ? std::min<int>(kb_req.max_len, sizeof kb_text - 1) : (int)sizeof kb_text - 1;
-    if (row < 4) {
-        const char c = k_kb_rows[kb_shift][row][col];
-        if (numpad && !(c >= '0' && c <= '9')) return;
-        if (kb_len < maxlen) {
-            kb_text[kb_len] = c;
-            kb_len = kb_len + 1;
-            kb_text[kb_len] = 0;
-        }
-        if (kb_shift && row > 0) kb_shift = 0;
-        return;
-    }
-    switch (kb_special(col)) {
-    case 0: kb_shift = !kb_shift; break;
-    case 1:
-        if (kb_len < maxlen && !numpad) {
-            kb_text[kb_len] = ' ';
-            kb_len = kb_len + 1;
-            kb_text[kb_len] = 0;
-        }
-        break;
+static int kb_units(const std::string &text) {
+    int units = 0;
+    for (unsigned char c : text)
+        if ((c & 0xc0) != 0x80) units += c >= 0xf0 ? 2 : 1;
+    return units;
+}
+
+static bool kb_confirmable(const swkbd::Request &request, const std::string &text) {
+    switch (request.valid) {
+    case 1: return !text.empty();
     case 2:
-        if (kb_len > 0) {
-            kb_len = kb_len - 1;
-            kb_text[kb_len] = 0;
-        }
-        break;
-    case 3:
-        if (kb_req.can_cancel) {
-            kb_active = false;
-            swkbd::finish("", false);
-        }
-        break;
-    default: {
-        // the game's own rules for what it accepts: don't offer to confirm what it would reject
-        bool blank = true;
-        for (int i = 0; i < kb_len; i++) blank &= kb_text[i] == ' ';
-        if ((kb_req.valid == 1 && kb_len == 0) || ((kb_req.valid == 2 || kb_req.valid == 3) && blank)) break;
-        if (kb_req.valid == 4 && kb_len != kb_req.max_len) break;
-        kb_active = false;
-        swkbd::finish(kb_text, true);
-        break;
+    case 3: return text.find_first_not_of(' ') != std::string::npos;
+    case 4: return kb_units(text) == request.max_len;
+    default: return true;
     }
+}
+
+static bool kb_accepts_str(const swkbd::Request &request, const std::string &text, const char *s) {
+    const size_t slen = strlen(s);
+    const size_t max_bytes = kb_network ? network_keyboard::limit() : 63;
+    if (text.size() + slen > max_bytes || (request.max_len > 0 && kb_units(text) >= request.max_len)) return false;
+    if (slen == 1 && s[0] >= '0' && s[0] <= '9') {
+        const auto digits = std::count_if(text.begin(), text.end(), [](char d) { return d >= '0' && d <= '9'; });
+        return !request.digits_limited || digits < request.max_digits;
     }
+    return !request.numpad && !(slen == 1 && s[0] == '%' && request.no_percent);
+}
+
+static void kb_backspace() {
+    if (!kb_text.empty()) {
+        size_t end = kb_text.size() - 1;
+        while (end && ((unsigned char)kb_text[end] & 0xc0) == 0x80) --end;
+        kb_text.resize(end);
+    }
+}
+
+static int kb_press(int row, int col) {
+    const int li = mod_ui::active_lang(kernel::g_system_language);
+    if (row < 4) {
+        const char *k = mod_ui::kKbLayouts[li].keys[kb_page][row][col];
+        if (k[0] == '\x01') { kb_backspace(); return 0; }
+        if (k[0] == '\x02') return kb_confirmable(kb_req, kb_text) ? 1 : 0;
+        if (k[0] == '\x03') { if (!kb_req.numpad) kb_page = (kb_page == 1 ? 0 : 1); return 0; }
+        if (kb_accepts_str(kb_req, kb_text, k)) {
+            kb_text += k;
+            if (kb_page == 1 && row > 0) kb_page = 0;  // auto-shift down after first uppercase letter
+        }
+        return 0;
+    }
+    switch (kb_row4_action(col)) {
+    case 0: if (!kb_req.numpad) kb_page = (kb_page == 2 ? 0 : 2); break;
+    case 1: if (kb_accepts_str(kb_req, kb_text, " ")) kb_text += ' '; break;
+    case 2: return kb_req.can_cancel ? -1 : 0;
+    default: return kb_confirmable(kb_req, kb_text) ? 1 : 0;
+    }
+    return 0;
 }
 
 bool keyboard_open() { return kb_active; }
 
 void keyboard_input(u32 pressed, bool touch_began, u16 x, u16 y) {
-    if (!kb_active) {
-        if (swkbd::pending(&kb_req)) {
-            size_t n = std::min(kb_req.initial.size(), sizeof kb_text - 1);
-            memcpy(kb_text, kb_req.initial.data(), n);
-            kb_text[n] = 0;
-            kb_len = (int)n;
-            kb_row = 1;
-            kb_col = 0;
-            kb_shift = 1;
-            kb_active = true;
+    int choice = 0;
+    std::string result;
+    {
+        std::lock_guard<std::mutex> lock(kb_m);
+        if (!kb_active) {
+            if (network_keyboard::fallback_pending()) {
+                kb_req = {};
+                kb_req.hint = network_keyboard::label();
+                kb_req.initial = network_keyboard::initial();
+                kb_req.max_len = network_keyboard::limit();
+                kb_req.password = network_keyboard::secret();
+                kb_req.numpad = network_keyboard::numeric();
+                kb_req.can_cancel = true;
+                kb_text = kb_req.initial;
+                kb_network = true;
+                kb_active = true;
+                kb_row = kb_req.numpad ? 0 : 1;
+                kb_col = 0;
+                kb_page = 0;
+            } else if (swkbd::pending(&kb_req)) {
+                kb_network = false;
+                size_t n = std::min<size_t>(kb_req.initial.size(), 63);
+                while (n && ((unsigned char)kb_req.initial[n] & 0xc0) == 0x80) --n;
+                kb_text.assign(kb_req.initial, 0, n);
+                kb_row = kb_req.numpad ? 0 : 1;
+                kb_col = 0;
+                kb_page = kb_req.numpad ? 0 : 1;
+                kb_active = true;
+            }
+            return;
         }
-        return;
+        if (touch_began) {
+            // Rows 0..3 keys
+            const float step_x = KB_KW + KB_GAP, step_y = KB_KH + KB_GAP;
+            const float grid_w = KB_COLS * KB_KW + (KB_COLS - 1) * KB_GAP;
+            const float by = KB_START_Y + 4.0f * step_y + 4.0f;
+            if (x >= KB_START_X && x <= KB_START_X + grid_w && y >= KB_START_Y && y < by - 4.0f) {
+                const int c = std::clamp((int)((x - KB_START_X) / step_x), 0, KB_COLS - 1);
+                const int r = std::clamp((int)((y - KB_START_Y) / step_y), 0, 3);
+                if (!kb_req.numpad || r == 0) {
+                    kb_row = r;
+                    kb_col = c;
+                    choice = kb_press(r, c);
+                    audio::menu_click();
+                }
+            } else if (y >= by && y <= by + 44.0f) {
+                // Bottom action row: Accents/Sym, Space, Cancel, Accept
+                const float x0 = KB_START_X;
+                const float sx0 = x0 + 132.0f, sx1 = x0 + 480.0f;
+                const float cx0 = sx1 + 8.0f, cx1 = sx1 + 128.0f;
+                const float ox0 = cx1 + 8.0f, ox1 = x0 + grid_w;
+                if (x >= x0 && x <= x0 + 124.0f) { kb_row = 4; kb_col = 0; choice = kb_press(4, 0); audio::menu_click(); }
+                else if (x >= sx0 && x <= sx1) { kb_row = 4; kb_col = 2; choice = kb_press(4, 2); audio::menu_click(); }
+                else if (x >= cx0 && x <= cx1) { kb_row = 4; kb_col = 7; choice = kb_press(4, 7); audio::menu_click(); }
+                else if (x >= ox0 && x <= ox1) { kb_row = 4; kb_col = 9; choice = kb_press(4, 9); audio::menu_click(); }
+            }
+        } else if (pressed) {
+            const int dy = !!(pressed & VPAD_BUTTON_DOWN) - !!(pressed & VPAD_BUTTON_UP);
+            const int dx = !!(pressed & VPAD_BUTTON_RIGHT) - !!(pressed & VPAD_BUTTON_LEFT);
+            if (dy) {
+                kb_row = kb_req.numpad ? (kb_row == 0 ? 4 : 0) : (kb_row + KB_ROWS + dy) % KB_ROWS;
+                if (kb_req.numpad && kb_row == 4) kb_col = std::max(kb_col, 7);
+                audio::menu_click();
+            }
+            if (dx) {
+                if (kb_row != 4) kb_col = (kb_col + KB_COLS + dx) % KB_COLS;
+                else {
+                    const int act = kb_row4_action(kb_col);
+                    kb_col = kb_row4_col((act + 4 + dx) % 4);
+                }
+                audio::menu_click();
+            }
+            if (pressed & VPAD_BUTTON_A) { choice = kb_press(kb_row, kb_col); audio::menu_click(); }
+            else if (pressed & VPAD_BUTTON_B) { kb_backspace(); audio::menu_click(); }
+            else if (pressed & VPAD_BUTTON_Y) { if (!kb_req.numpad) kb_page = (kb_page == 1 ? 0 : 1); audio::menu_click(); }
+            else if (pressed & VPAD_BUTTON_X) { choice = kb_press(4, 2); audio::menu_click(); }
+            else if (pressed & VPAD_BUTTON_PLUS) { choice = kb_press(4, 9); audio::menu_click(); }
+            else if (pressed & VPAD_BUTTON_MINUS) { choice = kb_press(4, 7); audio::menu_click(); }
+        }
+        if (choice) {
+            if (choice > 0) result = std::move(kb_text);
+            else kb_text.clear();
+            kb_active = false;
+        }
     }
-    if (touch_began) {
-        const int c = (int)((x - KB_X) / KB_W), r = (int)((y - KB_Y) / KB_H);
-        if (x >= KB_X && c < KB_COLS && y >= KB_Y && r < KB_ROWS) kb_press(r, c);
+    if (choice) {
+        if (kb_network) { kb_network = false; network_keyboard::fallback_finish(result, choice > 0); }
+        else swkbd::finish(result, choice > 0);
     }
-    if (pressed & VPAD_BUTTON_UP) kb_row = (kb_row + KB_ROWS - 1) % KB_ROWS;
-    if (pressed & VPAD_BUTTON_DOWN) kb_row = (kb_row + 1) % KB_ROWS;
-    if (pressed & VPAD_BUTTON_LEFT) kb_col = (kb_col + KB_COLS - 1) % KB_COLS;
-    if (pressed & VPAD_BUTTON_RIGHT) kb_col = (kb_col + 1) % KB_COLS;
-    if (pressed & VPAD_BUTTON_A) kb_press(kb_row, kb_col);
-    if (pressed & VPAD_BUTTON_B) kb_press(4, 6);       // delete
-    if (pressed & VPAD_BUTTON_Y) kb_press(4, 0);       // shift
-    if (pressed & VPAD_BUTTON_X) kb_press(4, 2);       // space
-    if (pressed & VPAD_BUTTON_PLUS) kb_press(4, 8);    // OK
 }
 
-static void draw_keyboard() {
+static bool draw_keyboard() {
+    if (!kb_active) return false;
+    swkbd::Request request;
+    std::string value;
+    int row, col, page;
+    bool confirm;
+    {
+        std::lock_guard<std::mutex> lock(kb_m);
+        if (!kb_active) return false;
+        request = kb_req;
+        value = request.password ? std::string(kb_units(kb_text), '*') : kb_text;
+        row = kb_row;
+        col = kb_col;
+        page = kb_page;
+        confirm = kb_confirmable(request, kb_text);
+    }
+    const int li = mod_ui::active_lang(kernel::g_system_language);
+    const auto &tr = mod_ui::kStrings[li];
     const u32 w = drc_cb->surface.width, h = drc_cb->surface.height;
+    const float W = (float)w, H = (float)h;
     GX2SetColorBuffer(drc_cb, GX2_RENDER_TARGET_0);
     cur_color = nullptr;
     begin_blit();
-    GX2SetViewport(0, 0, (float)w, (float)h, 0, 1);
+    GX2SetViewport(0, 0, W, H, 0, 1);
     GX2SetScissor(0, 0, w, h);
-    GX2SetPixelTexture(&black_tex, 0);
-    GX2SetPixelSampler(&blit_sampler, 0);
-    set_blit_colors(0, 0, 0, 0.98f, 0.9f, 0.62f);
-    draw_rect(w, h, KB_X, 0, KB_X + 640, 480, 0, 0, 1, 1);
-    set_blit_colors(0, 0, 0, 1, 1, 1);
-    draw_rect(w, h, KB_X + 16, 56, KB_X + 624, 136, 0, 0, 1, 1);
-    const auto key_rect = [&](float x0, float y0, float x1, float y1, bool selected) {
-        set_blit_colors(0, 0, 0, 0.35f, 0.2f, 0.05f);
-        draw_rect(w, h, x0 + 2, y0 + 2, x1 - 2, y1 - 2, 0, 0, 1, 1);
-        if (selected) set_blit_colors(0, 0, 0, 1.0f, 0.75f, 0.2f);
-        else set_blit_colors(0, 0, 0, 1.0f, 0.45f, 0.0f);
-        draw_rect(w, h, x0 + 5, y0 + 5, x1 - 5, y1 - 5, 0, 0, 1, 1);
-    };
-    for (int r = 0; r < 4; r++)
-        for (int c = 0; c < KB_COLS; c++) key_rect(KB_X + c * KB_W, KB_Y + r * KB_H, KB_X + (c + 1) * KB_W, KB_Y + (r + 1) * KB_H, r == kb_row && c == kb_col);
-    const int sel = kb_row == 4 ? kb_special(kb_col) : -1;
-    const float y4 = KB_Y + 4 * KB_H;
-    key_rect(KB_X, y4, KB_X + 2 * KB_W, y4 + KB_H, sel == 0);
-    key_rect(KB_X + 2 * KB_W, y4, KB_X + 6 * KB_W, y4 + KB_H, sel == 1);
-    key_rect(KB_X + 6 * KB_W, y4, KB_X + 7 * KB_W, y4 + KB_H, sel == 2);
-    key_rect(KB_X + 7 * KB_W, y4, KB_X + 8 * KB_W, y4 + KB_H, sel == 3);
-    key_rect(KB_X + 8 * KB_W, y4, KB_X + 10 * KB_W, y4 + KB_H, sel == 4);
-    GX2SetPixelTexture(&font_tex, 0);
-    GX2SetPixelSampler(&lut_sampler, 0);
     GX2SetColorControl(GX2_LOGIC_OP_COPY, 1, FALSE, TRUE);
-    GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD, FALSE, GX2_BLEND_MODE_ONE, GX2_BLEND_MODE_ZERO, GX2_BLEND_COMBINE_MODE_ADD);
-    set_blit_colors(0.1f, 0.05f, 0.0f, 0, 0, 0);
-    draw_text(w, h, kb_req.hint.empty() ? "Type here:" : kb_req.hint.c_str(), KB_X + 20, 22, 3);
-    draw_text(w, h, kb_text, KB_X + 30, 76, 6);
-    for (int r = 0; r < 4; r++)
-        for (int c = 0; c < KB_COLS; c++) {
-            const char t[2] = {k_kb_rows[kb_shift][r][c], 0};
-            draw_text(w, h, t, KB_X + c * KB_W + 20, KB_Y + r * KB_H + 12, 5);
+    GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD, FALSE,
+                       GX2_BLEND_MODE_ONE, GX2_BLEND_MODE_ZERO, GX2_BLEND_COMBINE_MODE_ADD);
+
+    const bool font = ui_font::load();
+    const auto pixel_scale = [](float size) { return std::max(1.0f, std::floor(size / 8)); };
+    const auto width = [&](const char *s, float size) { return font ? ui_font::width(s, size) : (float)strlen(s) * 6.0f * pixel_scale(size); };
+    const auto paint = [&](float r, float g, float b) {
+        GX2SetPixelTexture(&disk_tex, 0);
+        GX2SetPixelSampler(&blit_sampler, 0);
+        set_blit_colors(r, g, b, 0, 0, 0);
+    };
+    const auto fill = [&](float x0, float y0, float x1, float y1) { draw_rect(w, h, x0, y0, x1, y1, 0.5f, 0.5f, 0.5f, 0.5f); };
+    const auto text = [&](const char *s, float x, float y, float size, float r, float g, float b) {
+        set_blit_colors(r, g, b, 0, 0, 0);
+        if (!font) {
+            GX2SetPixelTexture(&font_tex, 0);
+            GX2SetPixelSampler(&lut_sampler, 0);
+            draw_text(w, h, s, std::floor(x), std::floor(y + (size - 7 * pixel_scale(size)) / 2), pixel_scale(size));
+            return;
         }
-    draw_text(w, h, kb_shift ? "ABC" : "abc", KB_X + 28, y4 + 16, 4);
-    draw_text(w, h, "Space", KB_X + 2 * KB_W + 68, y4 + 16, 4);
-    draw_text(w, h, "<", KB_X + 6 * KB_W + 18, y4 + 12, 5);
-    if (kb_req.can_cancel) draw_text(w, h, "X", KB_X + 7 * KB_W + 18, y4 + 12, 5);
-    draw_text(w, h, kb_req.ok.empty() ? "OK" : "OK", KB_X + 8 * KB_W + 42, y4 + 16, 4);
+        GX2SetPixelTexture(&ui_font::texture(), 0);
+        GX2SetPixelSampler(&blit_sampler, 0);
+        ui_font::Quad glyphs[64];
+        const int cnt = ui_font::quads(s, size, std::floor(x), std::floor(y), glyphs, 64);
+        for (int i = 0; i < cnt; ++i)
+            draw_rect(w, h, glyphs[i].x0, glyphs[i].y0, glyphs[i].x1, glyphs[i].y1, glyphs[i].u0, glyphs[i].v0, glyphs[i].u1, glyphs[i].v1);
+    };
+
+    // 1. Dark slate gradient background
+    for (int band = 0; band < 16; ++band) {
+        const float f = band / 15.0f;
+        paint(0.063f - 0.024f * f, 0.098f - 0.035f * f, 0.169f - 0.055f * f);
+        fill(0, 30.0f * band, W, 30.0f * (band + 1));
+    }
+    // 2. Header bar + Cyan -> Red accent stripe
+    paint(0.075f, 0.133f, 0.227f);
+    fill(0, 0, W, 48.0f);
+    paint(0.0f, 0.737f, 0.922f);
+    fill(0, 48.0f, W * 0.72f, 51.0f);
+    paint(0.878f, 0.106f, 0.141f);
+    fill(W * 0.72f, 48.0f, W, 51.0f);
+    text(tr.kb_title, 24.0f, 14.0f, 20.0f, 0.96f, 0.97f, 1.0f);
+    text(tr.kb_sub, W - 24.0f - width(tr.kb_sub, 14.0f), 17.0f, 14.0f, 0.57f, 0.63f, 0.74f);
+
+    // 3. Input preview box + counter pill
+    paint(0.149f, 0.204f, 0.294f);
+    draw_round_rect(w, h, 27.0f, 61.0f, W - 27.0f, 123.0f, 12.0f);
+    paint(0.051f, 0.086f, 0.149f);
+    draw_round_rect(w, h, 29.0f, 63.0f, W - 29.0f, 121.0f, 10.0f);
+    const char *hint = request.hint.empty() ? tr.kb_prompt : request.hint.c_str();
+    text(hint, 44.0f, 68.0f, 13.0f, 0.16f, 0.88f, 1.0f);
+
+    char cnt_buf[24];
+    const int cur_u = kb_units(kb_text);
+    const int max_u = request.max_len > 0 ? request.max_len : (kb_network ? (int)network_keyboard::limit() : 63);
+    snprintf(cnt_buf, sizeof cnt_buf, "%d / %d", cur_u, max_u);
+    paint(0.106f, 0.161f, 0.251f);
+    draw_round_rect(w, h, W - 118.0f, 79.0f, W - 44.0f, 105.0f, 13.0f);
+    text(cnt_buf, W - 118.0f + (74.0f - width(cnt_buf, 13.0f)) / 2.0f, 85.0f, 13.0f, 0.57f, 0.63f, 0.74f);
+
+    GX2SetScissor(42, 84, (u32)(W - 170), 34);
+    const float val_w = width(value.c_str(), 24.0f);
+    const float val_x = std::min(44.0f, W - 134.0f - val_w);
+    text(value.c_str(), val_x, 89.0f, 24.0f, 0.96f, 0.97f, 1.0f);
+    paint(0.0f, 0.737f, 0.922f);
+    fill(val_x + val_w + 4.0f, 90.0f, val_x + val_w + 6.5f, 113.0f);
+    GX2SetScissor(0, 0, w, h);
+
+    // 4. Keyboard container
+    paint(0.149f, 0.204f, 0.294f);
+    draw_round_rect(w, h, 27.0f, 133.0f, W - 27.0f, H - 51.0f, 16.0f);
+    paint(0.075f, 0.114f, 0.188f);
+    draw_round_rect(w, h, 29.0f, 135.0f, W - 29.0f, H - 53.0f, 14.0f);
+
+    // 5. 11x4 Keys
+    const float step_x = KB_KW + KB_GAP, step_y = KB_KH + KB_GAP;
+    const int vis_rows = request.numpad ? 1 : 4;
+    for (int r = 0; r < vis_rows; ++r) {
+        const float y = KB_START_Y + r * step_y;
+        for (int c = 0; c < KB_COLS; ++c) {
+            const float x = KB_START_X + c * step_x;
+            const char *k = mod_ui::kKbLayouts[li].keys[page][r][c];
+            const bool is_sel = (r == row && c == col);
+            const bool is_del = (k[0] == '\x01');
+            const bool is_ok = (k[0] == '\x02');
+            const bool is_sh = (k[0] == '\x03');
+            const char *disp = is_del ? "DEL" : is_ok ? "OK" : is_sh ? (page == 1 ? "MAY" : "may") : k;
+
+            if (is_sel) {
+                paint(0.0f, 0.737f, 0.922f);
+                draw_round_rect(w, h, x - 1.5f, y - 1.5f, x + KB_KW + 1.5f, y + KB_KH + 1.5f, 10.0f);
+                paint(0.063f, 0.176f, 0.243f);
+                draw_round_rect(w, h, x + 0.5f, y + 0.5f, x + KB_KW - 0.5f, y + KB_KH - 0.5f, 8.0f);
+            } else if (is_ok) {
+                paint(0.055f, 0.310f, 0.369f);
+                draw_round_rect(w, h, x, y, x + KB_KW, y + KB_KH, 8.0f);
+            } else if (is_del || is_sh) {
+                paint(0.133f, 0.192f, 0.290f);
+                draw_round_rect(w, h, x, y, x + KB_KW, y + KB_KH, 8.0f);
+            } else {
+                paint(0.106f, 0.153f, 0.239f);
+                draw_round_rect(w, h, x, y, x + KB_KW, y + KB_KH, 8.0f);
+            }
+            const float fsz = (is_del || is_ok || is_sh) ? 15.0f : 19.0f;
+            const float lw = width(disp, fsz);
+            if (is_sel || is_ok) text(disp, x + (KB_KW - lw) / 2.0f, y + (KB_KH - fsz) / 2.0f, fsz, 0.16f, 0.88f, 1.0f);
+            else text(disp, x + (KB_KW - lw) / 2.0f, y + (KB_KH - fsz) / 2.0f, fsz, 0.96f, 0.97f, 1.0f);
+        }
+    }
+
+    // 6. Bottom action row (Accents/Sym | Space | Cancel | Accept)
+    const float by = KB_START_Y + 4.0f * step_y + 4.0f, bh = 44.0f;
+    const float grid_w = KB_COLS * KB_KW + (KB_COLS - 1) * KB_GAP;
+    const float x0 = KB_START_X;
+    const float sx0 = x0 + 132.0f, sx1 = x0 + 480.0f;
+    const float cx0 = sx1 + 8.0f, cx1 = sx1 + 128.0f;
+    const float ox0 = cx1 + 8.0f, ox1 = x0 + grid_w;
+    const int sel_act = (row == 4) ? kb_row4_action(col) : -1;
+
+    struct ActBtn { float ax0, ax1; const char *lbl; float r, g, b, tr_, tg_, tb_; bool enabled; };
+    const ActBtn btns[4] = {
+        {x0, x0 + 124.0f, page == 2 ? tr.kb_abc : tr.kb_accents, 0.133f, 0.192f, 0.290f, 0.86f, 0.90f, 0.96f, !request.numpad},
+        {sx0, sx1, tr.kb_space, 0.106f, 0.153f, 0.239f, 0.57f, 0.63f, 0.74f, !request.numpad},
+        {cx0, cx1, request.cancel.empty() ? tr.kb_cancel : request.cancel.c_str(), 0.165f, 0.078f, 0.106f, 1.0f, 0.32f, 0.39f, request.can_cancel},
+        {ox0, ox1, request.ok.empty() ? tr.kb_accept : request.ok.c_str(), 0.0f, 0.737f, 0.922f, 0.03f, 0.07f, 0.10f, confirm},
+    };
+    for (int i = 0; i < 4; ++i) {
+        const auto &b = btns[i];
+        const bool is_sel = (sel_act == i);
+        if (is_sel) {
+            paint(0.0f, 0.737f, 0.922f);
+            draw_round_rect(w, h, b.ax0 - 2.0f, by - 2.0f, b.ax1 + 2.0f, by + bh + 2.0f, 11.0f);
+        }
+        if (b.enabled) paint(b.r, b.g, b.b);
+        else paint(0.14f, 0.17f, 0.23f);
+        draw_round_rect(w, h, b.ax0, by, b.ax1, by + bh, 10.0f);
+        const float fsz = 15.0f;
+        const float lw = width(b.lbl, fsz);
+        if (b.enabled) text(b.lbl, b.ax0 + (b.ax1 - b.ax0 - lw) / 2.0f, by + (bh - fsz) / 2.0f, fsz, b.tr_, b.tg_, b.tb_);
+        else text(b.lbl, b.ax0 + (b.ax1 - b.ax0 - lw) / 2.0f, by + (bh - fsz) / 2.0f, fsz, 0.42f, 0.47f, 0.56f);
+    }
+
+    // 7. Footer hints
+    const float fw = width(tr.kb_footer, 13.0f);
+    text(tr.kb_footer, (W - fw) / 2.0f, H - 34.0f, 13.0f, 0.57f, 0.63f, 0.74f);
+
     GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, drc_cb->surface.image, drc_cb->surface.imageSize);
     state_lost = true;
+    return true;
+}
+
+// ---- the Mii selector the game asks for (mii_select.h), on the GamePad
+static constexpr float MS_X = 28, MS_Y = 66, MS_W = 152, MS_H = 172, MS_GAP = 10;
+static constexpr float MS_FOOTER = 442, MS_L = 28, MS_R = 199, MS_SORT = 512, MS_BACK = 641, MS_CHOOSE = 741;
+static constexpr int MS_COLS = 5, MS_ROWS = 2, MS_PAGE = MS_COLS * MS_ROWS;
+static std::mutex ms_m;
+static u32 ms_next_layout;
+static std::atomic<u32> ms_presented_layout;
+static struct {
+    std::shared_ptr<const mii_select::Request> request;
+    std::shared_ptr<const std::vector<int>> by_name;
+    u32 layout = 0;
+    int sel = 0;
+    int row(int pos) const { return by_name ? (*by_name)[pos] : pos; }
+    int top() const { return sel / MS_PAGE * MS_PAGE; }
+} ms;
+
+bool mii_selector_open() {
+    std::lock_guard<std::mutex> lock(ms_m);
+    return !!ms.request;
+}
+
+void mii_selector_input(u32 pressed, bool touch_began, u16 x, u16 y) {
+    const auto request = mii_select::pending();
+    int pick = -2;
+    {
+        std::lock_guard<std::mutex> lock(ms_m);
+        if (request != ms.request) {
+            ms = {};
+            if (request && !request->entries.empty()) {
+                ms.request = request;
+                ms.layout = ++ms_next_layout;
+                ms.sel = std::clamp(request->initial, 0, (int)request->entries.size() - 1);
+            }
+            return;
+        }
+        if (!request) return;
+        const int n = (int)request->entries.size();
+        const bool layout_visible = ms.layout == ms_presented_layout.load();
+        if (touch_began && layout_visible && x >= MS_X && y >= MS_Y && y < MS_FOOTER) {
+            const float dx = x - MS_X, dy = y - MS_Y;
+            const int col = (int)(dx / (MS_W + MS_GAP)), row = (int)(dy / (MS_H + MS_GAP));
+            const int pos = ms.top() + row * MS_COLS + col;
+            if (col < MS_COLS && row < MS_ROWS && pos < n &&
+                dx - col * (MS_W + MS_GAP) < MS_W && dy - row * (MS_H + MS_GAP) < MS_H)
+                pick = ms.row(pos);
+        }
+        if (touch_began && y >= MS_FOOTER && y < 480) {
+            if (x >= MS_L && x < MS_L + 36) pressed |= VPAD_BUTTON_L;
+            if (x >= MS_R && x < MS_R + 36) pressed |= VPAD_BUTTON_R;
+            if (x >= MS_SORT && x < MS_BACK) pressed |= VPAD_BUTTON_Y;
+            if (x >= MS_BACK && x < MS_CHOOSE) pressed |= VPAD_BUTTON_B;
+            if (layout_visible && x >= MS_CHOOSE && x < 828) pressed |= VPAD_BUTTON_A;
+        }
+        if (pick == -2) {
+            const auto old_order = ms.by_name;
+            const int top = ms.top();
+            if ((pressed & VPAD_BUTTON_Y) && n > 1) {
+                const int row = ms.row(ms.sel);
+                if (ms.by_name) {
+                    ms.by_name.reset();
+                    ms.sel = row;
+                } else {
+                    auto sorted = std::make_shared<std::vector<int>>(n);
+                    for (int i = 0; i < n; ++i) (*sorted)[i] = i;
+                    std::stable_sort(sorted->begin(), sorted->end(), [&](int a, int b) {
+                        return request->entries[a].name < request->entries[b].name;
+                    });
+                    ms.sel = (int)(std::find(sorted->begin(), sorted->end(), row) - sorted->begin());
+                    ms.by_name = std::move(sorted);
+                }
+            }
+            const int dx = !!(pressed & VPAD_BUTTON_RIGHT) - !!(pressed & VPAD_BUTTON_LEFT);
+            const int dy = !!(pressed & VPAD_BUTTON_DOWN) - !!(pressed & VPAD_BUTTON_UP);
+            const int pos = ms.sel % MS_PAGE;
+            const int rows = (std::min(MS_PAGE, n - ms.top()) - 1) / MS_COLS + 1;
+            const int row = std::clamp(pos / MS_COLS + dy, 0, rows - 1);
+            const int col = std::clamp(pos % MS_COLS + dx, 0, MS_COLS - 1);
+            ms.sel = std::min(ms.top() + row * MS_COLS + col, n - 1);
+            const int page = !!(pressed & VPAD_BUTTON_R) - !!(pressed & VPAD_BUTTON_L);
+            const int next_page = std::clamp(ms.sel / MS_PAGE + page, 0, (n - 1) / MS_PAGE);
+            ms.sel = std::min(next_page * MS_PAGE + ms.sel % MS_PAGE, n - 1);
+            if (top != ms.top() || old_order != ms.by_name) ms.layout = ++ms_next_layout;
+            if (pressed & VPAD_BUTTON_A) pick = ms.row(ms.sel);
+            else if ((pressed & VPAD_BUTTON_B) && request->can_cancel) pick = -1;
+        }
+        if (pick != -2) ms = {};
+    }
+    if (pick != -2) mii_select::finish(*request, pick);
+}
+
+static bool draw_mii_selector(u32 &layout) {
+    // Redesigned 3Dii-U Builder MOD Mii Selector (matches L3 Settings, R3 Controller, Network & Keyboard aesthetic + Builder language)
+    const auto view = [] {
+        std::lock_guard<std::mutex> lock(ms_m);
+        return ms;
+    }();
+    if (!view.request) return false;
+    layout = view.layout;
+    const auto &request = *view.request;
+    const int li = mod_ui::active_lang(kernel::g_system_language);
+    const auto &mt = mod_ui::kMiiStrings[li];
+    const u32 w = drc_cb->surface.width, h = drc_cb->surface.height;
+    const float W = (float)w, H = (float)h;
+    const int n = (int)request.entries.size(), top = view.top(), count = std::min(MS_PAGE, n - top);
+    std::array<const char *, MS_PAGE + 1> labels{};
+    labels[0] = request.title.empty() ? mt.default_title : request.title.c_str();
+    for (int i = 0; i < count; ++i) {
+        const auto &name = request.entries[view.row(top + i)].name;
+        labels[1 + i] = name.empty() ? mt.unnamed_mii : name.c_str();
+    }
+#ifdef RECOMP_FFL_TRIAL
+    std::array<const mii_select::Request::Entry *, MS_PAGE> entries;
+    for (int i = 0; i < count; ++i) entries[i] = &request.entries[view.row(top + i)];
+    if (mii_face::prepare(view.layout, entries.data(), count)) restore_context();
+#endif
+    const bool font = ui_font::load();
+    if (font) ui_font::prepare(labels.data(), count + 1);
+    GX2SetColorBuffer(drc_cb, GX2_RENDER_TARGET_0);
+    cur_color = nullptr;
+    begin_blit();
+    GX2SetViewport(0, 0, W, H, 0, 1);
+    GX2SetScissor(0, 0, w, h);
+    GX2SetColorControl(GX2_LOGIC_OP_COPY, 1, FALSE, TRUE);
+    GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD, FALSE,
+                       GX2_BLEND_MODE_ONE, GX2_BLEND_MODE_ZERO, GX2_BLEND_COMBINE_MODE_ADD);
+    GX2SetPixelTexture(&disk_tex, 0);
+    GX2SetPixelSampler(&blit_sampler, 0);
+    const auto paint = [](float r, float g, float b) { set_blit_colors(r, g, b, 0, 0, 0); };
+    const auto fill = [&](float x0, float y0, float x1, float y1) {
+        draw_rect(w, h, x0, y0, x1, y1, 0.5f, 0.5f, 0.5f, 0.5f);
+    };
+    const auto rounded = [&](float x, float y, float wide, float tall, float radius) {
+        draw_round_rect(w, h, x, y, x + wide, y + tall, radius);
+    };
+
+    // 1. Dark slate vertical gradient background (matches all MOD menus)
+    for (int b = 0; b < 16; b++) {
+        const float f = b / 15.0f;
+        paint(0.063f - 0.024f * f, 0.098f - 0.035f * f, 0.169f - 0.055f * f);
+        fill(0, std::floor(H * b / 16), W, std::floor(H * (b + 1) / 16));
+    }
+    // 2. Header bar + Wii U Cyan -> Nintendo Red accent stripe
+    paint(0.075f, 0.133f, 0.227f);
+    fill(0, 0, W, 50);
+    paint(0.0f, 0.737f, 0.922f);
+    fill(0, 50, std::floor(W * 0.72f), 53);
+    paint(0.878f, 0.106f, 0.141f);
+    fill(std::floor(W * 0.72f), 50, W, 53);
+
+    // 3. Footer bar
+    paint(0.055f, 0.086f, 0.145f);
+    fill(0, MS_FOOTER - 6, W, H);
+    paint(0.149f, 0.204f, 0.294f);
+    fill(0, MS_FOOTER - 7, W, MS_FOOTER - 6);
+
+    // 4. Mii Cards (exact MS_X/MS_Y/MS_W/MS_H grid preserved for touch input)
+    for (int i = 0; i < count; ++i) {
+        const float x = MS_X + i % MS_COLS * (MS_W + MS_GAP), y = MS_Y + i / MS_COLS * (MS_H + MS_GAP);
+        const bool focused = top + i == view.sel;
+        if (focused) {
+            paint(0.0f, 0.737f, 0.922f);
+            rounded(x - 3, y - 3, MS_W + 6, MS_H + 6, 15);
+            paint(0.095f, 0.235f, 0.355f);
+        } else {
+            paint(0.149f, 0.204f, 0.294f);
+            rounded(x, y, MS_W, MS_H, 13);
+            paint(0.094f, 0.141f, 0.220f);
+        }
+        rounded(x + 2, y + 2, MS_W - 4, MS_H - 4, 11);
+        const float middle = x + MS_W / 2;
+#ifdef RECOMP_FFL_TRIAL
+        if (const auto *face = mii_face::texture(i)) {
+            paint(1, 1, 1);
+            GX2SetPixelTexture(face, 0);
+            draw_rect(w, h, middle - 63, y + 2, middle + 63, y + 128, 0, 0, 1, 1);
+            GX2SetPixelTexture(&disk_tex, 0);
+            continue;
+        }
+#endif
+        // Sleek circular Mii silhouette badge
+        paint(focused ? 0.12f : 0.13f, focused ? 0.31f : 0.19f, focused ? 0.45f : 0.29f);
+        draw_rect(w, h, middle - 46, y + 20, middle + 46, y + 112, 0, 0, 1, 1);
+        paint(focused ? 0.16f : 0.48f, focused ? 0.88f : 0.62f, focused ? 1.0f : 0.78f);
+        draw_rect(w, h, middle - 20, y + 36, middle + 20, y + 76, 0, 0, 1, 1);
+        rounded(middle - 28, y + 83, 56, 20, 10);
+    }
+
+    // 5. Footer action button pills (cyan primary A, slate secondary L/R/Y, red-tinted B)
+    paint(0.145f, 0.215f, 0.325f);
+    if (n > MS_PAGE) {
+        rounded(MS_L, MS_FOOTER + 5, 30, 25, 7);
+        rounded(MS_R, MS_FOOTER + 5, 30, 25, 7);
+    }
+    if (n > 1) rounded(MS_SORT, MS_FOOTER + 5, 25, 25, 12);
+    if (request.can_cancel) {
+        paint(0.45f, 0.16f, 0.20f);
+        rounded(MS_BACK, MS_FOOTER + 5, 25, 25, 12);
+    }
+    paint(0.0f, 0.737f, 0.922f);
+    rounded(MS_CHOOSE, MS_FOOTER + 5, 25, 25, 12);
+
+    // 6. Crisp vector typography (size <= 22 so Latin-1 accents render cleanly on both GamePad & TV)
+    GX2SetPixelTexture(font ? &ui_font::texture() : &font_tex, 0);
+    GX2SetPixelSampler(font ? &blit_sampler : &lut_sampler, 0);
+    const auto pixel_scale = [](float size) { return std::max(1.0f, size / 12); };
+    const auto width = [&](const char *s, float size) {
+        if (font) return ui_font::width(s, size);
+        int glyphs = 0;
+        for (; *s; ++s) glyphs += ((u8)*s & 0xC0) != 0x80;
+        return glyphs * 6 * pixel_scale(size);
+    };
+    const auto text = [&](const char *s, float x, float y, float size) {
+        if (!font) {
+            std::string ascii;
+            for (; *s; ++s) {
+                const u8 c = (u8)*s;
+                if (c < 0x80) ascii += *s;
+                else if (c >= 0xC0) ascii += '?';
+            }
+            const float scale = pixel_scale(size);
+            draw_text(w, h, ascii.c_str(), x, y + (size - 7 * scale) / 2, scale);
+            return;
+        }
+        ui_font::Quad q[64];
+        const int qc = ui_font::quads(s, size, x, y, q, 64);
+        for (int i = 0; i < qc; ++i)
+            draw_rect(w, h, q[i].x0, q[i].y0, q[i].x1, q[i].y1, q[i].u0, q[i].v0, q[i].u1, q[i].v1);
+    };
+    const auto centered = [&](const char *s, float x, float y, float size) { text(s, x - width(s, size) / 2, y, size); };
+
+    char number[32];
+    if (n >= 1000) snprintf(number, sizeof number, "%d,%03d Miis", n / 1000, n % 1000);
+    else snprintf(number, sizeof number, n == 1 ? "%d Mii" : "%d Miis", n);
+    const float num_w = width(number, 17);
+    const float xnumber = w - MS_X - num_w;
+    paint(0.16f, 0.88f, 1.0f);
+    text(number, xnumber, 16, 17);
+
+    GX2SetScissor((u32)MS_X, 0, (u32)std::max(1.0f, xnumber - MS_X - 16), 49);
+    paint(0.96f, 0.97f, 1.0f);
+    text(labels[0], MS_X, 13, 22);
+
+    for (int i = 0; i < count; ++i) {
+        const char *name = labels[1 + i];
+        const bool focused = top + i == view.sel;
+        const float x = MS_X + i % MS_COLS * (MS_W + MS_GAP), y = MS_Y + i / MS_COLS * (MS_H + MS_GAP);
+        const float size = std::clamp(20 * (MS_W - 16) / std::max(1.0f, width(name, 20)), 13.0f, 20.0f);
+        GX2SetScissor((u32)(x + 8), (u32)(y + 120), (u32)(MS_W - 16), (u32)(MS_H - 120));
+        paint(focused ? 1.0f : 0.88f, focused ? 1.0f : 0.92f, focused ? 1.0f : 0.98f);
+        centered(name, x + MS_W / 2, y + 132 + (20 - size) / 2, size);
+    }
+    GX2SetScissor(0, 0, w, h);
+
+    paint(0.75f, 0.84f, 0.95f);
+    snprintf(number, sizeof number, mt.page_fmt, top / MS_PAGE + 1, (n - 1) / MS_PAGE + 1);
+    centered(number, (MS_L + 30 + MS_R) / 2, MS_FOOTER + 8, 17);
+    if (n > 1) text(view.by_name ? mt.reset_txt : mt.sort_txt, MS_SORT + 31, MS_FOOTER + 8, 17);
+    if (request.can_cancel) text(mt.back_txt, MS_BACK + 31, MS_FOOTER + 8, 17);
+    paint(0.96f, 0.98f, 1.0f);
+    text(mt.choose_txt, MS_CHOOSE + 31, MS_FOOTER + 8, 17);
+
+    paint(1, 1, 1);
+    if (n > MS_PAGE) {
+        centered("L", MS_L + 15, MS_FOOTER + 8, 17);
+        centered("R", MS_R + 15, MS_FOOTER + 8, 17);
+    }
+    if (n > 1) centered("Y", MS_SORT + 12.5f, MS_FOOTER + 8, 17);
+    if (request.can_cancel) centered("B", MS_BACK + 12.5f, MS_FOOTER + 8, 17);
+    paint(0.03f, 0.08f, 0.12f);
+    centered("A", MS_CHOOSE + 12.5f, MS_FOOTER + 8, 17);
+
+    GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, drc_cb->surface.image, drc_cb->surface.imageSize);
+    state_lost = true;
+    return true;
+}
+
+static void mii_selector_scanout(u32 submitted_layout) {
+    static u32 layout, layout_swap;
+    if (submitted_layout == layout && layout == ms_presented_layout.load()) return;
+    u32 swaps = 0, flips = 0;
+    OSTime last_flip = 0, last_vsync = 0;
+    GX2GetSwapStatus(&swaps, &flips, &last_flip, &last_vsync);
+    if (submitted_layout != layout || (s32)(swaps - layout_swap) < 0) {
+        layout = submitted_layout;
+        layout_swap = swaps;
+    }
+    // Touch must use the page and sort order already on screen.
+    if ((s32)(flips - layout_swap) >= 0) ms_presented_layout.store(layout);
 }
 
 // The report is asked for by the frontend's thread and written by this one, between frames: the counters it prints and starts over are this
@@ -4753,6 +7278,38 @@ static std::atomic<bool> report_due;
 static std::atomic<float> report_draws_per_flip;
 static void write_report();
 
+static u32 lcd_buffer_size(u32 pa, u32 stride, u32 row_bytes) {
+    if (stride < row_bytes) return 0;
+    const u64 end = u64(pa) + u64(stride) * 399 + row_bytes;
+    if ((pa >= mem::VRAM_PADDR && end <= mem::VRAM_PADDR + mem::VRAM_SIZE) ||
+        (pa >= mem::FCRAM_PADDR && end <= mem::FCRAM_PADDR + mem::LINEAR_SIZE))
+        return (u32)(end - pa);
+    return 0;
+}
+
+// Observe each buffer independently so alternating stale GPU buffers don't look like CPU video.
+struct CpuLcdFrames {
+    struct Buffer {
+        u32 addr, layout;
+        u64 hash;
+        bool changed;
+    };
+    std::array<Buffer, 4> buffers{};
+    u32 next = 0;
+
+    bool observe(u32 addr, u32 layout, u64 hash) {
+        for (Buffer &b : buffers)
+            if (b.addr == addr) {
+                b.changed = b.layout == layout && (b.changed || b.hash != hash);
+                b.layout = layout;
+                b.hash = hash;
+                return b.changed;
+            }
+        buffers[next++ % buffers.size()] = {addr, layout, hash, false};
+        return false;
+    }
+};
+
 // The top screen as its LCD buffer holds it, for a game that brings it by no display transfer: Luigi's Mansion 2 draws its top screen in parts and
 // puts them together in the LCD buffer with texture copies. A 3DS's LCD just shows the buffer, so this does too: 240x400, read as a render target's
 // texture is (its last memory row the texture's first), so show_screen takes it as one. A game writes the buffer the LCD doesn't show and swaps to
@@ -4760,11 +7317,13 @@ static void write_report();
 static void show_lcd_from_memory() {
     gt_mark(GT_LCD, 0);
     static u32 shown_pa, shown_seq;
-    static u64 shown_drawn;
+    static u64 shown_drawn, shown_hash;
+    static u32 shown_layout;
+    static CpuLcdFrames cpu_frames;
     const kernel::FramebufferInfo f = kernel::gsp_framebuffer(0);
     const u32 pa = f.valid && f.addr_left ? mem::vaddr_to_paddr(f.addr_left) : 0;
     const u32 fmt = f.format & 7, bpp = fmt == 0 ? 4 : fmt == 1 ? 3 : 2;
-    const u32 stride = f.stride ? f.stride : 240 * bpp, size = stride * 400;
+    const u32 row_bytes = 240 * bpp, stride = f.stride ? f.stride : row_bytes;
     if (pa && std::find(std::begin(recent_top), std::end(recent_top), pa) == std::end(recent_top)) {
         static u32 next_top;
         recent_top[next_top++ % 4] = pa;
@@ -4783,14 +7342,16 @@ static void show_lcd_from_memory() {
         transfer_seq = memory_write_seq;
         transfer_drawn = gpu_writes;
         quiet = 0;
+        cpu_frames = {};
         return;
     }
     if (quiet < 60) {
         quiet++;
         return;
     }
-    const u8 *src = pa ? pptr(pa) : nullptr;
-    if (!src || stride < 240 * bpp) return;
+    const u32 size = fmt <= 4 ? lcd_buffer_size(pa, stride, row_bytes) : 0;
+    const u8 *src = size ? pptr(pa) : nullptr;
+    if (!src) return;
     // put together on the GPU (linear_copy_on_gpu): shown from there, never read back, unless the game has written over it since
     Surface *lcd = nullptr;
     for (auto &s : surfaces)
@@ -4802,6 +7363,9 @@ static void show_lcd_from_memory() {
         if (lcd->drawn <= transfer_drawn || (pa == shown_pa && lcd->drawn == shown_drawn)) return;
         shown_pa = pa;
         shown_drawn = lcd->drawn;
+        shown_seq = 0;
+        shown_layout = 0;
+        cpu_frames = {};
         flush_surface(*lcd);
         const float h = (float)lcd->tex_h, first_row = (float)((pa - lcd->addr) / stride);
         if (gxt()) LOG("[gxt] top screen from the LCD buffer put together on the GPU, %08x, from row %u of %08x\n", pa, (u32)first_row, lcd->addr);
@@ -4812,9 +7376,23 @@ static void show_lcd_from_memory() {
     u32 latest = 0;
     for (const MemoryWrite &w : memory_writes)
         if (w.seq && w.pa < pa + size && pa < w.pa + w.size) latest = std::max(latest, w.seq);
-    if (!latest || latest <= transfer_seq || (pa == shown_pa && latest == shown_seq)) return;
-    shown_pa = pa;
-    shown_seq = latest;
+    const u32 layout = stride * 8 + fmt;
+    u64 hash = 0;
+    if (!latest || latest <= transfer_seq) {
+        if (pa < mem::FCRAM_PADDR) return;
+        latest = 0;
+        // The CPU can decode directly into the LCD buffer without issuing a GPU command.
+        if (stride == row_bytes)
+            hash = hash_bytes(src, size);
+        else
+            for (u32 row = 0; row < 400; row++)
+                hash = hash * 31 + hash_bytes(src + size_t(row) * stride, row_bytes);
+        if (!cpu_frames.observe(pa, layout, hash)) return;
+        if (pa == shown_pa && shown_seq == 0 && shown_layout == layout && shown_hash == hash) return;
+    } else {
+        if (pa == shown_pa && latest == shown_seq) return;
+        cpu_frames = {};
+    }
     static GX2Texture tex[2];
     static u32 next;
     GX2Texture &t = tex[next++ & 1];  // the other may still be on its way to the TV
@@ -4836,6 +7414,11 @@ static void show_lcd_from_memory() {
         s.image = memalign(s.alignment, s.imageSize);
         if (!s.image) return;
     }
+    shown_pa = pa;
+    shown_seq = latest;
+    shown_layout = layout;
+    shown_hash = hash;
+    shown_drawn = 0;
     u8 *out = (u8 *)t.surface.image;
     const u32 pitch = t.surface.pitch * 4;
     for (u32 r = 0; r < 400; r++) {
@@ -4860,11 +7443,53 @@ static void show_lcd_from_memory() {
     top_shown = false;
 }
 
+static void show_bottom_lcd() {
+    const kernel::FramebufferInfo f = kernel::gsp_framebuffer(1);
+    const u32 pa = f.valid && f.addr_left ? mem::vaddr_to_paddr(f.addr_left) : 0;
+    if (!pa || !packed_bottom(f, f.format & 7)) return;
+    const u32 fmt = cbuf_to_pixfmt(f.format & 7);
+    Surface *shown = find_surface(pa, false, [&](const Surface &s) {
+        return s.lcd_bottom && s.linear && s.w == 240 && s.h == 320 && s.fmt == fmt && !s.guest_newer;
+    });
+    if (!shown || shown->drawn == shown_bottom_draw) return;
+    shown_bottom_draw = shown->drawn;
+    flush_surface(*shown);
+    const float height = (float)shown->tex_h;
+    if (gxt()) LOG("[gxt] GamePad from selected LCD %08x draw %llu\n", pa, (unsigned long long)shown_bottom_draw);
+    show_screen(1, &shown->tex, false, (height - 320) / height, 1);
+}
+
 // (the GPU thread, after each look at its queue) quiet: it had nothing to do for its whole wait. present_rule.h says when a frame is shown.
 void gfx_pump(bool quiet) {
+    const int pause = debug_menu_request.exchange(-1, std::memory_order_relaxed);
+    if (pause >= 0) { menu_is_open = pause != 0; LOG("[debug] menu pause %s\n", pause ? "on" : "off"); }
+    const int speed = debug_speed_request.exchange(0, std::memory_order_relaxed);
+    if (speed) { menu_speed = speed; kernel::set_clock_speed(speed); LOG("[debug] game speed %d%%\n", speed); }
+
+    if (av_timing_enabled()) {
+        static OSTime since;
+        static u32 polls, blanks, idle, held;
+        static u32 pictures[2];
+        const OSTime now = OSGetSystemTime();
+        ++polls;
+        blanks += vblank_pending ? 1 : 0;
+        idle += quiet ? 1 : 0;
+        held += present_rule.fresh && present_rule.on_swaps() && !present_rule.swapped_drawn() ? 1 : 0;
+        if (!since) since = now;
+        if (now - since >= OSSecondsToTicks(2)) {
+            LOG("[present-time] polls %u vblanks %u quiet %u held %u pictures %u/%u fresh %x frame %x swap_due %x since_swap %u\n",
+                polls, blanks, idle, held,
+                st_pictures[0] >= pictures[0] ? st_pictures[0] - pictures[0] : st_pictures[0],
+                st_pictures[1] >= pictures[1] ? st_pictures[1] - pictures[1] : st_pictures[1],
+                present_rule.fresh, present_rule.frame, present_rule.swap_due, present_rule.since_swap);
+            pictures[0] = st_pictures[0]; pictures[1] = st_pictures[1];
+            polls = blanks = idle = held = 0;
+            since = now;
+        }
+    }
     if (!vblank_pending) {
-        // the menu and the keyboard are drawn at a VBlank's look only, so while one is up nothing is shown in between
-        if (!menu_is_open && !kb_active && present_rule.between(quiet)) {
+        // the menu, the keyboard and the Mii list are drawn at a VBlank's look only, so while one is up nothing is shown in between
+        if (!menu_is_open && !kb_active && !mii_selector_open() && present_rule.between(quiet)) {
             screen_fresh = false;
             present();
         }
@@ -4872,16 +7497,40 @@ void gfx_pump(bool quiet) {
     }
     vblank_pending = false;
     show_lcd_from_memory();
+    show_bottom_lcd();
+    const OSTime install_start = wiiu::av_timing_enabled() ? OSGetSystemTime() : 0;
     install_compiled();
+    if (install_start) {
+        const auto elapsed = OSTicksToMicroseconds(OSGetSystemTime() - install_start);
+        if (elapsed >= 5000)
+            LOG("[pace-shader-install] %llu us\n", (unsigned long long)elapsed);
+    }
     if (report_due.exchange(false)) write_report();
     shader_compile_watch();
+    static bool chat_was_visible;
+    const bool chat_now=chat_visible();
+    if(chat_now || chat_was_visible)screen_fresh=true;
+    chat_was_visible=chat_now;
+    u32 mii_layout = 0;
     if (menu_is_open) {
         draw_menu();
+        if(network_menu::active() && network_keyboard::active()) {
+            if(!network_keyboard::draw()) draw_keyboard();
+            restore_context();
+        }
         screen_fresh = true;
-    } else if (kb_active) {
-        draw_keyboard();
+    } else if (ctrl_menu_is_open) {
+        draw_ctrl_menu();
+        screen_fresh = true;
+    } else if (draw_keyboard() || draw_mii_selector(mii_layout)) {
         screen_fresh = true;
     }
+#ifdef RECOMP_RESUMABLE
+    static bool saving_was_visible;
+    const bool saving_now=checkpoint::saving_to_disk();
+    if (saving_now || saving_was_visible) screen_fresh=true;
+    saving_was_visible=saving_now;
+#endif
     static u32 swaps_seen[2];  // each screen's swaps (services/gsp.cpp) up to the last VBlank's look
     unsigned swapped = 0;
     for (int s = 0; s < 2; s++) {
@@ -4889,13 +7538,28 @@ void gfx_pump(bool quiet) {
         if (swaps != swaps_seen[s]) swapped |= 1u << s;
         swaps_seen[s] = swaps;
     }
-    if (present_rule.vblank(screen_fresh, swapped, menu_is_open || kb_active)) {
+    if (present_rule.vblank(screen_fresh, swapped, menu_is_open || kb_active || mii_selector_open())) {
         screen_fresh = false;
         present();
+        if (mii_layout) mii_selector_scanout(mii_layout);
     }
 }
 
-void gfx_shutdown() { GX2DrawDone(); }
+void gfx_shutdown() {
+    gpu::vtx_flush_immediate();
+    gpu::vtx_finish_jobs();
+    gpu::gx2_flush_cpu_batch();
+    GX2DrawDone();
+#ifdef RECOMP_FFL_TRIAL
+    mii_face::release();
+#endif
+}
+
+void gfx_report_final() {
+    LOG("[gx2 final] native draws %llu, CPU batches %llu, fragment misses %llu, immediate native draws %llu, immediate CPU runs %llu\n",
+        (unsigned long long)gpu::st_draws, (unsigned long long)gpu::st_cpu_draws, (unsigned long long)gpu::st_ps_misses,
+        (unsigned long long)gpu::st_immediate_draws, (unsigned long long)gpu::vtx_immediate_cpu_runs);
+}
 
 // Back from the HOME Menu: the system took MEM1 and WHB has made its own buffers again, so the screens' render targets need
 // new memory too, in the order they first got it. What was in them is gone; the game draws them again every frame.
@@ -4944,11 +7608,29 @@ u64 gfx_flips() { return st_flips; }
 
 // (net thread) a switch from the PC, from now on
 bool gfx_set(const char *name, u32 v) {
-    if (!strcmp(name, "uberall")) uber_all = v;
+    if (!strcmp(name, "slicescale") && v <= 1) {
+        screen_slice_experiment.store(v != 0, std::memory_order_relaxed);
+        LOG("[gx2] screen-slice experiment %s; relaunch to restore already resized targets\n", v ? "enabled" : "disabled");
+    }
+    else if (!strcmp(name, "fbuv") && v <= 1) fallback_uv_select.store(v != 0, std::memory_order_relaxed);
+    else if (!strcmp(name, "fbextra") && v <= 1) { material_extension.store(v != 0, std::memory_order_relaxed); forget_ps = true; }
+    else if (!strcmp(name, "fbfast") && v <= 3) {
+        bounded_fallback.store(v, std::memory_order_relaxed);
+        forget_ps = true;
+    }
+    else if (!strcmp(name, "uberall") && v <= 1) {
+        uber_all.store(v != 0, std::memory_order_relaxed);
+    }
     else if (!strcmp(name, "uberfb")) {
         uber_fallback = v;
         forget_ps = true;
-    } else if (!strcmp(name, "cpuvs")) gxt_cpu_vs = v;
+    } else if (!strcmp(name, "pause") && v <= 1) debug_menu_request.store((int)v, std::memory_order_relaxed);
+    else if (!strcmp(name, "speed") && (v == 100 || v == 200 || v == 400)) debug_speed_request.store((int)v, std::memory_order_relaxed);
+    else if (!strcmp(name, "cpuvs")) gxt_cpu_vs = v;
+    else if (!strcmp(name, "poolspin") && v<=1) g_pool_idle_spin.store(v!=0,std::memory_order_relaxed);
+    else if (!strcmp(name, "vssimd") && v<=1) g_cpu_vs_simd.store(v!=0,std::memory_order_relaxed);
+    else if (!strcmp(name, "cpuattr") && v <= 15) gxt_cpu_attr = v;
+    else if (!strcmp(name, "drawtrace") && v <= 1) draw_trace_enabled = v;
     else if (!strcmp(name, "vtxcache")) {  // the vertex data cache (vtx_cached); off drops what it holds
         use_vtx_cache = v;
         if (!v) vtx_drop_all = true;  // by the GPU thread, at its next flip
@@ -4957,7 +7639,18 @@ bool gfx_set(const char *name, u32 v) {
     else if (!strcmp(name, "halfss")) half_ss = v;  // a target its transfer scales down is drawn at the smaller size (note_downscaled); from the next one made
     else if (!strcmp(name, "capfps")) cap_fps = v;  // the game's frames a second (frame_cap_wait); 0 for as fast as it goes
     else if (!strcmp(name, "gsshared")) g_gs_shared = v;  // geometry shader runs on two threads (vertex.cpp: gs_run_shared)
-    else if (!strcmp(name, "gputime")) gt_on = v;  // the GPU's own time per pass (gt_mark), in the [prof] lines
+    else if (!strcmp(name, "indexcache") && v <= 3) index_range_experiment.store(v, std::memory_order_relaxed);
+    else if (!strcmp(name, "nudge") && (v <= 50 || v == 100)) viewport_nudge_override.store(v == 100 ? -1 : (int)v, std::memory_order_relaxed);
+    else if (!strcmp(name, "copyrect") && v <= 1) copy_rect_experiment.store(v != 0, std::memory_order_relaxed);
+    else if (!strcmp(name, "materialframe") && v <= 1) capture_materials.store(v != 0, std::memory_order_relaxed);
+    else if (!strcmp(name, "shaderfocus")) shader_timing_filter.store(v, std::memory_order_relaxed);
+    else if (!strcmp(name, "gpushaders") && v <= 1) shader_gpu_timing.store(v != 0, std::memory_order_relaxed);
+    else if (!strcmp(name, "lightguard") && v <= 1) light_guard_experiment.store(v != 0, std::memory_order_relaxed);
+    else if (!strcmp(name, "cputime") && v <= 1) g_cpu_timing.store(v != 0, std::memory_order_relaxed);
+    else if (!strcmp(name, "gputime")) {  // the GPU's own time per pass (gt_mark), in the [prof] lines
+        gt_on = v;
+        live_gpu_timing.store(v != 0, std::memory_order_relaxed);
+    }
     else if (!strcmp(name, "dynres")) dyn_720 = v;           // the top screen's size follows the GPU at 720p too (dyn_res_update)
     else if (!strcmp(name, "toplevel")) dyn_force = v > 1 ? -1 : (int)v;  // 0 full size, 1 the lower, 2 as the GPU keeps up
     else if (!strcmp(name, "lowscale") && v >= 30 && v <= 100) dyn_low = v / 100.0f;  // the lower level's percent of full size each way
@@ -4989,13 +7682,18 @@ static void write_report() {
     static OSTime last_t;
     static u64 last_flips, last_draws, last_cpu_draws;
     static u32 last_busy;
+    static u32 last_lcd_swaps[2];
     const OSTime now = OSGetSystemTime();
-    const float secs = last_t ? OSTicksToMicroseconds(now - last_t) / 1e6f : 1;
+    const float secs = std::max(0.001f, OSTicksToMicroseconds(now - (last_t ? last_t : renderer_started)) / 1e6f);
     const float fps = (st_flips - last_flips) / secs;
     const float busy = last_t ? (gpu_busy_us - last_busy) / (secs * 1e6f) * 100 : 0;
     LOG("[gx2] %.1f fps, gpu thread %.0f%% busy, %.0f draws/s, %llu on CPU, %llu fragment misses, %llu textures uploaded (%llu KB, %.1f ms, %llu decoded on the GPU), %u KB textures, %u surfaces\n",
         fps, busy, (st_draws - last_draws) / secs, (unsigned long long)(st_cpu_draws - last_cpu_draws), (unsigned long long)st_ps_misses, (unsigned long long)st_uploads,
         (unsigned long long)(st_upload_bytes >> 10), st_upload_ms, (unsigned long long)st_gpu_decodes, (u32)(tex_memory >> 10), (u32)surfaces.size());
+    LOG("[gx2 immediate] native draws %llu, CPU shader runs %llu\n", (unsigned long long)st_immediate_draws, (unsigned long long)vtx_immediate_cpu_runs);
+    if (st_shipped_vs_reuses || st_shipped_ps_reuses)
+        LOG("[prof] duplicate shipped shader loads avoided: %u vertex, %u pixel\n", st_shipped_vs_reuses, st_shipped_ps_reuses);
+    st_shipped_vs_reuses = st_shipped_ps_reuses = 0;
     const float draws = std::max<float>((float)(st_draws - last_draws), 1.0f);
     auto us = [&](int k) { return (float)OSTicksToMicroseconds((u64)prof[k]) / draws; };
     const float flips = std::max<float>((float)(st_flips - last_flips), 1.0f);
@@ -5007,7 +7705,25 @@ static void write_report() {
         (list_ns - last_list_ns) / 1e6 / flips, ms(P_PRESENT), ms(P_WAIT), ms(P_SYNC), st_syncs / flips, st_luts / flips, draws / flips, ds_built / flips, st_flushes / flips, st_rehashes / flips, (u32)textures.size());
     last_list_ns = list_ns;
     LOG("[prof] the game's pictures a second: top screen %.1f, bottom screen %.1f\n", st_pictures[0] / secs, st_pictures[1] / secs);
+    // Swap requests (Azahar's application-FPS counter), changed LCD buffers,
+    // and copied pictures are different events. Log them together before
+    // treating a 30-picture rate as 30 frames of guest execution.
+    static kernel::GspFrameStats previous_flow{};
+    const auto flow = kernel::gsp_frame_stats();
+    LOG("[frame-flow] per second: vblank %.1f; swap requests top %.1f bottom %.1f; buffer changes top %.1f bottom %.1f; copies top %.1f bottom %.1f; presents %.1f\n",
+        (u32)(flow.vblanks - previous_flow.vblanks) / secs,
+        (u32)(flow.requests[0] - previous_flow.requests[0]) / secs, (u32)(flow.requests[1] - previous_flow.requests[1]) / secs,
+        (u32)(flow.changes[0] - previous_flow.changes[0]) / secs, (u32)(flow.changes[1] - previous_flow.changes[1]) / secs,
+        st_pictures[0] / secs, st_pictures[1] / secs, fps);
+    previous_flow = flow;
+    const u32 top_swaps = kernel::gsp_swaps(0), bottom_swaps = kernel::gsp_swaps(1);
+    LOG("[prof] compositions/s: top %.1f, bottom %.1f | guest LCD swaps/s: top %.1f, bottom %.1f\n",
+        st_pictures[0] / secs, st_pictures[1] / secs, (top_swaps - last_lcd_swaps[0]) / secs, (bottom_swaps - last_lcd_swaps[1]) / secs);
+    last_lcd_swaps[0] = top_swaps;
+    last_lcd_swaps[1] = bottom_swaps;
     st_pictures[0] = st_pictures[1] = 0;
+    LOG("[prof] VBlanks a top screen picture stayed up: 0 (never shown) %u, 1 %u, 2 %u, 3 %u, 4+ %u\n", st_pace[0], st_pace[1], st_pace[2], st_pace[3], st_pace[4]);
+    memset(st_pace, 0, sizeof st_pace);
     {
         u64 surf = 0;
         for (const auto &x : surfaces) surf += x->mem1 ? 0 : (x->depth ? x->db.surface.imageSize : x->cb.surface.imageSize);
@@ -5025,10 +7741,29 @@ static void write_report() {
             n += snprintf(line + n, sizeof line - n, " (of which the vertex shader %.2f ms, the geometry shader's runs %.2f ms, of those about %.2f ms its EMITs: %.0f primitives)",
                           vtx_cpu.geometry_vs_ms / flips, vtx_cpu.geometry_gs_ms / flips, vtx_cpu.geometry_emit_ms / flips, vtx_cpu.geometry_prims / flips);
         if (n) LOG("[vtx] shaded on the CPU, per flip%s\n", line);
+        if (gpu_fallback_draws[0] || gpu_fallback_draws[1] || gpu_fallback_draws[2] || gpu_fallback_draws[3])
+            LOG("[fallback-route] missing vertex %llu; forced CPU %llu; missing geometry %llu; GPU resource limit %llu; CPU shader SIMD %u\n",
+                (unsigned long long)gpu_fallback_draws[0],(unsigned long long)gpu_fallback_draws[1],(unsigned long long)gpu_fallback_draws[2],(unsigned long long)gpu_fallback_draws[3],(unsigned)g_cpu_vs_simd.load());
+        for(auto &count:gpu_fallback_draws)count=0;
+        vtx_report_hotspots();
         vtx_cpu = {};
     }
+    LOG("[fragment-route] specialized %llu; generic unlit %llu lit %llu; simple %llu; material %llu; lighting %llu; extension %llu; bounded %u; forced %u\n",
+        (unsigned long long)st_fragment_specialized, (unsigned long long)st_fragment_fallback[0],
+        (unsigned long long)st_fragment_fallback[1], (unsigned long long)st_fragment_simple, (unsigned long long)st_material_draws, (unsigned long long)st_lighting_draws, (unsigned long long)st_extension_draws,
+        (unsigned)bounded_fallback.load(std::memory_order_relaxed), (unsigned)uber_all.load(std::memory_order_relaxed));
+    for (u32 lit = 0; lit < 2; ++lit) for (u32 stages = 0; stages <= 6; ++stages) for (u32 bucket = 0; bucket < 5; ++bucket) {
+        auto &count = st_fallback_shape[lit][stages][bucket];
+        if (count) LOG("[fragment-family] lit %u stages %u light_cap %u draws %llu\n", lit, stages, kUberLightCaps[bucket], (unsigned long long)count);
+        count = 0;
+    }
+    st_extension_draws = st_lighting_draws = st_material_draws = st_fragment_specialized = st_fragment_simple = st_fragment_fallback[0] = st_fragment_fallback[1] = 0;
     LOG("[prof] vertex data per draw: %.1f streams, %.0f vertices, %.1f KB; %.0f%% of streams from the cache (%u entries, %u KB)\n", st_attr_streams / draws,
         st_attr_verts / draws, st_attr_bytes / 1024.0 / draws, 100.0 * st_vtx_hits / std::max<u64>(st_vtx_hits + st_vtx_misses, 1), (u32)vtx_cache.size(), (u32)(vtx_cache_size >> 10));
+    LOG("[index-range] hits %llu misses %llu; CPU storage %u KB; enabled %u\n",
+        (unsigned long long)index_range_hits,(unsigned long long)index_range_misses,
+        (unsigned)(index_ranges.bytes()>>10),(unsigned)index_range_experiment.load(std::memory_order_relaxed));
+    index_range_hits=index_range_misses=0;
     st_attr_verts = st_attr_bytes = st_attr_streams = st_vtx_hits = st_vtx_misses = 0;
     if (ds_built > 10 * flips) {  // states built by the hundred per flip: which registers keep changing between the builds
         char line[200] = "";
@@ -5055,7 +7790,7 @@ static void write_report() {
         char line[400] = "";
         int w = 0;
         for (u32 i = 0; i < k && i < 12 && w < 360; i++) {
-            w += snprintf(line + w, sizeof line - w, " | %s %08x %.2f ms (%.1fx)", gt_kind_name[sum[i].kind], sum[i].tag, ms(sum[i].ticks), sum[i].count / n);
+            w += snprintf(line + w, sizeof line - w, " | %s %08llx %.2f ms (%.1fx)", gt_kind_name[sum[i].kind], (unsigned long long)sum[i].tag, ms(sum[i].ticks), sum[i].count / n);
         }
         LOG("[prof] GPU per flip: busy %.1f ms of %.1f ms, over %u flips%s\n", ms(gt_busy), ms(gt_span), (u32)gt_frames, line);
         gt_reset = true;
@@ -5077,17 +7812,20 @@ static void write_report() {
 
 void touch_to_bottom(u16 x, u16 y, bool &touch, u16 &tx, u16 &ty) {
     u32 px, py;
-    const bool ok = stretch_fill ? screens::pad_touch_fill(pad_layout, x, y, 854, 480, px, py)
-                                 : screens::pad_touch(pad_layout, x, y, 854, 480, px, py);
-    if (!ok) return;  // not on the bottom screen
+    if (!screens::pad_touch(pad_layout, x, y, 854, 480, px, py)) return;  // not on the bottom screen
     touch = true;
     tx = (u16)px;
     ty = (u16)py;
 }
+// The game gets nothing while the menu, the keyboard or the Mii list is up, nor the press or touch that closed one (an A that picked a Mii
+// would be the game's next A) until everything is let go
 void input_override(u32 &buttons, bool &touch, u16 &tx, u16 &ty) {
     (void)tx;
     (void)ty;
-    if (menu_is_open || kb_active) {
+    static bool held_back;
+    if (menu_is_open || kb_active || mii_selector_open()) held_back = true;
+    else if (!buttons && !touch) held_back = false;
+    if (held_back) {
         buttons = 0;
         touch = false;
     }

@@ -12,4 +12,4 @@ constexpr uint32_t distance(uint32_t write, uint32_t play, uint32_t ring) {
 constexpr uint32_t queued(uint32_t raw, uint32_t ring) {
     return raw > ring / 2 ? 0 : raw;
 }
-}  // namespace audio_ring
+} // namespace audio_ring

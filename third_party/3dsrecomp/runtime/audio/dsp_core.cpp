@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "../audio_iface.h"
+#include "../checkpoint.h"
 #include "dsp_hle.h"
 #include "host.h"
 
@@ -28,6 +29,7 @@ struct Dsp {
     u64 frames = 0;
     u16 last_counter = 0;  // the game's newest frame counter at the last frame
     bool fresh = true;     // the last frame worked on a frame the game submitted since the one before
+    u32 timed_frames = 0, reused = 0, unseen = 0, stale_run = 0, max_stale = 0;
 };
 
 Dsp &dsp() {
@@ -86,11 +88,11 @@ void reset_pipes(Dsp &d) {
 }
 
 void initialize(Dsp &d) {
+    d.last_counter = 0;
+    d.fresh = false;
     memset(dsp_ram(), 0, kDspRamSize);
     d.mixer.reset();
     for (auto &s : d.sources) s.reset();
-    d.last_counter = 0;
-    d.fresh = true;
     reset_pipes(d);
 }
 
@@ -114,7 +116,7 @@ void wakeup(Dsp &d) {
 // its voices have queued, as a 3DS's DSP goes on playing whatever the game does, but leaves the shared memory's settings and status alone: the
 // game may be in the middle of them, and a status it never read would lose it a "buffer finished" (a stream then reloads a buffer still
 // queued and the game hangs walking the voice's list). The next frame it takes reports what happened meanwhile.
-StereoFrame generate_frame(Dsp &d, bool seen, bool force_fresh) {
+StereoFrame generate_frame(Dsp &d, bool seen) {
     const int ri = read_region_index();
     if (g_verbose >= 3) {  // which region the game submitted, and both frame counters, when that changes
         static u32 last = ~0u;
@@ -127,17 +129,24 @@ StereoFrame generate_frame(Dsp &d, bool seen, bool force_fresh) {
 
     // Has the game submitted a frame since the last one (or none yet)? Only such a frame's status goes to the game, with an interrupt
     // (services/dsp.cpp: dsp_tick), as on a 3DS, where every frame works on one the game submitted just before. A frame between two of
-    // its submissions only plays on: waking nn::snd twice for the same frame_counter causes it to re-queue active wave buffers and hang
-    // walking a cyclic voice list. Before the game writes its first frame_counter (both regions == 0), every seen frame is fresh.
+    // its submissions only plays on: its status would go into the region the game may still be reading (it reads the one it doesn't
+    // submit next), and a status changing halfway through gave Luigi's Mansion: Dark Moon one channel of a stereo stream newer news
+    // than the other. The stream then queued a buffer again that was still in the second channel's list, and the game hung walking it.
+    // A frame the game doesn't take (seen) is never fresh, and leaves the game's submission to the frame it does take.
     const u16 counter = frame_counter(ri);
-    d.fresh = seen && (force_fresh || counter != d.last_counter || (frame_counter(0) == 0 && frame_counter(1) == 0));
-    if (d.fresh) d.last_counter = counter;
+    d.fresh = seen && (counter != d.last_counter || (frame_counter(0) == 0 && frame_counter(1) == 0));
+    if (seen) d.last_counter = counter;
+    d.timed_frames++;
+    d.reused += !d.fresh;
+    d.unseen += !seen;
+    d.stale_run = d.fresh ? 0 : d.stale_run + 1;
+    d.max_stale = std::max(d.max_stale, d.stale_run);
 
     std::array<QuadFrame, 3> mixes{};
     for (int i = 0; i < kNumSources; i++) {
         s16 coeffs[16];
         for (int c = 0; c < 16; c++) coeffs[c] = rd.adpcm_coeffs[i][c];
-        SourceStatus s = d.sources[i].tick(rd.source_config[i], coeffs, seen, d.fresh);
+        SourceStatus s = d.sources[i].tick(rd.source_config[i], coeffs, d.fresh, d.fresh);
         if (d.fresh) memcpy(&wr.source_status[i], &s, sizeof(s));
         for (int m = 0; m < 3; m++) d.sources[i].mix_into(mixes[m], m);
     }
@@ -171,12 +180,12 @@ StereoFrame generate_frame(Dsp &d, bool seen, bool force_fresh) {
         }
     }
 
-    d.mixer.tick(rd.dsp_config, rd.intermediate, wr.intermediate, mixes);
+    d.mixer.tick(rd.dsp_config, rd.intermediate, wr.intermediate, mixes, d.fresh);
     DspStatusBlock status{};
     if (d.fresh) memcpy(&wr.dsp_status, &status, sizeof(status));
 
     StereoFrame out = d.mixer.output();
-    for (int f = 0; f < kFrameSamples; f++) {
+    for (int f = 0; d.fresh && f < kFrameSamples; f++) {
         wr.final_samples[f][0] = out[f][0];
         wr.final_samples[f][1] = out[f][1];
     }
@@ -190,6 +199,9 @@ StereoFrame generate_frame(Dsp &d, bool seen, bool force_fresh) {
 
 namespace audio {
 using namespace hle;
+#ifdef RECOMP_RESUMABLE
+static u64 checkpoint_codec_epoch;
+#endif
 
 // Builds without a decoder give silence, so that choosing those tracks can't leave the game waiting: port/aac/aac_ffmpeg.cpp has the real ones.
 extern "C" __attribute__((weak, noinline)) void aac_host_reset() {}
@@ -244,6 +256,9 @@ static void aac_request(Dsp &d, const u8 *data) {
 }
 
 void pipe_write(u32 pipe, const u8 *data, u32 size) {
+#ifdef RECOMP_RESUMABLE
+    if (pipe == 3) ++checkpoint_codec_epoch;
+#endif
     Dsp &d = dsp();
     std::lock_guard lk(d.lock);
     if (pipe == 3 && size == 32) {
@@ -311,17 +326,44 @@ u16 recv_data(u32 /*reg*/) {
     return d.power == Power::On ? 0 : 1;
 }
 
-bool tick(bool seen, bool *fresh, bool force_fresh) {
+bool tick(bool seen, bool *fresh) {
     Dsp &d = dsp();
     StereoFrame out;
     {
         std::lock_guard lk(d.lock);
         if (d.power != Power::On) return false;
-        out = generate_frame(d, seen, force_fresh);
+        out = generate_frame(d, seen);
         if (fresh) *fresh = d.fresh;
     }
     host_output(out.data(), out.size());
     return true;
 }
+
+void report_dsp_timing() {
+    Dsp &d = dsp();
+    std::unique_lock lk(d.lock, std::try_to_lock);
+    if (!lk.owns_lock()) { LOG("[dsp-time] source snapshot skipped: IPC busy\n"); return; }
+    LOG("[dsp-time] frames %u reused %u unseen %u max consecutive stale %u\n", d.timed_frames, d.reused, d.unseen, d.max_stale);
+    for (unsigned i = 0; i < d.sources.size(); ++i) d.sources[i].report_timing(i);
+    d.timed_frames = d.reused = d.unseen = d.max_stale = 0;
+}
+
+
+#ifdef RECOMP_RESUMABLE
+void checkpoint_audio(checkpoint::Image &im) {
+    const auto epoch = checkpoint_codec_epoch;
+    im.validate.push_back([epoch] {
+        if (checkpoint_codec_epoch == epoch) return true;
+        LOG("[state] validation failed: native-codec epoch %llu -> %llu\n", (unsigned long long)epoch, (unsigned long long)checkpoint_codec_epoch);
+        return false;
+    });
+    Dsp &d = dsp();
+    std::lock_guard lock(d.lock);
+    im.take(d.power); for (auto &pipe : d.pipes) im.take(pipe);
+    im.take(d.sources); im.take(d.mixer); im.take(d.backup_ram);
+    im.take(d.backup_sources); im.take(d.backup_mixer);
+    im.take(d.frames); im.take(d.last_counter); im.take(d.fresh);
+}
+#endif
 
 }  // namespace audio

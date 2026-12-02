@@ -1,7 +1,6 @@
 // The Wii U frontend: guest threads share core 1 (the 2 MB L2), the GPU work runs on core 2, input and audio on core 0.
 // VBlank timing mirrors runtime/frontend.cpp. Files: the game in the title's content, saves in the title's save storage on the console (save_storage.cpp); the log goes to the PC over the network (net_console.cpp).
 #include <coreinit/context.h>
-#include <coreinit/core.h>
 #include <coreinit/debug.h>
 #include <coreinit/dynload.h>
 #include <coreinit/event.h>
@@ -16,9 +15,11 @@
 #include <gx2/event.h>
 #include <proc_ui/procui.h>
 #include <sysapp/launch.h>
+#include <sysapp/title.h>
 #include <sys/stat.h>
 #include <malloc.h>
 #include <nn/act.h>
+#include <nn/save/save.h>
 #include <padscore/kpad.h>
 #include <padscore/wpad.h>
 #include <unistd.h>
@@ -26,6 +27,7 @@
 #include <whb/gfx.h>
 #include <whb/proc.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <csetjmp>
@@ -44,10 +46,21 @@
 #include "gpu_iface.h"
 #include "kernel.h"
 #include "loader.h"
+#include "menu_shortcut.h"
+#include "mod_ui.h"
+#include "network_menu.h"
+#include "network_keyboard.h"
+#include "network_settings.h"
+#include "wup_update_guard.h"
+#include "motion_input.h"
 #include "service.h"
 #include "services/services.h"
 #include "settings.h"
+#include "save_backup.h"
 #include "wiiu.h"
+#include "physical_file.h"
+#include "shader_compile.h"
+#include "checkpoint.h"
 
 static const char *const CONTENT_DIR = "fs:/vol/content";
 void rt_log_sync();
@@ -60,9 +73,33 @@ static char crash_msg[512];
 static OSTime trace_start;
 static const char *volatile trace_stage = "before main";
 
+// (measuring builds) the start, step by step, in sd:/3dii-u/<title id>/start.txt, each line written and closed at once from the first line of
+// main on, before the log is up: a title that stops starting (a console's error 199-9999 on a new title) still says how far it got
+static void start_mark(const char *what) {
+    static bool done;
+    if (!kMeasure || done) return;
+    static char path[80];
+    if (!path[0]) {
+        char dir[64];
+        snprintf(dir, sizeof dir, "fs:/vol/external01/3dii-u/%016llx", (unsigned long long)OSGetTitleID());
+        mkdir("fs:/vol/external01/3dii-u", 0777);
+        mkdir(dir, 0777);
+        snprintf(path, sizeof path, "%s/start.txt", dir);
+        remove(path);
+    }
+    if (FILE *f = fopen(path, "a")) {
+        fprintf(f, "%u ms %s\n", (u32)OSTicksToMilliseconds(OSGetSystemTime() - trace_start), what);
+        fclose(f);
+    }
+    done = !strcmp(what, "the game is drawing");
+}
+
 static void stage(const char *name) {
     trace_stage = name;
-    LOG("[stage] %s at %u ms\n", name, (u32)OSTicksToMilliseconds(OSGetSystemTime() - trace_start));
+    const u32 elapsed = OSTicksToMilliseconds(OSGetSystemTime() - trace_start);
+    OSReport("[3dii-u startup] %s at %u ms\n", name, elapsed);
+    LOG("[stage] %s at %u ms\n", name, elapsed);
+    start_mark(name);
 }
 
 static char last_note[80];
@@ -83,9 +120,15 @@ static volatile u32 file_op;
 static volatile OSTime file_since;
 
 void wiiu::fs_begin(u32 op) {
+    const OSTime wait_started = kMeasure ? OSGetSystemTime() : 0;
     OSLockMutex(&file_m);
-    file_since = OSGetSystemTime();
+    const OSTime acquired = OSGetSystemTime();
+    file_since = acquired;
     file_op = op;
+    if (kMeasure) {
+        const u32 waited = (u32)OSTicksToMilliseconds(acquired - wait_started);
+        if (waited >= 16) LOG("[fs] operation %04x waited %u ms for storage\n", op, waited);
+    }
 }
 
 void wiiu::fs_end() {
@@ -121,7 +164,7 @@ void frontend_live_text(const std::string &) {}
 // itself, as if the system had said so: what a game does as it closes then runs in a check too.
 static volatile bool route_quit;
 void frontend_live_key(const std::string &key) {  // a route's "KEY <name>"
-    if (key == "menu") wiiu::menu_input(VPAD_BUTTON_STICK_L);  // as a click of the left stick: opens the options menu, or closes it
+    if (key == "menu") wiiu::menu_input(0, true);
     if (key != "quit") return;
     if (wiiu::debug_flag("cemu")) route_quit = true;
     else wiiu::menu_quit_now();
@@ -139,14 +182,43 @@ void frontend_init() {
 static OSThread *spawn(OSThreadEntryPointFn fn, int core, int prio, u32 stack_size, const char *name) {
     auto *t = (OSThread *)memalign(16, sizeof(OSThread));
     void *stack = memalign(16, stack_size);
-    const OSThreadAttributes attr = core == 0 ? OS_THREAD_ATTRIB_AFFINITY_CPU0 : core == 1 ? OS_THREAD_ATTRIB_AFFINITY_CPU1 : OS_THREAD_ATTRIB_AFFINITY_CPU2;
+    const OSThreadAttributes attr = core < 0 ? OS_THREAD_ATTRIB_AFFINITY_ANY : core == 0 ? OS_THREAD_ATTRIB_AFFINITY_CPU0 : core == 1 ? OS_THREAD_ATTRIB_AFFINITY_CPU1 : OS_THREAD_ATTRIB_AFFINITY_CPU2;
     if (!OSCreateThread(t, fn, 0, nullptr, (u8 *)stack + stack_size, stack_size, prio, attr)) FATAL("cannot create thread %s\n", name);
     OSSetThreadName(t, name);
     OSResumeThread(t);
     return t;
 }
 
-static volatile bool quitting, gpu_parked, audio_parked, gfx_may_close;
+static volatile bool quitting, quit_complete, gpu_parked, audio_parked, gfx_may_close, gpu_done;
+static OSEvent video_job, video_done;
+static OSMutex video_mutex;
+static void (*video_work)(void *);
+static void *video_context;
+static std::atomic<bool> video_worker_enabled{false};
+
+void wiiu::set_video_worker(bool enabled) { video_worker_enabled.store(enabled); }
+
+static int video_thread(int, void *) {
+    for (;;) {
+        OSWaitEvent(&video_job);
+        video_work(video_context);
+        OSSignalEvent(&video_done);
+    }
+    return 0;
+}
+
+bool wiiu::video_conversion_worker(void (*work)(void *), void *context) {
+    if (!video_worker_enabled.load()) return false;
+    // Called outside the guest kernel lock. The caller's context stays alive
+    // until conversion completes; serialize requests before publishing it.
+    OSLockMutex(&video_mutex);
+    video_work = work;
+    video_context = context;
+    OSSignalEvent(&video_job);
+    OSWaitEvent(&video_done);
+    OSUnlockMutex(&video_mutex);
+    return true;
+}
 static volatile bool gpu_pause, foreground_back;
 #ifdef LAYTON_PROF
 extern "C" BOOL GfxHeapInitMEM1();
@@ -165,6 +237,7 @@ static volatile int home_release_ms = -1;
 // This runs on the GPU thread's core with a higher priority than WHB's own callback, which frees the screens' memory and waits for the GPU from a thread that can stop the GPU thread
 // anywhere, even in the middle of a command. On a console both used to run while the game kept drawing, and the GPU thread was still at it when GX2 went away a second later.
 static uint32_t on_release(void *) {
+    wiiu::camera_pause(true);
     const OSTime t0 = OSGetSystemTime();
     foreground_back = false;
     kernel::gx_hold = true;
@@ -179,6 +252,7 @@ static uint32_t on_release(void *) {
 }
 
 static uint32_t on_acquire(void *) {
+    wiiu::camera_pause(false);
     foreground_back = true;
     return 0;
 }
@@ -191,37 +265,108 @@ static void gpu_trip() {
     longjmp(gpu_restart, 1);
 }
 
+// Opt-in hardware sample. Keep timing and reporting on the GPU thread.
+static bool perf_trace;
+static bool cpu_summary;  // per-title diagnostic marker; heavy kernel tracing remains opt-in
+static std::atomic<bool> av_timing{false};
+void wiiu::set_av_timing(bool on) { av_timing.store(on, std::memory_order_relaxed); }
+bool wiiu::av_timing_enabled() { return av_timing.load(std::memory_order_relaxed); }
+static std::atomic<OSTime> diagnostics_deadline{0};
+void wiiu::set_diagnostics_level(u32 level) {
+    level = std::min(level, 3u);
+    kernel::set_diagnostics_level(level);
+    set_av_timing(level != 0);
+    gfx_set("cputime", level >= 2 || (cpu_summary && level != 0));
+    gfx_set("gputime", level >= 3);
+    diagnostics_deadline.store(level >= 2 ? OSGetSystemTime() + OSSecondsToTicks(10) : 0);
+    LOG("[diag] level %u: summaries %u, all-thread/SVC/CPU timing %u, GPU stamps %u; detailed capture expires after 10 seconds\n",
+        level, level != 0, level >= 2, level >= 3);
+}
+
+static void report_gpu_timing(OSTime begin) {
+    static OSTime start, last_flip;
+    static u64 previous_flips;
+    static u32 count, longest_gap, longest_pump;
+    const OSTime now = OSGetSystemTime();
+    const u64 flips = wiiu::gfx_flips();
+    if (!start) { start = last_flip = now; previous_flips = flips; return; }
+    if (flips != previous_flips) {
+        if (last_flip)
+            longest_gap = std::max(longest_gap, (u32)OSTicksToMicroseconds(now - last_flip));
+        last_flip = now;
+        count += (u32)(flips - previous_flips);
+        previous_flips = flips;
+    }
+    longest_pump = std::max(longest_pump, (u32)OSTicksToMicroseconds(now - begin));
+    if (now - start < OSSecondsToTicks(2)) return;
+    const auto elapsed = (u32)OSTicksToMilliseconds(now - start);
+    LOG("[perf] presents=%u window_ms=%u max_present_gap_us=%u max_gpu_work_us=%u\n",
+        count, elapsed, longest_gap, longest_pump);
+    OSReport("[3dii-u perf] presents=%u window_ms=%u max_present_gap_us=%u max_gpu_work_us=%u\n",
+        count, elapsed, longest_gap, longest_pump);
+    start = now;
+    count = longest_gap = longest_pump = 0;
+}
+
 static int gpu_thread(int, void *) {
     wiiu::profile_this_core();
     wiiu::gfx_thread_init();
     stage("gpu thread ready");
     setjmp(gpu_restart);
+    bool drained = false;
     while (!quitting) {
+        const OSTime deadline = diagnostics_deadline.load();
+        if (deadline && OSGetSystemTime() >= deadline) {
+            // Expensive probes run only for a bounded sample. The summaries
+            // stay active so the before/after measurements remain available.
+            wiiu::set_diagnostics_level(1);
+            kernel::diagnostics_report();
+            wiiu::gfx_report();
+        }
         if (gpu_pause) {
             if (gpu_tripped) LOG("[home] the GPU thread was still drawing when GX2 went away\n");
-            else wiiu::gfx_shutdown();
+            else { wiiu::gfx_shutdown(); drained = true; }
             gpu_tripped = false;
             gpu_parked = true;
             while (gpu_pause && !quitting) OSSleepTicks(OSMillisecondsToTicks(2));
             if (quitting) break;
             wiiu::gfx_reacquire();
             gpu_parked = false;
+            drained = false;
             continue;
         }
         // quiet: two milliseconds went by with nothing asked of the GPU, and nothing came in at the last moment either, which is when a
         // finished frame may be shown
         const bool waited = !OSWaitEventWithTimeout(&gpu_event, 2000000);  // nanoseconds
         const u64 done = kernel::gx_stats.cmdlists + kernel::gx_stats.transfers;
-        const OSTime t0 = kMeasure ? OSGetSystemTime() : 0;
-        kernel::gsp_process_gx();
-        if (!gpu_pause) wiiu::gfx_pump(waited && done == kernel::gx_stats.cmdlists + kernel::gx_stats.transfers);
-        if (kMeasure) wiiu::gfx_note_busy((u32)OSTicksToMicroseconds(OSGetSystemTime() - t0));
+        const bool timed = perf_trace || av_timing.load(std::memory_order_relaxed);
+        const OSTime t0 = (kMeasure || timed) ? OSGetSystemTime() : 0;
+        {
+            checkpoint::Scope state_lock(checkpoint::gate());
+            kernel::gsp_process_gx();
+            if (!gpu_pause) wiiu::gfx_pump(waited && done == kernel::gx_stats.cmdlists + kernel::gx_stats.transfers);
+        }
+#ifdef RECOMP_RESUMABLE
+        checkpoint::pump(); // never upgrade a reader into an exclusive capture
+#endif
+        if (kMeasure || timed) wiiu::gfx_note_busy((u32)OSTicksToMicroseconds(OSGetSystemTime() - t0));
+        if (timed) report_gpu_timing(t0);
+        if (cpu_summary && av_timing.load(std::memory_order_relaxed)) {
+            static OSTime report_at;
+            const OSTime now = OSGetSystemTime();
+            if (now >= report_at) {
+                wiiu::gfx_report();
+                report_at = now + OSSecondsToTicks(2);
+            }
+        }
     }
-    if (!gpu_parked) wiiu::gfx_shutdown();
+    if (!gpu_parked) { wiiu::gfx_shutdown(); drained = true; }
+    if (kMeasure && drained) wiiu::gfx_report_final();
     gpu_parked = true;
     // GX2 has to close on the core it started on, once the system has taken the foreground back
     while (!gfx_may_close) OSSleepTicks(OSMillisecondsToTicks(2));
     WHBGfxShutdown();
+    gpu_done = true;
     return 0;
 }
 
@@ -243,12 +388,21 @@ static u32 map_pro(u32 h, bool z_too) {
     return b;
 }
 
-// its presses as the GamePad's, for the options menu (menu_input): the left stick in to open it, the D-pad, A and B
+// Its buttons as the GamePad's for the options menu, keyboard and Mii selector.
 static u32 pro_as_gamepad(u32 t) {
     u32 v = 0;
     if (t & WPAD_PRO_BUTTON_STICK_L) v |= VPAD_BUTTON_STICK_L;
+    if (t & WPAD_PRO_BUTTON_STICK_R) v |= VPAD_BUTTON_STICK_R;
+    if (t & WPAD_PRO_TRIGGER_ZL) v |= VPAD_BUTTON_ZL;
+    if (t & WPAD_PRO_TRIGGER_ZR) v |= VPAD_BUTTON_ZR;
+    if (t & WPAD_PRO_TRIGGER_L) v |= VPAD_BUTTON_L;
+    if (t & WPAD_PRO_TRIGGER_R) v |= VPAD_BUTTON_R;
     if (t & WPAD_PRO_BUTTON_A) v |= VPAD_BUTTON_A;
     if (t & WPAD_PRO_BUTTON_B) v |= VPAD_BUTTON_B;
+    if (t & WPAD_PRO_BUTTON_X) v |= VPAD_BUTTON_X;
+    if (t & WPAD_PRO_BUTTON_Y) v |= VPAD_BUTTON_Y;
+    if (t & WPAD_PRO_BUTTON_PLUS) v |= VPAD_BUTTON_PLUS;
+    if (t & WPAD_PRO_BUTTON_MINUS) v |= VPAD_BUTTON_MINUS;
     if (t & WPAD_PRO_BUTTON_UP) v |= VPAD_BUTTON_UP;
     if (t & WPAD_PRO_BUTTON_DOWN) v |= VPAD_BUTTON_DOWN;
     if (t & WPAD_PRO_BUTTON_LEFT) v |= VPAD_BUTTON_LEFT;
@@ -256,8 +410,103 @@ static u32 pro_as_gamepad(u32 t) {
     return v;
 }
 
-// 3DS button bits as hid.cpp expects them: A B Select Start Right Left Up Down R L X Y. ZL and ZR are L and R as well (z_too), but for a game
-// that reads the Circle Pad Pro a New 3DS answers with: they are its own ZL and ZR then (kernel::hid_extra_pad).
+static u32 overlay_combo;
+
+static void load_overlay_combo() {
+    constexpr menu_shortcut::Button buttons[] = {
+        {"L", VPAD_BUTTON_L}, {"R", VPAD_BUTTON_R}, {"ZL", VPAD_BUTTON_ZL}, {"ZR", VPAD_BUTTON_ZR},
+        {"L Stick", VPAD_BUTTON_STICK_L}, {"R Stick", VPAD_BUTTON_STICK_R},
+        {"A", VPAD_BUTTON_A}, {"B", VPAD_BUTTON_B}, {"X", VPAD_BUTTON_X}, {"Y", VPAD_BUTTON_Y},
+        {"Plus", VPAD_BUTTON_PLUS}, {"Minus", VPAD_BUTTON_MINUS}, {"D-Pad Up", VPAD_BUTTON_UP},
+        {"D-Pad Down", VPAD_BUTTON_DOWN}, {"D-Pad Left", VPAD_BUTTON_LEFT}, {"D-Pad Right", VPAD_BUTTON_RIGHT},
+    };
+    if (FILE *f = fopen((std::string(CONTENT_DIR) + "/menu_shortcut.txt").c_str(), "rb")) {
+        char data[40];
+        const size_t size = fread(data, 1, sizeof data, f);
+        if (!ferror(f) && size < sizeof data) {
+            std::string_view chord(data, size);
+            while (!chord.empty() && (chord.back() == '\n' || chord.back() == '\r')) chord.remove_suffix(1);
+            overlay_combo = menu_shortcut::parse(chord, buttons);
+            if (overlay_combo == (VPAD_BUTTON_ZL | VPAD_BUTTON_ZR)) overlay_combo = 0;
+        }
+        fclose(f);
+    }
+}
+
+static bool overlay_pressed(u32 down, u32 held) {
+    if (overlay_combo) return menu_shortcut::pressed(overlay_combo, down, held);
+    return (down & VPAD_BUTTON_STICK_L) != 0;
+}
+
+// Map Wii Classic Controller / Pro, Wii Remote + Nunchuk, and Wii Remote (Horizontal) to 3DS buttons
+static u32 map_classic(u32 h, bool z_too) {
+    u32 b = 0;
+    if (h & WPAD_CLASSIC_BUTTON_A) b |= 1u << 0;
+    if (h & WPAD_CLASSIC_BUTTON_B) b |= 1u << 1;
+    if (h & WPAD_CLASSIC_BUTTON_MINUS) b |= 1u << 2;
+    if (h & WPAD_CLASSIC_BUTTON_PLUS) b |= 1u << 3;
+    if (h & WPAD_CLASSIC_BUTTON_RIGHT) b |= 1u << 4;
+    if (h & WPAD_CLASSIC_BUTTON_LEFT) b |= 1u << 5;
+    if (h & WPAD_CLASSIC_BUTTON_UP) b |= 1u << 6;
+    if (h & WPAD_CLASSIC_BUTTON_DOWN) b |= 1u << 7;
+    if (h & (WPAD_CLASSIC_BUTTON_R | (z_too ? WPAD_CLASSIC_BUTTON_ZR : 0))) b |= 1u << 8;
+    if (h & (WPAD_CLASSIC_BUTTON_L | (z_too ? WPAD_CLASSIC_BUTTON_ZL : 0))) b |= 1u << 9;
+    if (h & WPAD_CLASSIC_BUTTON_X) b |= 1u << 10;
+    if (h & WPAD_CLASSIC_BUTTON_Y) b |= 1u << 11;
+    return b;
+}
+
+static u32 classic_as_gamepad(u32 t) {
+    u32 v = 0;
+    if (t & WPAD_CLASSIC_BUTTON_A) v |= VPAD_BUTTON_A;
+    if (t & WPAD_CLASSIC_BUTTON_B) v |= VPAD_BUTTON_B;
+    if (t & WPAD_CLASSIC_BUTTON_X) v |= VPAD_BUTTON_X;
+    if (t & WPAD_CLASSIC_BUTTON_Y) v |= VPAD_BUTTON_Y;
+    if (t & WPAD_CLASSIC_BUTTON_L) v |= VPAD_BUTTON_L;
+    if (t & WPAD_CLASSIC_BUTTON_R) v |= VPAD_BUTTON_R;
+    if (t & WPAD_CLASSIC_BUTTON_PLUS) v |= VPAD_BUTTON_PLUS;
+    if (t & WPAD_CLASSIC_BUTTON_MINUS) v |= VPAD_BUTTON_MINUS;
+    if (t & WPAD_CLASSIC_BUTTON_UP) v |= VPAD_BUTTON_UP;
+    if (t & WPAD_CLASSIC_BUTTON_DOWN) v |= VPAD_BUTTON_DOWN;
+    if (t & WPAD_CLASSIC_BUTTON_LEFT) v |= VPAD_BUTTON_LEFT;
+    if (t & WPAD_CLASSIC_BUTTON_RIGHT) v |= VPAD_BUTTON_RIGHT;
+    return v;
+}
+
+static u32 map_nunchuk(u32 wpad_h, u32 nun_h) {
+    u32 b = 0;
+    if (wpad_h & WPAD_BUTTON_A) b |= 1u << 0;
+    if (wpad_h & WPAD_BUTTON_B) b |= 1u << 1;
+    if (wpad_h & WPAD_BUTTON_MINUS) b |= 1u << 2;
+    if (wpad_h & WPAD_BUTTON_PLUS) b |= 1u << 3;
+    if (wpad_h & WPAD_BUTTON_RIGHT) b |= 1u << 4;
+    if (wpad_h & WPAD_BUTTON_LEFT) b |= 1u << 5;
+    if (wpad_h & WPAD_BUTTON_UP) b |= 1u << 6;
+    if (wpad_h & WPAD_BUTTON_DOWN) b |= 1u << 7;
+    if (nun_h & WPAD_NUNCHUK_BUTTON_Z) b |= 1u << 8;  // R
+    if (nun_h & WPAD_NUNCHUK_BUTTON_C) b |= 1u << 9;  // L
+    if (wpad_h & WPAD_BUTTON_1) b |= 1u << 10;        // X
+    if (wpad_h & WPAD_BUTTON_2) b |= 1u << 11;        // Y
+    return b;
+}
+
+static u32 map_wiimote_sideways(u32 h) {
+    u32 b = 0;
+    if (h & WPAD_BUTTON_2) b |= 1u << 0;      // A
+    if (h & WPAD_BUTTON_1) b |= 1u << 1;      // B
+    if (h & WPAD_BUTTON_MINUS) b |= 1u << 2;  // Select
+    if (h & WPAD_BUTTON_PLUS) b |= 1u << 3;   // Start
+    // Sideways D-Pad rotation (Wii Remote held horizontally)
+    if (h & WPAD_BUTTON_DOWN) b |= 1u << 4;   // Right
+    if (h & WPAD_BUTTON_UP) b |= 1u << 5;     // Left
+    if (h & WPAD_BUTTON_RIGHT) b |= 1u << 6;  // Up
+    if (h & WPAD_BUTTON_LEFT) b |= 1u << 7;   // Down
+    if (h & WPAD_BUTTON_A) b |= 1u << 10;     // X
+    if (h & WPAD_BUTTON_B) b |= 1u << 11;     // Y
+    return b;
+}
+
+// 3DS button bits as hid.cpp expects them: A B Select Start Right Left Up Down R L X Y
 static u32 map_buttons(u32 h, bool z_too) {
     u32 b = 0;
     if (h & VPAD_BUTTON_A) b |= 1u << 0;
@@ -275,6 +524,12 @@ static u32 map_buttons(u32 h, bool z_too) {
     return b;
 }
 
+// whether the last read found a GamePad, which the keyboard and the Mii list are drawn on
+static std::atomic<bool> gamepad_there{true};
+
+// Without a GamePad the game gets the player's Mii at once, as it does from ports without a list (services/apt.cpp)
+bool mii_select_shown() { return gamepad_there; }
+
 static int hid_thread(int, void *) {
     wiiu::profile_this_core();
     // Debug aid: with a file named "autoplay" in the data folder, presses A and taps around the bottom screen by itself
@@ -289,6 +544,7 @@ static int hid_thread(int, void *) {
         fclose(f);
         kernel::g_live_path = live_path.c_str();
     }
+    const bool hold_mii_picker = wiiu::debug_flag("hold_mii_picker");  // scripted capture of the picker itself
     // Pro Controllers beside the GamePad: what either holds counts, and the stick pushed further is the circle pad
     KPADInit();
     WPADEnableURCC(TRUE);
@@ -297,38 +553,51 @@ static int hid_thread(int, void *) {
     VPADStatus st{};
     VPADTouchData cal{};
     u32 buttons = 0, pad_held = 0, pro_hold[4] = {};
-    float pad_x = 0, pad_y = 0, pad_rx = 0, pad_ry = 0;
-    float pro_x[4] = {}, pro_y[4] = {}, pro_rx[4] = {}, pro_ry[4] = {};
+    float pad_x = 0, pad_y = 0, pro_x[4] = {}, pro_y[4] = {};
+    float pad_rx = 0, pad_ry = 0, pro_rx[4] = {}, pro_ry[4] = {};  // the right sticks: the C-stick
     s16 cx = 0, cy = 0;
     bool touch = false;
     u16 tx = 0, ty = 0;
+    u16 network_px=0,network_py=0;
+    bool network_touch=false;
     for (;;) {
         u32 presses = 0;  // the GamePad's way, from either, for the options menu
-        const bool z_too = !kernel::extra_pad_connected();
+        bool toggle_menu = false;
+        bool toggle_ctrl = false;
+        float network_ry = pad_ry;
+        bool tap = false;  // a touch on the GamePad began, at px, py
+        u16 px = 0, py = 0;
+        u32 conn_mask = 0;
+        s16 accel[3] = {0, 0, 0}, gyro[3] = {0, 0, 0};
+        bool have_motion = false;
         VPADReadError err = VPAD_READ_SUCCESS;
         VPADRead(VPAD_CHAN_0, &st, 1, &err);
+        gamepad_there = err != VPAD_READ_INVALID_CONTROLLER;
+        if (gamepad_there) conn_mask |= (1u << (int)wiiu::mod_ui::CtrlMode::GamePad);
         if (err == VPAD_READ_INVALID_CONTROLLER) {  // no GamePad: nothing held on it
             pad_held = 0;
             pad_x = pad_y = pad_rx = pad_ry = 0;
-            touch = false;
+            touch = touch_was = false;
+            network_touch=false;
+            wiiu::mic_blow(false);
         }
         if (err == VPAD_READ_SUCCESS) {
             pad_held = st.hold;
-            presses |= st.trigger;
-            wiiu::mic_blow(st.hold & VPAD_BUTTON_STICK_R);
-            pad_x = st.leftStick.x;
-            pad_y = st.leftStick.y;
             pad_rx = st.rightStick.x;
             pad_ry = st.rightStick.y;
-            // The GamePad's sensors in the 3DS's frame: y comes out of the screen and z towards the player. 512 is 1g; 14.375 is a degree a second, and the GamePad's 1.0 is a turn a second.
-            auto to_s16 = [](float v) { return (s16)std::clamp(v, -32767.0f, 32767.0f); };
-            const VPADVec3D &ac = st.accelerometer.acc;
-            const s16 accel[3] = {to_s16(ac.x * 512), to_s16(ac.z * 512), to_s16(-ac.y * 512)};
-            const s16 gyro[3] = {to_s16(st.gyro.x * 5175), to_s16(st.gyro.z * 5175), to_s16(-st.gyro.y * 5175)};
-            kernel::hid_motion(accel, gyro);
+            wiiu::network_keyboard::input(st);
+            network_ry = st.rightStick.y;
+            presses |= st.trigger;
+            toggle_menu = overlay_pressed(st.trigger, st.hold);
+            toggle_ctrl = (st.trigger & VPAD_BUTTON_STICK_R) != 0;
+            // Physical GamePad microphone ONLY (no R3 button simulation)
+            wiiu::mic_blow(false);
+            pad_x = st.leftStick.x;
+            pad_y = st.leftStick.y;
+            wiiu::motion_input(st.accelerometer.acc, st.gyro, accel, gyro);
+            have_motion = true;
             touch = false;
             bool down = false;
-            u16 px = 0, py = 0;
             if (st.tpNormal.touched && !st.tpNormal.validity) {
                 VPADGetTPCalibratedPoint(VPAD_CHAN_0, &cal, &st.tpNormal);
                 px = (u16)(cal.x * 854 / 1280);
@@ -336,60 +605,152 @@ static int hid_thread(int, void *) {
                 down = true;
                 wiiu::touch_to_bottom(px, py, touch, tx, ty);
             }
-            wiiu::keyboard_input(st.trigger, down && !touch_was, px, py);
+            if(down){network_px=px;network_py=py;}
+            network_touch = down;
+            tap = down && !touch_was;
             touch_was = down;
         }
-        buttons = map_buttons(pad_held, z_too);
-        float sx = pad_x, sy = pad_y;
+        const bool z_too = !kernel::extra_pad_connected();
+        const int active_mode = wiiu::mod_ui::active_ctrl.load(std::memory_order_relaxed);
+        u32 pro_btns = 0, cls_btns = 0, nun_btns = 0, wii_btns = 0;
+        float cls_x = 0, cls_y = 0, cls_rx = 0, cls_ry = 0;
+        float nun_x = 0, nun_y = 0;
+        bool cls_zl = false, cls_zr = false, cls_r = false;
         for (int ch = 0; ch < 4; ch++) {
             KPADStatus ks{};
             KPADError kerr = KPAD_ERROR_OK;
             const bool read = KPADReadEx((KPADChan)ch, &ks, 1, &kerr) > 0 && kerr == KPAD_ERROR_OK;
             if (read && ks.extensionType == WPAD_EXT_PRO_CONTROLLER) {
+                conn_mask |= (1u << (int)wiiu::mod_ui::CtrlMode::Pro);
                 pro_hold[ch] = ks.pro.hold;
                 pro_x[ch] = ks.pro.leftStick.x;
                 pro_y[ch] = ks.pro.leftStick.y;
                 pro_rx[ch] = ks.pro.rightStick.x;
                 pro_ry[ch] = ks.pro.rightStick.y;
-                presses |= pro_as_gamepad(ks.pro.trigger);
-            } else if (read || kerr == KPAD_ERROR_INVALID_CONTROLLER) {  // another kind of controller there, or none
-                pro_hold[ch] = 0;
-                pro_x[ch] = pro_y[ch] = pro_rx[ch] = pro_ry[ch] = 0;
+                if(std::abs(pro_ry[ch])>std::abs(network_ry))network_ry=pro_ry[ch];
+                const u32 down = pro_as_gamepad(ks.pro.trigger);
+                presses |= down;
+                toggle_menu |= overlay_pressed(down, pro_as_gamepad(pro_hold[ch]));
+                toggle_ctrl |= (down & VPAD_BUTTON_STICK_R) != 0;
+            } else {
+                if (read && ks.extensionType == WPAD_EXT_CLASSIC) {
+                    conn_mask |= (1u << (int)wiiu::mod_ui::CtrlMode::Classic);
+                    cls_btns |= map_classic(ks.classic.hold, z_too);
+                    cls_x = ks.classic.leftStick.x;
+                    cls_y = ks.classic.leftStick.y;
+                    cls_rx = ks.classic.rightStick.x;
+                    cls_ry = ks.classic.rightStick.y;
+                    cls_zl |= (ks.classic.hold & WPAD_CLASSIC_BUTTON_ZL) != 0;
+                    cls_zr |= (ks.classic.hold & WPAD_CLASSIC_BUTTON_ZR) != 0;
+                    cls_r |= (ks.classic.hold & WPAD_CLASSIC_BUTTON_R) != 0;
+                    presses |= classic_as_gamepad(ks.classic.trigger);
+                } else if (read && ks.extensionType == WPAD_EXT_NUNCHUK) {
+                    conn_mask |= (1u << (int)wiiu::mod_ui::CtrlMode::Nunchuk);
+                    nun_btns |= map_nunchuk(ks.hold, ks.nunchuk.hold);
+                    nun_x = ks.nunchuk.stick.x;
+                    nun_y = ks.nunchuk.stick.y;
+                } else if (read && ks.extensionType == WPAD_EXT_CORE) {
+                    conn_mask |= (1u << (int)wiiu::mod_ui::CtrlMode::Wiimote);
+                    wii_btns |= map_wiimote_sideways(ks.hold);
+                }
+                if (read || kerr == KPAD_ERROR_INVALID_CONTROLLER) {
+                    pro_hold[ch] = 0;
+                    pro_x[ch] = pro_y[ch] = pro_rx[ch] = pro_ry[ch] = 0;
+                }
             }
-            buttons |= map_pro(pro_hold[ch], z_too);
-            if (std::fabs(pro_x[ch]) + std::fabs(pro_y[ch]) > std::fabs(sx) + std::fabs(sy)) {
-                sx = pro_x[ch];
-                sy = pro_y[ch];
+            pro_btns |= map_pro(pro_hold[ch], z_too);
+        }
+        wiiu::mod_ui::connected_ctrls.store(conn_mask, std::memory_order_relaxed);
+
+        // Route active controller inputs based on R3 selector
+        float sx = 0, sy = 0, rx = 0, ry = 0;
+        bool zl = false, zr = false, r = false;
+        if (active_mode == (int)wiiu::mod_ui::CtrlMode::Pro) {
+            buttons = pro_btns;
+            for (int ch = 0; ch < 4; ch++) {
+                if (std::fabs(pro_x[ch]) + std::fabs(pro_y[ch]) > std::fabs(sx) + std::fabs(sy)) { sx = pro_x[ch]; sy = pro_y[ch]; }
+                if (std::fabs(pro_rx[ch]) + std::fabs(pro_ry[ch]) > std::fabs(rx) + std::fabs(ry)) { rx = pro_rx[ch]; ry = pro_ry[ch]; }
+                zl |= (pro_hold[ch] & WPAD_PRO_BUTTON_ZL) != 0;
+                zr |= (pro_hold[ch] & WPAD_PRO_BUTTON_ZR) != 0;
+                r |= (pro_hold[ch] & WPAD_PRO_BUTTON_R) != 0;
+            }
+        } else if (active_mode == (int)wiiu::mod_ui::CtrlMode::Classic) {
+            buttons = cls_btns; sx = cls_x; sy = cls_y; rx = cls_rx; ry = cls_ry;
+            zl = cls_zl; zr = cls_zr; r = cls_r;
+        } else if (active_mode == (int)wiiu::mod_ui::CtrlMode::Nunchuk) {
+            buttons = nun_btns; sx = nun_x; sy = nun_y;
+        } else if (active_mode == (int)wiiu::mod_ui::CtrlMode::Wiimote) {
+            buttons = wii_btns;
+        } else {
+            // GamePad (default) — also merges Pro Controller if pressed
+            buttons = map_buttons(pad_held, z_too) | pro_btns;
+            sx = pad_x; sy = pad_y; rx = pad_rx; ry = pad_ry;
+            zl = (pad_held & VPAD_BUTTON_ZL) != 0;
+            zr = (pad_held & VPAD_BUTTON_ZR) != 0;
+            r = (pad_held & VPAD_BUTTON_R) != 0;
+            for (int ch = 0; ch < 4; ch++) {
+                if (std::fabs(pro_x[ch]) + std::fabs(pro_y[ch]) > std::fabs(sx) + std::fabs(sy)) { sx = pro_x[ch]; sy = pro_y[ch]; }
+                if (std::fabs(pro_rx[ch]) + std::fabs(pro_ry[ch]) > std::fabs(rx) + std::fabs(ry)) { rx = pro_rx[ch]; ry = pro_ry[ch]; }
+                zl |= (pro_hold[ch] & WPAD_PRO_BUTTON_ZL) != 0;
+                zr |= (pro_hold[ch] & WPAD_PRO_BUTTON_ZR) != 0;
+                r |= (pro_hold[ch] & WPAD_PRO_BUTTON_R) != 0;
             }
         }
-        float rsx = pad_rx, rsy = pad_ry;
-        bool zl = (pad_held & VPAD_BUTTON_ZL) != 0;
-        bool zr = (pad_held & VPAD_BUTTON_ZR) != 0;
-        bool r_btn = (pad_held & VPAD_BUTTON_R) != 0;
-        for (int ch = 0; ch < 4; ch++) {
-            if (std::fabs(pro_rx[ch]) + std::fabs(pro_ry[ch]) > std::fabs(rsx) + std::fabs(rsy)) {
-                rsx = pro_rx[ch];
-                rsy = pro_ry[ch];
+
+        // Internal Free Camera (First-Person Aim/Look) for Ocarina of Time 3D via Right Stick -> Gyro (works with GamePad & Pro Controller)
+        if (wiiu::mod_ui::is_oot3d(wiiu::mod_ui::running_title_id.load(std::memory_order_relaxed))) {
+            const float dead = 0.14f;
+            const float ox = std::fabs(rx) > dead ? rx : 0.0f;
+            const float oy = std::fabs(ry) > dead ? ry : 0.0f;
+            if (ox != 0.0f || oy != 0.0f) {
+                const int gx = (int)gyro[0] + (int)(oy * 2200.0f);
+                const int gy = (int)gyro[1] - (int)(ox * 2600.0f);
+                gyro[0] = (s16)std::clamp(gx, -32767, 32767);
+                gyro[1] = (s16)std::clamp(gy, -32767, 32767);
+                have_motion = true;
             }
-            zl |= (pro_hold[ch] & WPAD_PRO_BUTTON_ZL) != 0;
-            zr |= (pro_hold[ch] & WPAD_PRO_BUTTON_ZR) != 0;
-            r_btn |= (pro_hold[ch] & WPAD_PRO_BUTTON_R) != 0;
         }
+        if (have_motion) {
+            kernel::hid_motion(accel, gyro);
+        }
+
         cx = (s16)(sx * 156.0f);
         cy = (s16)(sy * 156.0f);
-        s16 rx = (s16)(rsx * 156.0f);
-        s16 ry = (s16)(rsy * 156.0f);
-        wiiu::menu_input(presses);
+        const bool menu_was_open = wiiu::menu_open();
+        const bool ctrl_was_open = wiiu::ctrl_menu_open();
+        if(wiiu::network_menu::active()) {
+            static OSTime last_network_input;
+            const auto now=OSGetSystemTime();
+            float seconds=last_network_input?OSTicksToMicroseconds(now-last_network_input)/1000000.f:0.016f;
+            last_network_input=now;
+            wiiu::network_menu::pointer(network_touch,network_px,network_py,network_ry,seconds);
+        }
+        wiiu::menu_input(presses, toggle_menu);
+        if (tap && !presses && !toggle_menu && menu_was_open && wiiu::menu_open() && !wiiu::network_menu::active()) wiiu::menu_touch(px, py);
+        if (!menu_was_open && !wiiu::menu_open()) {
+            wiiu::ctrl_menu_input(presses, toggle_ctrl);
+            if (tap && !presses && !toggle_ctrl && ctrl_was_open && wiiu::ctrl_menu_open()) wiiu::ctrl_menu_touch(px, py);
+        }
+        const bool menu_took_input = menu_was_open || wiiu::menu_open() || ctrl_was_open || wiiu::ctrl_menu_open();
+        if (!menu_took_input || wiiu::network_keyboard::active()) {
+            wiiu::keyboard_input(presses, tap, px, py);
+            wiiu::mii_selector_input(presses, tap, px, py);
+        }
         if (!leaving && wiiu::menu_wants_quit()) {
             leaving = true;
             SYSLaunchMenu();
         }
+        if (!leaving && wiiu::menu_wants_restart()) {
+            leaving = true;
+            SYSRelaunchTitle(0, nullptr);
+        }
         if (autoplay || kernel::g_live_path || wiiu::test_run()) {
             tick++;
             if (tick % 500 == 0 && wiiu::keyboard_open()) {
-                wiiu::keyboard_input(0, true, 107 + 64 * 8 + 10, 150 + 62 * 4 + 10);  // OK, with what's typed
-                if (wiiu::keyboard_open()) wiiu::keyboard_input(0, true, 107 + 10, 150 + 62 * 2 + 10);  // or type something first
+                wiiu::keyboard_input(VPAD_BUTTON_PLUS, false, 0, 0);
+                if (wiiu::keyboard_open()) wiiu::keyboard_input(0, true, 117, 250);  // a letter or the first digit
             }
+            if (!hold_mii_picker && wiiu::mii_selector_open()) wiiu::mii_selector_input(VPAD_BUTTON_A, false, 0, 0);
         }
         if (autoplay) {
             const u32 phase = tick % 468;
@@ -403,10 +764,14 @@ static int hid_thread(int, void *) {
             }
         }
         wiiu::input_override(buttons, touch, tx, ty);
-        if (wiiu::menu_open()) kernel::hid_extra_pad(0, 0, false, false, false);
-        else kernel::hid_extra_pad(rsx, rsy, zl, zr, r_btn);
+        if (menu_took_input) {
+            buttons = 0;
+            cx = cy = 0;
+            touch = false;
+            kernel::hid_extra_pad(0, 0, false, false, false);
+        }
+        else kernel::hid_extra_pad(rx, ry, zl, zr, r);
         kernel::hid_update(buttons, cx, cy, touch, tx, ty);
-        kernel::ir_rst_update(zl, zr, rx, ry);
         if (kMeasure) {
             all_samples = all_samples + 1;
             if (kernel::guest_idle()) idle_samples = idle_samples + 1;
@@ -426,9 +791,12 @@ static int audio_thread(int, void *) {
     OSTime gaps_logged = 0;
     // for the report of a gap, since the last one: the longest this thread went between two rounds, and the longest a frame took to make
     OSTime round = OSGetSystemTime(), away = 0, making = 0;
+    OSTime timing_report = round;
+    OSTime timing_away = 0, timing_making = 0;
     while (!quitting) {
-        if (gpu_pause != silent) {
-            silent = gpu_pause;
+        const bool want_silent = gpu_pause || wiiu::menu_open() || wiiu::ctrl_menu_open() || wiiu::keyboard_open();
+        if (want_silent != silent) {
+            silent = want_silent;
             audio::pause(silent);
             next = OSGetSystemTime();
         }
@@ -438,7 +806,16 @@ static int audio_thread(int, void *) {
         }
         const OSTime now = OSGetSystemTime();
         away = std::max(away, now - round);
+        timing_away = std::max(timing_away, now - round);
         round = now;
+        if (av_timing.load(std::memory_order_relaxed) && now - timing_report >= OSSecondsToTicks(2)) {
+            LOG("[audio-time] max wake gap %u us; max DSP tick %u us\n",
+                (u32)OSTicksToMicroseconds(timing_away), (u32)OSTicksToMicroseconds(timing_making));
+            audio::report_output_timing();
+            audio::report_dsp_timing();
+            timing_report = now;
+            timing_away = timing_making = 0;
+        }
         if (const int queued = audio::hle::host_queued(); queued >= 0) {
             // Once the voices play, a frame is made whenever what's queued falls under the cushion, so the sound keeps to the console's audio
             // clock. Made by the timer alone, production ran half a percent behind what the voices played, and the queue ran dry about once
@@ -455,8 +832,11 @@ static int audio_thread(int, void *) {
         // Nearly nothing left queued: this thread came too late, and the voices are about to play old sound again. Every time is on the log, so
         // a run can be held to none (tools/check_ports.py).
         if (const int queued = audio::hle::host_queued(); queued >= 0 && queued < 160) gaps++;
+        const OSTime tick_begin = OSGetSystemTime();
         kernel::dsp_tick();
-        making = std::max(making, OSGetSystemTime() - now);
+        const OSTime tick_time = OSGetSystemTime() - tick_begin;
+        making = std::max(making, tick_time);
+        timing_making = std::max(timing_making, tick_time);
         if (gaps && now - gaps_logged > (OSTime)OSSecondsToTicks(1)) {
             LOG("[audio] %u gaps: the sound ran out before the next frame of it was made (this thread was away for up to %u ms, a frame took up to %u ms)\n", gaps,
                 (u32)OSTicksToMilliseconds(away), (u32)OSTicksToMilliseconds(making));
@@ -464,6 +844,8 @@ static int audio_thread(int, void *) {
             away = making = 0;
             gaps_logged = now;
         }
+        // Give the guest time to submit between frames when AX needs several at once.
+        OSSleepTicks(OSMillisecondsToTicks(1));
     }
     audio_parked = true;
     return 0;
@@ -484,18 +866,8 @@ void wiiu::log_status() {
 static void dump_hang(u32 seconds) {
     LOG("[hang] no new drawing for %u s, or asked for\n", seconds);
     wiiu::log_threads();
-    // Flush log.txt to storage before kernel::dump_threads() (which may block on a lock held by a stuck thread)
-    // and well before the 30 s OSFatal, so frozen runs always leave a readable log on the console.
-    wiiu::fs_begin(0xC001);
-    rt_log_sync();
-    wiiu::fs_end();
-    wiiu::save_flush(true);
     // this waits for locks a stuck thread may hold, which is why what's above goes first
     kernel::dump_threads();
-    wiiu::fs_begin(0xC001);
-    rt_log_sync();
-    wiiu::fs_end();
-    wiiu::save_flush(true);
 }
 
 // Built by hand: this has to work whatever a stuck thread holds, so no C library and no card, and the screen is the one way out left.
@@ -511,7 +883,6 @@ static char *put_hex(char *p, u32 v) {
 }
 
 static void report_stuck(const char *what) {
-    audio::emergency_silence();
     static char msg[2048];
     char *p = put_text(msg, what);
     p = put_text(p, "\nPlease send a photo of this screen.\nStage: ");
@@ -548,17 +919,15 @@ static void report_stuck(const char *what) {
         }
         p = put_text(p, "\n");
     }
-    // the game's own threads, two to a line: a thread's number, then what it's doing (3DS status + Wii U state), then 3DS pc and lr
+    // the game's own threads, two to a line: a thread's number, then what it's doing, then where
     u32 shown = 0;
-    for (u32 i = 0; i < 64 && shown < 24 && (p - msg) < 1900; i++) {
+    for (u32 i = 0; i < 64 && shown < 24; i++) {
         const auto *t = (const OSThread *)kernel::guest_host_thread(i);
         if (!t) continue;
-        u32 gst = 0, gpc = 0, glr = 0;
-        const bool have_g = kernel::guest_thread_regs(i, &gst, &gpc, &glr);
         p = put_text(p, "g");
-        p = put_hex(p, i << 8 | ((gst & 0xf) << 4) | (t->state & 0xf));
-        p = put_hex(p, have_g ? gpc : t->context.srr0);
-        p = put_hex(p, have_g ? glr : t->context.lr);
+        p = put_hex(p, i << 8 | t->state);
+        p = put_hex(p, t->context.srr0);
+        p = put_hex(p, t->context.lr);
         p = put_text(p, ++shown % 2 ? " " : "\n");
     }
     *p = 0;
@@ -580,12 +949,14 @@ static int watchdog_thread(int, void *) {
     for (;;) {
         OSSleepTicks(OSMillisecondsToTicks(200));
         if (crash_pending) {
+            OSReport("[3dii-u crash] %s\n", crash_msg);
             LOG("[crash] %s\n", crash_msg);
             wiiu::log_threads();
             rt_log_sync();  // the log to the card too: a crash took everything that led up to it with it (Super Mario 3D Land in Cemu, 2026-11-08)
             crash_pending = false;
             return 0;
         }
+        if (quit_complete) return 0;
         if (home_slow) {
             home_slow = false;
             LOG("[home] the GPU thread still hasn't stopped\n");
@@ -611,7 +982,7 @@ static int watchdog_thread(int, void *) {
         asked = asking;
         if (++seconds >= 41 && !drawn && (quiet >= 30 || seconds >= 180) && !wiiu::net_connected()) report_stuck("The game got stuck starting up.");
         const u64 lists = kernel::gx_stats.cmdlists;
-        if (lists != last || gpu_pause || wiiu::menu_open() || wiiu::keyboard_open()) {
+        if (lists != last || gpu_pause || wiiu::menu_open() || wiiu::ctrl_menu_open() || wiiu::keyboard_open() || wiiu::mii_selector_open()) {
             if (lists && !drawn) {
                 drawn = true;
                 stage("the game is drawing");
@@ -621,6 +992,9 @@ static int watchdog_thread(int, void *) {
             next_dump = 10;
         } else if (drawn) {
             if (++still == next_dump) {
+                OSReport("[3dii-u watchdog] no new GX2 lists for %u s, frame=%llu, lists=%llu, shown=%llu, file op=%x, shaders=%08x/%08x\n",
+                    still, (unsigned long long)g_frame, (unsigned long long)lists,
+                    (unsigned long long)wiiu::gfx_flips(), (u32)file_op, wiiu::last_vs, wiiu::last_ps);
                 next_dump *= 2;
                 want_hang_dump = still + 1;
             }
@@ -631,15 +1005,47 @@ static int watchdog_thread(int, void *) {
 }
 
 volatile bool wiiu::settings_due;
+wiiu::save_backup::Requests wiiu::save_backup::requests;
+
+// The log of a measuring build played on a console: on the SD card, sd:/3dii-u/<title id>/log.txt, for the PC to read, kept up to date every
+// 10 s (card_thread) so a freeze leaves what led up to it. In storage of its own in a test run the PC drives (live.txt), or with no card to write.
+static std::string log_path() {
+    const std::string own = wiiu::data_dir() + "/log.txt";
+    struct stat st;
+    if (!kMeasure || stat((wiiu::data_dir() + "/live.txt").c_str(), &st) == 0) return own;
+    char dir[64];
+    snprintf(dir, sizeof dir, "fs:/vol/external01/3dii-u/%016llx", (unsigned long long)OSGetTitleID());
+    wiiu::fs_begin(0xC00D);
+    mkdir("fs:/vol/external01/3dii-u", 0777);
+    mkdir(dir, 0777);
+    const bool there = stat(dir, &st) == 0;
+    wiiu::fs_end();
+    return there ? std::string(dir) + "/log.txt" : own;
+}
 
 // Slow work for later, at the lowest priority on its core: flushing saves, and the log, which only reaches storage when the game ends: the PC and the report on the screen don't need it.
 static int card_thread(int, void *) {
     for (u32 pass = 1;; pass++) {
         OSSleepTicks(OSMillisecondsToTicks(200));
+        checkpoint::Scope state_lock(checkpoint::gate());
+        wiiu::gfx_report_draw_trace();
+        const auto backup = wiiu::save_backup::requests.take();
+        if (backup != wiiu::save_backup::Action::None) {
+            std::string message;
+            const bool ok = backup == wiiu::save_backup::Action::Export ? wiiu::save_backup::export_to_card(message) : wiiu::save_backup::stage_restore(message);
+            LOG("[save backup] %s: %s\n", ok ? "done" : "not completed", message.c_str());
+            wiiu::save_backup::requests.complete(message);
+        }
         if (want_hang_dump) {
             const u32 seconds = want_hang_dump - 1;
             want_hang_dump = 0;
+            if (perf_trace && seconds) {
+                OSReport("[3dii-u perf] no new GPU command lists for %u s\n", seconds);
+                wiiu::log_status();
+                rt_log_sync();
+            }
             dump_hang(seconds);
+            if (perf_trace && seconds) rt_log_sync();
         }
         if (wiiu::settings_due) {  // before the flush below, and so before the one a quit asks for
             wiiu::settings_due = false;
@@ -654,7 +1060,7 @@ static int card_thread(int, void *) {
         }
         wiiu::save_flush(false);
         // a live.txt means a test run, likely in Cemu, which gets killed rather than quit
-        if (want_log_sync || (kernel::g_live_path && pass % 150 == 0)) {
+        if (want_log_sync || (kernel::g_live_path && pass % 150 == 0) || (kMeasure && pass % 50 == 0)) {
             const bool leaving = want_log_sync;
             want_log_sync = false;
             wiiu::fs_begin(0xC001);
@@ -675,6 +1081,110 @@ static int card_thread(int, void *) {
     return 0;
 }
 
+// A recovery report uses a separate, pre-opened physical SD file. No log mutex,
+// redirected fopen, heap allocation, thread cancellation or forced lock release.
+extern "C" { volatile u32 g_3dii_safe_fault_test = 0; }
+extern "C" const char g_build_stamp[];
+static wiiu::PhysicalFile recovery_file;
+static std::atomic<u32> recovery_kind{0};
+static std::atomic<bool> recovery_report_done{false};
+static OSContext recovery_fault_context;
+// Capture the faulting thread's own stack while it is stopped, including
+// Aroma module stacks in mapped memory. Never follow an arbitrary address.
+static u32 recovery_stack_count, recovery_stack_frames[32][3];
+static u32 recovery_stack_low, recovery_stack_high;
+static void recovery_capture_stack(const OSContext *ctx) {
+    recovery_stack_count = 0;
+    const auto *thread = OSGetCurrentThread();
+    recovery_stack_low = (u32)thread->stackEnd;
+    recovery_stack_high = (u32)thread->stackStart;
+    u32 sp = ctx->gpr[1];
+    while (recovery_stack_count < 32 && !(sp & 3) &&
+           recovery_stack_high >= 8 && sp >= recovery_stack_low && sp <= recovery_stack_high - 8) {
+        const auto *frame = reinterpret_cast<const u32 *>(sp);
+        const u32 next = frame[0];
+        auto *out = recovery_stack_frames[recovery_stack_count++];
+        out[0] = sp; out[1] = next; out[2] = frame[1];
+        if (next <= sp) break;
+        sp = next;
+    }
+}
+alignas(64) static u8 recovery_bytes[8192];
+static_assert(320 + 5 * sizeof(OSContext) + 16 + sizeof recovery_stack_frames <= sizeof recovery_bytes);
+static char recovery_path[192];
+static bool recovery_file_open;
+
+static void recovery_prepare() {
+    snprintf(recovery_path, sizeof recovery_path,
+        "/vol/external01/wiiu/3dii-u/reports/%016llx_%016llx.bin",
+        (unsigned long long)g_game.program_id, (unsigned long long)OSGetSystemTime());
+    recovery_file_open = recovery_file.open(recovery_path, "w");
+    OSReport("[3dii-u safety] report storage %s: %s\n", recovery_file_open ? "ready" : "unavailable", recovery_path);
+}
+
+static void recovery_write_report(u32 kind) {
+    memset(recovery_bytes, 0, sizeof recovery_bytes);
+    memcpy(recovery_bytes, "3DSAFE1", 7);
+    auto *words = (u32 *)recovery_bytes;
+    words[2] = 2; words[3] = kind;
+    words[4] = (u32)(g_game.program_id >> 32); words[5] = (u32)g_game.program_id;
+    const u64 time = OSGetSystemTime(), frame = g_frame, lists = kernel::gx_stats.cmdlists;
+    words[6] = (u32)(time >> 32); words[7] = (u32)time;
+    words[8] = (u32)(frame >> 32); words[9] = (u32)frame;
+    words[10] = (u32)(lists >> 32); words[11] = (u32)lists;
+    words[13] = file_op; words[14] = wiiu::last_vs; words[15] = wiiu::last_ps;
+    strncpy((char*)recovery_bytes + 64, g_build_stamp, 63);
+    const char *reason = kind == 1 ? "SYNTHETIC fault requested by debugger" :
+                         kind == 2 ? "physical shader-cache I/O stalled" : "CPU exception; native dump handler follows";
+    strncpy((char*)recovery_bytes + 128, reason, 159);
+    words[72] = sizeof(OSContext);
+    unsigned contexts = 0;
+    if (kind == 3) {
+        memcpy(recovery_bytes + 320, &recovery_fault_context, sizeof(OSContext)); contexts++;
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        if (!host_threads[i]) continue;
+        memcpy(recovery_bytes + 320 + contexts * sizeof(OSContext), &host_threads[i]->context, sizeof(OSContext));
+        contexts++;
+    }
+    words[12] = contexts;
+    unsigned size = 320 + contexts * sizeof(OSContext);
+    if (kind == 3) {
+        auto *stack = reinterpret_cast<u32 *>(recovery_bytes + size);
+        stack[0] = 0x53544B31; // STK1: bounded native stack records
+        stack[1] = recovery_stack_count;
+        stack[2] = recovery_stack_low; stack[3] = recovery_stack_high;
+        memcpy(stack + 4, recovery_stack_frames, recovery_stack_count * sizeof recovery_stack_frames[0]);
+        size += 16 + recovery_stack_count * sizeof recovery_stack_frames[0];
+    }
+    words[73] = size;
+    const bool saved = recovery_file_open && recovery_file.write(recovery_bytes, size) && recovery_file.flush();
+    recovery_file.close();
+    recovery_file_open = false;
+    OSReport("[3dii-u safety] kind=%u frame=%llu contexts=%u report=%s path=%s\n", kind,
+        (unsigned long long)frame, contexts, saved ? "SAVED" : "FAILED", recovery_path);
+    recovery_report_done.store(true, std::memory_order_release);
+}
+
+static int recovery_thread(int, void*) {
+    for (;;) {
+        OSSleepTicks(OSMillisecondsToTicks(100));
+        u32 kind = recovery_kind.load(std::memory_order_acquire);
+        if (g_3dii_safe_fault_test == 1) { g_3dii_safe_fault_test = 0; kind = 1; }
+        const bool cache_stalled = gpu::shader_cache_io_stalled(OSSecondsToTicks(4));
+        if (!kind && cache_stalled) kind = 2;
+        if (!kind) continue;
+        recovery_write_report(kind);
+        if (kind != 3) {
+            OSReport("[3dii-u safety] requesting Wii U Menu; no fatal exception was raised\n");
+            SYSLaunchMenu();
+        }
+        // Actual exceptions retain the native handler and its normal crash dump.
+        // A wedged kernel/core cannot be guaranteed to honor a menu request.
+        return 0;
+    }
+}
+
 // the last of the saves and what led up to the end are still in memory: give the card thread a moment, but the screen comes first. A save the game made that isn't
 // in storage yet gets as long as it takes, up to 30 s: the game showed the player it saved.
 static void let_card_catch_up() {
@@ -685,40 +1195,91 @@ static void let_card_catch_up() {
 }
 
 // Whether what a database slot held, as a 3DS game would read it, is a Mii: a name of printable characters, an author's name of them, the
-// padding empty, a birthday and a favourite colour that exist, a height and a build within their 127
+// padding empty, a birthday and a favourite colour that exist, a height and a build within their 128
 static bool looks_like_mii(const std::array<u8, 0x60> &m) {
     const u32 about = m[0x18] | m[0x19] << 8;
-    if (m[0x16] || m[0x17] || (about >> 1 & 15) > 12 || (about >> 10 & 15) > 11 || m[0x2E] > 127 || m[0x2F] > 127) return false;
+    if (m[0x16] || m[0x17] || (about >> 1 & 15) > 12 || (about >> 10 & 15) > 11 || m[0x2E] > 128 || m[0x2F] > 128) return false;
     for (u32 name : {0x1Au, 0x48u})
         for (u32 at = name; at < name + 20; at += 2) {
             const u32 c = m[at] | m[at + 1] << 8;
             if (!c) break;
-            if (c < 0x20 || (c >= 0xD800 && c < 0xE000) || c >= 0xFFFE) return false;
+            if (c < 0x20 || (c >= 0xDC00 && c < 0xE000) || c >= 0xFFFE) return false;
+            if (c >= 0xD800 && c < 0xDC00) {
+                if (at + 2 == name + 20) return false;
+                at += 2;
+                const u32 low = m[at] | m[at + 1] << 8;
+                if (low < 0xDC00 || low >= 0xE000) return false;
+            }
         }
     return m[0x1A] || m[0x1B];
 }
 
-// Mii Maker's Miis out of its database (FFL_ODB.dat: "FFOC", a version, then 3000 slots of 0x5C bytes, an unused one with no Mii id), each
-// with the checksum a Mii carries everywhere else. services/misc.cpp turns them into what a 3DS game reads, whichever way round the
-// console keeps their fields, and fs.cpp puts as many as fit into the game's own Mii Maker. That layout is what the 3DS's own database
-// suggests and no console's file has been read yet: so a slot is only taken if what it holds looks like a Mii, as the checksum, made
-// here, vouches for nothing.
-static void read_mii_maker(FILE *f) {
-    u8 head[8];
-    if (fread(head, 1, sizeof head, f) != sizeof head || memcmp(head, "FFOC", 4)) return;
-    std::array<u8, 0x60> m{}, as_3ds;
-    for (u32 slot = 0; slot < 3000 && fread(m.data(), 1, 0x5C, f) == 0x5C; slot++) {
-        if (!(m[0x0C] | m[0x0D] | m[0x0E] | m[0x0F])) continue;
-        m[0x5C] = m[0x5D] = 0;
+// FFLiDatabaseFileOfficial: big-endian FFOC, 3000 Official records, a regular-Mii list and a checksum at EOF.
+// https://github.com/aboood40091/ffl/blob/master/include/nn/ffl/FFLiDatabaseFileOfficial.h
+static bool read_mii_maker(FILE *f) {
+    constexpr long size = 0x43840;
+    if (fseek(f, 0, SEEK_END) != 0 || ftell(f) != size || fseek(f, 0, SEEK_SET) != 0) return false;
+    std::vector<u8> db(size);
+    if (fread(db.data(), 1, db.size(), f) != db.size() ||
+        memcmp(db.data(), "FFOC", 4) || kernel::mii_crc16(db.data(), db.size()) != 0)
+        return false;
+    for (u32 slot = 0; slot < 3000; slot++) {
+        std::array<u8, 0x60> m{};
+        memcpy(m.data(), db.data() + 8 + slot * 0x5C, 0x5C);
+        if (kernel::mii_id_empty(m.data() + 0x0C) || (m[0x0C] & 0x20)) continue;
+        // Camera-created Wii U Miis can carry version 0. The 3DS expects version 3.
+        if (m[3] != 3 && !(m[3] == 0 && (m[0] & 0x70) == 0x40)) continue;
+        std::reverse(m.begin(), m.begin() + 4);
+        m[0] = 3;
+        for (size_t at = 0x18; at < 0x5C; at += 2)
+            if (at != 0x2E) std::swap(m[at], m[at + 1]);  // height and build are bytes
+        if (!looks_like_mii(m)) continue;
         const u16 crc = kernel::mii_crc16(m.data(), 0x5E);
         m[0x5E] = (u8)(crc >> 8);
         m[0x5F] = (u8)crc;
-        if (kernel::mii_3ds(m, as_3ds) && looks_like_mii(as_3ds)) kernel::g_host_miis.push_back(m);
+        kernel::g_host_miis.push_back(m);
     }
+    return true;
+}
+
+static void read_console_mii_maker() {
+    // Resolve the shared path as FFL does. save_mount() has already initialized nn_save.
+    const u64 maker = _SYSGetSystemApplicationTitleId(SYSTEM_APP_ID_MII_MAKER);
+    OSDynLoad_Module save;
+    if (!maker || OSDynLoad_Acquire("nn_save.rpl", &save) != OS_DYNLOAD_OK) return;
+    decltype(&SAVEGetSharedSaveDataPath) shared_path = nullptr;
+    OSDynLoad_FindExport(save, OS_DYNLOAD_EXPORT_FUNC, "SAVEGetSharedSaveDataPath", (void **)&shared_path);
+    if (shared_path) {
+        for (const char *name : {"db/FFL_ODB.dat", "db/FFL_ODB_OLD.dat"}) {
+            char path[256] = "fs:";
+            if (shared_path(maker, name, path + 3, sizeof path - 3) != SAVE_STATUS_OK || path[3] != '/') continue;
+            if (FILE *f = fopen(path, "rb")) {
+                const size_t before = kernel::g_host_miis.size();
+                const bool valid = read_mii_maker(f);
+                fclose(f);
+                if (valid) {
+                    LOG("[wiiu] %s: %zu Mii(s) read\n", name, kernel::g_host_miis.size() - before);
+                    break;
+                }
+                LOG("[wiiu] %s: invalid Mii database\n", name);
+            }
+        }
+    }
+    OSDynLoad_Release(save);
 }
 
 void frontend_run() {
     wiiu::profile_this_core();
+    OSInitEvent(&video_job, FALSE, OS_EVENT_MODE_AUTO);
+    OSInitEvent(&video_done, FALSE, OS_EVENT_MODE_AUTO);
+    OSInitMutex(&video_mutex);
+    spawn(video_thread, 0, 18, 256 << 10, "video converter");
+    LOG("[diag] comprehensive capture available: set diag 0..3, diag, stats, ps, bounded mem, screenshots and renderer switches\n");
+    if (FILE *f = fopen("fs:/vol/content/video-worker-enable", "rb")) {
+        fclose(f);
+        wiiu::set_video_worker(true);
+        LOG("[video] conversion worker enabled from content marker\n");
+    }
     OSThread *gpu = spawn(gpu_thread, 2, 16, 2 << 20, "gpu");
     host_threads[1] = gpu;
     host_threads[2] = spawn(hid_thread, 0, 16, 256 << 10, "hid");
@@ -746,8 +1307,8 @@ void frontend_run() {
         }
         GX2WaitForVsync();  // the guest's VBlank is the TV's, so frames line up with its refresh
         kernel::timers_poke();  // a timer whose wake-up went missing, whatever the reason, costs a frame rather than the game: frames carry on even when everything else waits
-        // the game waits for VBlank, so it pauses while the menu is open; faster speeds get more VBlanks per TV frame
-        if (!wiiu::menu_open()) {
+        // Mandatory pause whenever L3 menu, R3 controller switcher, or keyboard is open
+        if (!wiiu::menu_open() && !wiiu::ctrl_menu_open() && !wiiu::keyboard_open()) {
             const int extra = wiiu::game_speed() / 100 - 1;
             for (int i = 0; i < extra; i++) {
                 kernel::gsp_vblank();
@@ -793,13 +1354,21 @@ void frontend_run() {
             if (quiet == 4) want_dump = true;
         }
     }
+    kernel::shutdown_romfs_workers();
+    kernel::shutdown_room_uds();
     want_hang_dump = 1;  // a player who shuts down a frozen game shows what it was stuck on
     for (int i = 0; i < 100 && want_hang_dump; i++) OSSleepTicks(OSMillisecondsToTicks(10));
     let_card_catch_up();
     wiiu::profile_stop();
     quitting = true;
     gfx_may_close = true;
-    OSJoinThread(gpu, nullptr);
+    // A GPU thread stuck in a draw kept the game from closing at all (Nintendogs' check, 2026-11-17: blocked in the vertex pool's lock). It gets
+    // 2 s, as the sound does, and the game closes either way; GX2 then goes with the process, as when HOME gives up on it (on_release).
+    for (int i = 0; i < 1000 && !gpu_done; i++) OSSleepTicks(OSMillisecondsToTicks(2));
+    if (gpu_done) OSJoinThread(gpu, nullptr);
+#ifdef RECOMP_RESUMABLE
+    checkpoint::finish_pending_write();
+#endif
     // The sound system is always shut down before the game goes: left running, its voices play from memory the system is about to take back, and
     // the Wii U Menu hangs as it starts (testers' NSMB2 and 3D Land, 2026-11-09). The audio thread used to get 100 ms to stop, and a late one
     // meant no shutdown at all, with nothing logged. A busy game's can be late, so it gets 2 s, and the shutdown happens either way.
@@ -807,11 +1376,16 @@ void frontend_run() {
     for (int i = 0; i < 1000 && !audio_parked; i++) OSSleepTicks(OSMillisecondsToTicks(2));
     LOG("[quit] audio thread %s after %d ms\n", audio_parked ? "stopped" : "still running", (int)OSTicksToMilliseconds(OSGetSystemTime() - audio_asked));
     audio::shutdown();
+    wiiu::camera_shutdown();
     LOG("[quit] sound system shut down\n");
+    OSReport("[3dii-u quit] entering final log sync\n");
     wiiu::fs_begin(0xC001);
     rt_log_sync();  // the lines since the card thread's last look, these [quit] ones among them: they never reached the file before
     wiiu::fs_end();
+    OSReport("[3dii-u quit] final log sync complete; flushing streams\n");
     fflush(nullptr);
+    OSReport("[3dii-u quit] streams flushed; returning from frontend\n");
+    quit_complete = true;
 }
 
 // a crash shows what happened on the screen, so it can be reported: the addresses can be looked up against build/game.nm
@@ -835,16 +1409,17 @@ static BOOL on_exception(OSContext *ctx, const char *what) {
         ctx->srr0 = (u32)gpu_trip;
         return TRUE;
     }
-    audio::emergency_silence();
     snprintf(msg, sizeof msg, "The game crashed: %s\npc %08x lr %08x\ncalled from %08x %08x\ndar %08x sp %08x\nframe %llu\n", what, ctx->srr0, ctx->lr, lr1, lr2, ctx->dar, ctx->gpr[1], (unsigned long long)g_frame);
     // the watchdog thread logs it: the exception's own stack is small, and this thread may hold the log's lock
     memcpy(crash_msg, msg, sizeof crash_msg);
-    crash_pending = true;
-    if (OSGetCoreId() != 0) {
-        for (const OSTime until = OSGetSystemTime() + OSMillisecondsToTicks(500); crash_pending && OSGetSystemTime() < until;) {}
-    }
-    OSFatal(msg);
-    return FALSE;
+    memcpy(&recovery_fault_context, ctx, sizeof(OSContext));
+    recovery_capture_stack(ctx);
+    recovery_kind.store(3, std::memory_order_release);
+    OSReport("[3dii-u crash] %s", msg);
+    for (const OSTime until = OSGetSystemTime() + OSMillisecondsToTicks(1500);
+         !recovery_report_done.load(std::memory_order_acquire) && OSGetSystemTime() < until;) {}
+    return FALSE;  // native exception/crash-dump policy; never hide a real CPU fault
+
 }
 static BOOL on_dsi(OSContext *c) { return on_exception(c, "bad memory access"); }
 static BOOL on_isi(OSContext *c) { return on_exception(c, "bad jump"); }
@@ -853,6 +1428,7 @@ static BOOL on_program(OSContext *c) { return on_exception(c, "program exception
 extern "C" const char g_build_stamp[];  // tools/win/build3ds.py writes it at every link
 
 int main(int argc, char **argv) {
+    OSReport("[3dii-u startup] main entered, build %s\n", g_build_stamp);
     LOG("[loader] build %s\n", g_build_stamp);
     g_argv = argv;
     OSInitMutex(&file_m);
@@ -865,40 +1441,98 @@ int main(int argc, char **argv) {
     std::set_new_handler([] { report_stuck("Out of memory."); });
     std::set_terminate([] { report_stuck("The game stopped: terminate."); });
     g_fatal_hook = [](const char *m) {
-        audio::emergency_silence();
         let_card_catch_up();
         OSFatal(m);
     };
     host_threads[0] = OSGetCurrentThread();
-    trace_stage = "starting the watchdog";
+    start_mark(g_build_stamp);
+    stage("starting the watchdog");
     spawn(watchdog_thread, 0, 13, 64 << 10, "watchdog");
-    if (kMeasure) spawn(wiiu::net_thread, 0, 12, 64 << 10, "net");
-    trace_stage = "system libraries";
+    stage("initializing system libraries");
     WHBProcInit();
+    start_mark("system libraries up");
     // WHB registers its own at priority 100 from the GPU thread, on core 2. Each core has its own list, highest first: the GPU stops before WHB's goes, and starts after WHB's has made the screens again.
     ProcUIRegisterCallbackCore(PROCUI_CALLBACK_RELEASE, on_release, nullptr, 1000, 2);
     ProcUIRegisterCallbackCore(PROCUI_CALLBACK_ACQUIRE, on_acquire, nullptr, 50, 2);
     VPADInit();
     OSEnableHomeButtonMenu(TRUE);
-    trace_stage = "save storage";
+    stage("mounting save storage");
     wiiu::save_mount();
+    const auto update_match = wiiu::wup_update::check(CONTENT_DIR);
+    if (update_match == wiiu::wup_update::Match::Invalid || update_match == wiiu::wup_update::Match::WrongBase)
+        report_stuck("This WUP update does not match the installed base. Install the matching full base and update on the same device. Your saves have not been replaced.");
+    start_mark(last_note);  // what the save storage said
     stage("system up");
+    // A physical SD marker enables the lightweight console independently of the
+    // per-frame profiling counters controlled by RECOMP_MEASURE.
+    bool remote_console = kMeasure;
+    {
+        wiiu::PhysicalFile marker;
+        remote_console |= marker.open("/vol/external01/wiiu/3dii-u/debug/console-enable", "r");
+    }
+    if (remote_console) {
+        OSReport("[3dii-u debug] lightweight console enabled on TCP 4405\n");
+        spawn(wiiu::net_thread, -1, 12, 64 << 10, "net");
+    }
     std::error_code no_save;
     g_save_base = wiiu::save_folder();
     std::filesystem::create_directories(g_save_base, no_save);
     // better now than after hours of play that couldn't be kept
     if (no_save) report_stuck("Can't use this game's save storage on the console.");
     OSSetThreadPriority(OSGetCurrentThread(), 14);
+    stage("initializing guest memory");
     mem::init();
     stage("memory up");
+    stage("loading game content");
     load_game(CONTENT_DIR);
     stage("game loaded");
+#ifdef RECOMP_RESUMABLE
+    checkpoint::initialize_persistent();
+#endif
+#ifdef RECOMP_RESUMABLE
+    if (FILE *state_check = fopen("fs:/vol/content/state-heap-check", "rb")) {
+        fclose(state_check);
+        checkpoint::set_heap_checks(true);
+        OSReport("[state-heap] phased mapped-heap validation enabled\n");
+    }
+#endif
+    recovery_prepare();
+    spawn(recovery_thread, -1, 12, 128 << 10, "safety guard");
     std::filesystem::create_directories(kernel::save_root(), no_save);
-    if (!wiiu::test_run())  // services/fs.cpp's folder for the game's save (archive_dir)
-        wiiu::save_from_content(std::string(CONTENT_DIR) + "/save_import", kernel::save_root() + "/savedata", kernel::save_root() + "/save_imported");
+    if (!wiiu::test_run()) {  // before services/guest file handles, including cached save files
+        std::string message;
+        const auto restored = wiiu::save_backup::take_staged_restore(message);
+        if (!message.empty()) {
+            LOG("[save backup] %s\n", message.c_str());
+            wiiu::save_backup::requests.complete(message);
+        }
+        if (restored == wiiu::save_backup::Restore::Unsafe) report_stuck(message.c_str());
+        // A pending explicit restore keeps the current save. A successful one marks save_imported.
+        if (restored == wiiu::save_backup::Restore::None)
+            wiiu::save_from_content(std::string(CONTENT_DIR) + "/save_import", kernel::save_root() + "/savedata", kernel::save_root() + "/save_imported");
+    }
     struct stat no_menu;
-    if (stat((std::string(CONTENT_DIR) + "/no_menu").c_str(), &no_menu) == 0) wiiu::menu_disable();  // built with "In-game menu: Off"
-    rt_log_open(wiiu::data_dir() + "/log.txt");
+    if (!wiiu::wup_update::menu_enabled(CONTENT_DIR, stat((std::string(CONTENT_DIR) + "/no_menu").c_str(), &no_menu) != 0)) wiiu::menu_disable();
+    else {
+        load_overlay_combo();
+        if (wiiu::wup_update::has_base_marker(CONTENT_DIR)) wiiu::menu_enable_restart();
+    }
+    rt_log_open(log_path());
+    perf_trace = wiiu::debug_flag("perftrace");
+    // An immutable diagnostic release can enable timing before its opening
+    // movie, without relying on a PC command arriving after boot.
+    if (FILE *timing = fopen("fs:/vol/content/avtiming-enable", "rb")) {
+        fclose(timing);
+        wiiu::set_av_timing(true);
+        LOG("[timing] audio/source and GPU-pump timing enabled by content marker\n");
+    }
+    if (FILE *timing = fopen("fs:/vol/content/cpu-timing-enable", "rb")) {
+        fclose(timing);
+        cpu_summary = true;
+        wiiu::set_av_timing(true);
+        wiiu::gfx_set("cputime", 1);
+        LOG("[timing] CPU render phases and two-second summaries enabled by content marker; detailed thread/SVC capture remains bounded\n");
+    }
     if (FILE *f = fopen((wiiu::data_dir() + "/logsync").c_str(), "rb")) {  // debug aid: each line to the card as it's logged (core.cpp)
         fclose(f);
         extern bool g_log_each_line;
@@ -950,25 +1584,11 @@ int main(int argc, char **argv) {
             if (s == me) kernel::g_host_my_mii = (int)kernel::g_host_miis.size();
             kernel::g_host_miis.push_back(m);
         }
-        // MOD: should the slot number not match (GetSlotNo can differ from the loop's numbering), the current account's Mii is asked
-        // for directly and found among the others by its id, so the player's own Mii is never taken for another user's
-        FFLStoreData cur;
-        if (kernel::g_host_my_mii < 0 && nn::act::GetMii(&cur).IsSuccess()) {
-            std::array<u8, 0x60> m;
-            memcpy(m.data(), &cur, 0x60);
-            for (size_t i = 0; i < kernel::g_host_miis.size() && kernel::g_host_my_mii < 0; i++)
-                if (!memcmp(&kernel::g_host_miis[i][0x0C], &m[0x0C], 10)) kernel::g_host_my_mii = (int)i;
-            if (kernel::g_host_my_mii < 0) {
-                kernel::g_host_my_mii = (int)kernel::g_host_miis.size();
-                kernel::g_host_miis.push_back(m);
-            }
-            LOG("[wiiu] current account's Mii found by GetMii: %d\n", kernel::g_host_my_mii);
-        }
         nn::act::Finalize();
     }
     // Test aid: a Mii's store data (0x60 bytes) in a file named "test_mii.bin" in the data folder is taken as the current account's,
     // for Cemu, whose own account Mii is a placeholder
-    if (FILE *f = fopen((wiiu::data_dir() + "/test_mii.bin").c_str(), "rb")) {
+    if (FILE *f = wiiu::debug_flag("cemu") ? fopen((wiiu::data_dir() + "/test_mii.bin").c_str(), "rb") : nullptr) {
         std::array<u8, 0x60> m;
         if (fread(m.data(), 1, 0x60, f) == 0x60) {
             kernel::g_host_my_mii = (int)kernel::g_host_miis.size();
@@ -977,27 +1597,30 @@ int main(int argc, char **argv) {
         }
         fclose(f);
     }
-    // The rest of the console's Miis, after the accounts': Mii Maker's own database, in its save, whichever region's Mii Maker the console
-    // has (Japan's, America's, Europe's). The same test aid first: a "test_mii_maker.bin" in the data folder is read as that database.
-    if (FILE *f = fopen((wiiu::data_dir() + "/test_mii_maker.bin").c_str(), "rb")) {
+    // The rest of the console's Miis are in Mii Maker's shared save. Cemu checks can supply a fixture using the same file format.
+    if (FILE *f = wiiu::debug_flag("cemu") ? fopen((wiiu::data_dir() + "/test_mii_maker.bin").c_str(), "rb") : nullptr) {
         read_mii_maker(f);
         fclose(f);
     }
-    if (!wiiu::debug_flag("nowiimiis"))
-        for (const char *maker : {"1004a000", "1004a100", "1004a200"})
-            if (FILE *f = fopen((std::string("fs:/vol/storage_mlc01/usr/save/00050010/") + maker + "/user/common/db/FFL_ODB.dat").c_str(), "rb")) {
-                read_mii_maker(f);
-                fclose(f);
-            }
+    if (!wiiu::debug_flag("nowiimiis")) read_console_mii_maker();
     kernel::init_services();
     stage("services up");
     frontend_init();
     stage("frontend up");
+    wiiu::mod_ui::running_title_id.store(g_game.program_id, std::memory_order_relaxed);
+    if (FILE *lf = fopen("/vol/content/mod_lang.txt", "rb")) {
+        char buf[16] = {};
+        if (fread(buf, 1, sizeof(buf) - 1, lf) >= 2) wiiu::mod_ui::set_builder_lang(buf);
+        fclose(lf);
+    }
     kernel::BootInfo bi{g_game.text_addr, g_game.stack_size, g_game.priority, g_game.program_id};
     kernel::start(bi);
     stage("game started");
     frontend_run();
+    OSReport("[3dii-u quit] entering WHBProcShutdown\n");
     WHBProcShutdown();
+    OSReport("[3dii-u quit] WHBProcShutdown complete; exiting process\n");
+    if (route_quit) OSExitThread(0);  // Cemu 2.6 spins in process exit, which prevents the runner from closing it.
     _exit(0);
     return 0;
 }

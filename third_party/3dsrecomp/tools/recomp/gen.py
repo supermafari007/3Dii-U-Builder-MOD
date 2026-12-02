@@ -17,6 +17,7 @@ from . import thumb
 from .ins import B, CALL, ICALL, JMP, SVC, UDF, OP, COND_C
 from . import flags
 from . import rtti
+from .bulk_copy import matches_copy32, copy32_fastpath
 
 
 def fname(key):
@@ -24,8 +25,10 @@ def fname(key):
 
 
 class Analyzer:
-    def __init__(self, image, log=print):
+    def __init__(self, image, log=print, *, abi=False, mixed_abi=False):
         self.img = image
+        self.abi = abi
+        self.mixed_abi = mixed_abi
         self.ctx = arm.Ctx(image.ro_read)
         self.cache = {}
         self.log = log
@@ -56,9 +59,26 @@ class Analyzer:
                 if w is None:
                     return None
                 i = arm.decode(addr, w, self.ctx)
+                # Mono's interface thunk pops a method address it wrote to the stack.
+                if i.ret and addr - 0x34 in self.img.cro_imt_entries:
+                    i.ret = False
+                if addr in self.img.cro_finally_returns:
+                    i.ret = True
                 self.fixup_arm(i)
             self.cache[k] = i
         return i
+
+    def saves_exception_context(self, i):
+        # The saved registers are read through the stack pointer passed to the unwinder.
+        return not i.thumb and i.word == 0xe92d5ff0 and tuple(
+            self.img.read32(i.addr + off) for off in (4, 8, 12)
+        ) == (0xe28d2028, 0xe1a0100e, 0xe1a0300d)
+
+    def calls_with_register_snapshot(self, i):
+        # The trampoline hands the register snapshot to the runtime as well as saving it.
+        return i.kind == ICALL and not i.thumb and i.word == 0xe12fff31 and tuple(
+            self.img.read32(i.addr + off) for off in (-12, -8, -4)
+        ) == (0xe92d5fff, 0xe59f1004, 0xe79f1001)
 
     def fixup_thumb(self, i, hw):
         # RVCT's Thumb switch through a helper: a `blx` to it with the case table right after the call. The helper jumps to the case,
@@ -196,6 +216,8 @@ class Analyzer:
         """Targets of a recognised switch (list of keys), or None."""
         if th:
             return self.thumb_table(i)
+        if cases := self.img.cro_switches.get(i.addr):
+            return cases
         w = i.word
         a = i.addr
         kind = None
@@ -204,7 +226,7 @@ class Analyzer:
         elif (w & 0x0FFFFFF0) == 0x008FF100:
             kind = 'add'
         if kind is None:
-            return None
+            return self.relative_word_table(i) or self.pc_relative_jump(i)
         rm = w & 15
         if kind == 'add':
             t = self.byte_table(a, rm)
@@ -242,6 +264,99 @@ class Analyzer:
                         break
         return targets if targets else None
 
+    def relative_word_table(self, i):
+        """ARM's `adr base, table; ldr delta, [base, index]; add pc, base, delta` switch."""
+        # shortcut: keep mixed-ABI jumps on the dispatcher until case labels can preserve ABI transitions.
+        if self.mixed_abi or (self.abi and i.kind == ICALL) or i.word & 0xFFF0FFF0 != 0xE080F000:
+            return None
+        operands = {(i.word >> 16) & 15, i.word & 15}
+        img = self.img
+        load = i.addr - 4
+        word = img.read32(load)
+        if word is not None and word & 0xFFFFFFF0 == 0xE1A0E000 and 14 not in operands:
+            load -= 4  # mov lr, rX before a jump returning through that register
+            word = img.read32(load)
+        if word is None or word & 0xFFF00FF0 not in (0xE7900000, 0xE7900100) or word & 15 == 15:
+            return None
+        rb, rd = (word >> 16) & 15, (word >> 12) & 15
+        if rb == rd or 15 in operands or {rb, rd} != operands:
+            return None
+        for adr in range(load - 4, load - 52, -4):
+            op = self.decode(adr, 0)
+            if op is None or op.kind != OP:
+                return None
+            if self.writes(adr, rb):
+                break
+        else:
+            return None
+        word = op.word
+        kind = word & 0xFFFFF000
+        if kind not in (0xE28F0000 | rb << 12, 0xE24F0000 | rb << 12):
+            return None
+        imm = arm.ror(word & 0xFF, ((word >> 8) & 15) * 2)
+        base = adr + 8 + (-imm if word & 0x00400000 else imm)
+        segment = img.seg_of(adr)
+        if base & 3 or adr <= base <= i.addr or img.seg_of(base) is not segment:
+            return None
+        # shortcut: scan contiguous aligned offsets within the segment, until more index bounds can be proven.
+        limit = min(adr if base < adr else segment.addr + segment.size, base + 4096)
+        targets = []
+        end = base
+        for slot in range(base, limit, 4):
+            if slot >= limit:
+                break
+            delta = img.ro_read(slot)
+            if delta is None:
+                break
+            if delta == 0 and targets:  # an unused index in a sparse table
+                continue
+            target = (base + delta) & 0xFFFFFFFF
+            if target & 3 or img.seg_of(target) is not segment or base <= target <= slot:
+                break
+            targets.append(target)
+            end = slot + 4
+            if target > base:
+                limit = min(limit, target)
+        if len(targets) < 2 or any(base <= target < end for target in targets):
+            return None
+        if i.kind == JMP and load == adr + 4 and i.addr == load + 4 and 14 not in operands:
+            link = self.pc_relative_pair(adr - 8, 14)
+            # shortcut: a hand-written return can carry any register, so register these continuations only with full-state returns.
+            if link is not None and self.abi:
+                return None
+            i.link = link
+        return targets
+
+    def pc_relative_pair(self, addr, reg):
+        """An ARM ADR followed by an immediate adjustment of the same register."""
+        def adjustment(word, rn):
+            if word is None:
+                return None
+            operands = rn << 16 | reg << 12
+            op = word & 0xFFFFF000
+            if op not in (0xE2800000 | operands, 0xE2400000 | operands):
+                return None
+            imm = arm.ror(word & 0xFF, ((word >> 8) & 15) * 2)
+            return -imm if word & 0x00400000 else imm
+
+        base = adjustment(self.img.read32(addr), 15)
+        delta = adjustment(self.img.read32(addr + 4), reg)
+        if base is None or delta is None:
+            return None
+        target = (addr + 8 + base + delta) & 0xFFFFFFFF
+        return target if not target & 3 and self.img.in_text(target) else None
+
+    def pc_relative_jump(self, i):
+        if self.mixed_abi or i.word & 0x0FFFFFF0 != 0x01A0F000 or i.word & 15 >= 13:
+            return None
+        reg = i.word & 15
+        target = self.pc_relative_pair(i.addr - 8, reg)
+        if target is None:
+            prev = self.decode(i.addr - 4, 0)
+            if prev is not None and prev.kind == OP and not self.writes(prev.addr, reg):
+                target = self.pc_relative_pair(i.addr - 12, reg)
+        return [target] if target is not None else None
+
     def thumb_table(self, i):
         """RVCT's Thumb switch on a table of byte (or halfword) offsets right after the jump:
             cmp rI, #n ; bhs default ; movs rX, rI ; add rX, pc ; ldrb rX, [rX, #k] ; adds rX, rX, rX ; add pc, rX
@@ -259,51 +374,37 @@ class Analyzer:
             return None
         if h[0] not in (0x1800 | rx << 6 | rx << 3 | rx, 0x0040 | rx << 3 | rx):  # adds rX, rX, rX / lsls rX, rX, #1
             return None
-        if (h[1] & 0xF83F) == (0x7800 | rx << 3 | rx) and h[2] == (0x4478 | rx):  # ldrb rX, [rX, #k] ; add rX, pc
-            size, tbase = 1, a - 2 + ((h[1] >> 6) & 31)
-            if (h[3] & 0xFFC7) == rx:  # movs rX, rI
-                ri, back_start = (h[3] >> 3) & 7, 5
-            else:
-                ri, back_start = rx, 4
-        elif (h[1] & 0xF83F) == (0x8800 | rx << 3 | rx) and h[2] == (0x4478 | rx):  # ldrh rX, [rX, #k] ; add rX, pc
-            size, tbase = 2, a - 2 + ((h[1] >> 6) & 31) * 2
-            if (h[3] & 0xFFC7) == (0x0040 | rx):  # lsls rX, rI, #1
-                ri, back_start = (h[3] >> 3) & 7, 5
-            else:
-                return None
-        elif (h[1] & 0xFE3F) == (0x5C00 | rx << 3 | rx) and (h[2] & 0xFF00) == (0xA000 | rx << 8):  # adr rX, #imm ; ldrb rX, [rX, rI]
-            size = 1
-            ri = (h[1] >> 6) & 7
-            tbase = ((a - 6 + 4) & ~3) + (h[2] & 0xFF) * 4
-            back_start = 4
-        elif (h[1] & 0xFE3F) == (0x5A00 | rx << 3 | rx) and (h[2] & 0xFF00) == (0xA000 | rx << 8):  # adr rX, #imm ; ldrh rX, [rX, rI]
-            size = 2
-            ri = (h[1] >> 6) & 7
-            if (h[3] & 0xFFC7) == (0x0040 | ri):  # lsls rI, rI, #1
-                ri, back_start = (h[3] >> 3) & 7, 5
-            else:
-                back_start = 4
-            tbase = ((a - 6 + 4) & ~3) + (h[2] & 0xFF) * 4
+        if (h[1] & 0xF83F) == (0x7800 | rx << 3 | rx):
+            size, k = 1, (h[1] >> 6) & 31
+        elif (h[1] & 0xF83F) == (0x8800 | rx << 3 | rx):
+            size, k = 2, ((h[1] >> 6) & 31) * 2
+        else:
+            return None
+        if h[2] != (0x4478 | rx):  # add rX, pc
+            return None
+        if size == 1 and (h[3] & 0xFFC7) == rx:  # movs rX, rI
+            ri = (h[3] >> 3) & 7
+        elif size == 2 and (h[3] & 0xFFC7) == (0x0040 | rx):  # lsls rX, rI, #1
+            ri = (h[3] >> 3) & 7
         else:
             return None
         n = None
-        for back in range(back_start, 16):
+        for back in range(5, 14):
             p = img.read16(a - 2 * back)
             if p is None:
                 break
             if (p & 0xFF00) == (0x2800 | ri << 8):  # cmp rI, #n
-                # the bhs/bcs (or bcc+b / bhi / bgt) to the default case (possibly a few instructions later)
-                for f in range(a - 2 * back + 2, a - 4, 2):
+                q = img.read16(a - 2 * back + 2)
+                # the bhs/bcs to the default case (possibly a few instructions later)
+                for f in range(a - 2 * back + 2, a - 8, 2):
                     q = img.read16(f)
-                    if q is not None and (q & 0xFF00) in (0xD200, 0xD300):
+                    if q is not None and (q & 0xFF00) == 0xD200:
                         n = p & 0xFF
-                        break
-                    if q is not None and (q & 0xFF00) in (0xD800, 0xDC00):
-                        n = (p & 0xFF) + 1
                         break
                 break
         if not n:
             return None
+        tbase = a - 2 + k  # rX = idx + (address of `add rX, pc`) + 4
         targets = []
         for idx in range(n):
             if size == 1:
@@ -321,15 +422,15 @@ class Analyzer:
             targets.append(t | 1)
         return targets
 
-    @staticmethod
-    def is_trap(i):
+    def is_trap(self, i):
         """The permanently undefined instruction compilers emit for __builtin_trap (GCC: `udf #0`, 0xE7F000F0):
         a deliberate stop inside real code, not a sign that the bytes are data."""
         if i.thumb:
             return (i.word & 0xFF00) in (0xDE00, 0xBE00)  # udf, bkpt
         # bkpt, with any condition: armcc's assert checks end in one (Luigi's Mansion: Dark Moon, `cmp r0, r3; bkpthi`),
         # so a function holding it is still code
-        return (i.word & 0xFFF000F0) == 0xE7F000F0 or (i.word & 0x0FF000F0) == 0x01200070
+        return ((i.word & 0xFFF000F0) == 0xE7F000F0 or (i.word & 0x0FF000F0) == 0x01200070
+                or i.addr - 0x38 in self.img.cro_imt_entries)
 
     def writes(self, a, r):
         """Does the ARM instruction at a (possibly) write register r?"""
@@ -421,6 +522,8 @@ class Analyzer:
                     work.append(tk)
             if i.kind == JMP and i.jt is None:
                 i.jt = self.jump_table(i, th)
+            if i.kind == ICALL and not th and i.jt is None:
+                i.jt = self.relative_word_table(i)
             if i.kind == JMP and i.jt:
                 for t in i.jt:
                     if (t & 1) == th and t not in insts:
@@ -504,6 +607,47 @@ class Analyzer:
         insts, ok = self.explore(key, limit=20000)
         return ok
 
+    def relative_callbacks(self):
+        """Adjacent self-relative callback fields in read-only records, after ordinary discovery fixed the function boundaries."""
+        img = self.img
+        pairs = []
+        for s in img.segments:
+            if s in img.texts or s.writable:
+                continue
+            for off in range(0, len(s.data) - 7, 4):
+                slot = s.addr + off
+                if slot & 3 or slot in img.volatile or slot + 4 in img.volatile:
+                    continue
+                words = struct.unpack_from('<2I', s.data, off)
+                pair = tuple((slot + 4 * k + w) & 0xFFFFFFFF for k, w in enumerate(words))
+                if all(img.in_text(f & ~1) and (f & 1 or not f & 3) for f in pair):
+                    pairs.append(pair)
+        targets = {f for pair in pairs for f in pair}
+        if not targets:
+            return set()
+        inside = set()
+        for f in self.funcs:
+            insts, _ = self.explore(f)
+            inside.update((a | (f & 1)) for a in insts if a != (f & ~1) and (a | (f & 1)) in targets)
+        valid = {}
+        for f in targets - inside:
+            if self.plausible_entry(f):
+                insts, ok = self.explore(f, limit=20000)
+                if ok and len(insts) <= 20000:  # a capped exploration is not a complete callback body
+                    # shortcut: unknown stack-using leaves need a proven entry; expand only with stack-flow validation.
+                    if f not in self.funcs and not self.saves_lr(f) and any(13 in i.regs() for i in insts.values()):
+                        continue
+                    valid[f] = insts
+        # Compare all records together: another pair can otherwise invent an entry inside a new callback.
+        for f, insts in valid.items():
+            inside.update((a | (f & 1)) for a in insts if a != (f & ~1) and (a | (f & 1)) in valid)
+        found = set()
+        for a, b in pairs:
+            if a not in valid or b not in valid or a in inside or b in inside:
+                continue
+            found.update((a, b))
+        return found
+
     def discover(self):
         img = self.img
         queue = [img.entry]
@@ -524,6 +668,7 @@ class Analyzer:
                     candidates.add(v)
         done = set()
         gap_done = False
+        relative_done = False
         gaps = set()
         lit_candidates = set()
         rounds = 0
@@ -550,6 +695,12 @@ class Analyzer:
                                 continue
                             self.funcs[t] = True
                             queue.append(t)
+                    if i.kind == JMP and not i.thumb and i.jt and i.link is not None:
+                        # Some ARM table dispatches build a continuation in lr before jumping to a case.
+                        if i.addr - 16 in insts and i.addr - 12 in insts:
+                            lit_candidates.add(i.link)
+                    if i.kind == ICALL and i.jt:
+                        lit_candidates.update(i.jt)
                     if i.reads_pc_lit is not None:
                         v = img.read32(i.reads_pc_lit)
                         if v is not None and img.in_text(v & ~1):
@@ -603,6 +754,14 @@ class Analyzer:
                     else:
                         self.rejected.add(v)
                 self.log('gap filling: +%d functions' % len(queue))
+            if not queue and not relative_done:
+                relative_done = True
+                callbacks = self.relative_callbacks()
+                lit_candidates.update(callbacks)
+                for v in sorted(callbacks - self.funcs.keys()):
+                    self.funcs[v] = True
+                    queue.append(v)
+                self.log('self-relative callbacks: +%d functions' % len(queue))
             if not queue:
                 break
         # the functions code can reach through a pointer: their addresses appear as values (data, literal pools, adr,
@@ -634,7 +793,9 @@ class Emitter:
         self.flag_reading_entries = set()
         self.custom_in = {}   # functions outside the calling convention: registers they take from their caller (mask_regs, mask_vregs)
         self.custom_out = {}  # ... and registers they hand back
+        self.arm_forwarders = {}
         self.override = {}
+        self.lazy_externals = frozenset()  # host trial functions resolved through the running program's dispatch table
         # Wii U mode: trusts the ARM calling convention around calls and drops resume points, which shrinks and speeds up code.
         self.abi = False
         # Address ranges of hand-written code that keeps values in any register across its own calls (Mobiclip's video decoder). In Wii U
@@ -642,9 +803,32 @@ class Emitter:
         # return site, so one decoder doesn't cost the whole game the fast code.
         self.safe_ranges = []
         self.cur_abi = False
+        self.bulk_copy = True
+        # Experimental dispatcher-boundary execution. This removes generated guest
+        # call stacks; kernel/service continuations still need separate handling.
+        self.resumable = False
 
     def is_safe(self, addr):
         return any(lo <= (addr & ~1) < hi for lo, hi in self.safe_ranges)
+
+    def has_indirect_arm_target(self, addr):
+        if addr not in self.arm_forwarders:
+            self.arm_forwarders[addr] = self._has_indirect_arm_target(addr)
+        return self.arm_forwarders[addr]
+
+    def _has_indirect_arm_target(self, addr):
+        if addr & 3:
+            return False
+        word = self.an.img.read32
+        first = word(addr)
+        if first == 0xE59FC000:
+            return word(addr + 4) == 0xE79FF00C
+        if first != 0xE59FC008:
+            return False
+        argument = word(addr + 4)
+        return (argument is not None and argument & 0xFFFF0FFF == 0xE79F000C
+                and ((argument >> 12) & 15) < 13
+                and word(addr + 8) == 0xE59FC004 and word(addr + 12) == 0xE79FF00C)
 
     # Safe-mode code reads every register back from c->r after a call, and fast code leaves c->r stale for the ones the calling convention
     # has it preserve (r4-r11 and sp: it keeps them in C locals). So where safe-mode code hands over to fast code, by a call or a tail jump,
@@ -662,6 +846,8 @@ class Emitter:
         return '(' + ' || '.join('((%s) & ~1u) - 0x%xu < 0x%xu' % (expr, lo, hi - lo) for lo, hi in self.safe_ranges) + ')'
 
     def emit_function(self, key):
+        if self.resumable and (self.abi or self.safe_ranges):
+            raise ValueError('resumable generation cannot mix ABI or safe-range code')
         an = self.an
         th = key & 1
         start = key & ~1
@@ -670,7 +856,7 @@ class Emitter:
         addrs = sorted(insts)
         out_mask = self.custom_out.get(key, 0) if abi else 0
         self.override = {}
-        fused = self.fuse_compares(insts, th, start) if self.flag_opt else {}
+        fused = self.fuse_compares(insts, th, start) if self.flag_opt and not self.resumable else {}
         try:
             return self._emit_function(key, insts, addrs, th, start, out_mask, fused)
         finally:
@@ -712,7 +898,8 @@ class Emitter:
     def _emit_function(self, key, insts, addrs, th, start, out_mask, fused):
         abi = self.cur_abi
         an = self.an
-        if self.flag_opt:
+        bulk_copy = self.bulk_copy and not abi and not th and matches_copy32(getattr(an, 'img', None), start, addrs)
+        if self.flag_opt and not self.resumable:
             lo = flags.liveness(insts, th, start, an.funcs, key in self.flag_returning, self.flag_reading_entries)
             for a, i in insts.items():
                 c = flags.strip_dead(i, lo[a])
@@ -733,14 +920,21 @@ class Emitter:
                 for t in i.jt:
                     if (t & 1) == th:
                         labels.add(t & ~1)
+                        if self.resumable and (t & ~1) in insts:
+                            resume.append(t & ~1)
+                        # Another computed branch can enter a relative word table's case directly.
+                        if not abi and not th and i.word & 0xFFF0FFF0 == 0xE080F000 and t != start:
+                            resume.append(t)
             if i.kind in (CALL, ICALL, SVC) and i.falls_through:
                 nxt = a + i.size
                 if nxt in insts:
-                    if i.kind != SVC:
+                    if i.kind != SVC or self.resumable:
                         resume.append(nxt)
+            if self.resumable and i.kind == B and i.target in insts and i.target <= a:
+                resume.append(i.target)
             if i.falls_through:
                 labels.add(a + i.size) if False else None
-        resume = [] if abi else sorted(set(resume))
+        resume = [] if abi else sorted(set(resume) - ({start} if self.resumable else set()))
         labels |= set(resume)
         regs = set()
         vregs = set()
@@ -847,6 +1041,10 @@ class Emitter:
                 out.append('  goto L_%x;' % prev_falls)
             if a in labels:
                 out.append('L_%x:' % a)
+            if bulk_copy and a == start + 0x0c:
+                writes_vf = 'vf =' in ' '.join(self.override.get(start + 0x1c, insts[start + 0x1c].code))
+                out.append(copy32_fastpath(start, writes_vf))
+                self.stats['bulk_copy32'] += 1
             out.append(self.emit_ins(i, key, insts))
             prev_falls = None
             if i.falls_through:
@@ -854,8 +1052,14 @@ class Emitter:
                 if nxt in insts:
                     prev_falls = nxt
                 else:
-                    # a tail call into the following function
-                    if self.leaves_safe() and not self.is_safe(nxt):
+                    if (nxt | th) not in self.an.funcs:
+                        # The analyzer already followed every decodable successor.
+                        out.append('  SO(); c->pc = 0x%xu; rt_undefined(c, c->pc, 0); return;' % (nxt | th))
+                    elif self.resumable:
+                        out.append('  SO(); c->pc = 0x%xu; return;' % (nxt | th))
+                    elif (nxt | th) in self.lazy_externals:
+                        out.append('  SO(); c->pc = 0x%xu; __attribute__((musttail)) return rt_dispatch(c, 0);' % (nxt | th))
+                    elif self.leaves_safe() and not self.is_safe(nxt):
                         out.append('  { SO(); %s %s(c, 0); %s return; }' % (self.KEEP, fname(nxt | th), self.BACK))
                     else:
                         out.append('  SO(); __attribute__((musttail)) return %s(c, 0);' % fname(nxt | th))
@@ -872,11 +1076,22 @@ class Emitter:
         an = self.an
         body = []
         body += self.override.get(i.addr, i.code)
-        if i.kind == OP:
+        if self.resumable and i.kind in (CALL, ICALL, JMP):
+            target = '0x%xu' % i.target if i.kind == CALL else 'tpc'
+            body.append('SO(); c->pc = %s; return;' % target)
+        elif self.resumable and i.kind == B and (i.target | th) in an.funcs and i.target != (key & ~1):
+            body.append('SO(); c->pc = 0x%xu; return;' % (i.target | th))
+        elif self.resumable and i.kind == B and i.target <= i.addr:
+            body.append('if (__builtin_expect(rt_preempt_flag || rt_checkpoint_requested, 0)) { SO(); c->pc = 0x%xu; return; } goto L_%x;' % (i.target | th, i.target))
+        elif self.resumable and i.kind == SVC:
+            body.append('SO(); c->pc = 0x%xu; rt_svc(c, 0x%x); return;' % ((i.addr + i.size) | th, i.imm))
+        elif i.kind == OP:
             pass
         elif i.kind == B:
             t = i.target
-            if (t | th) in an.funcs and t != (key & ~1) and self.leaves_safe() and not self.is_safe(t):
+            if (t | th) in self.lazy_externals and t != (key & ~1):
+                body.append('SO(); c->pc = 0x%xu; __attribute__((musttail)) return rt_dispatch(c, 0);' % (t | th))
+            elif (t | th) in an.funcs and t != (key & ~1) and self.leaves_safe() and not self.is_safe(t):
                 body.append('{ SO(); %s %s(c, 0); %s return; }' % (self.KEEP, fname(t | th), self.BACK))
             elif (t | th) in an.funcs and t != (key & ~1):
                 body.append('SO(); __attribute__((musttail)) return %s(c, 0);' % fname(t | th))
@@ -890,9 +1105,8 @@ class Emitter:
                 self.stats['loop_checks'] += 1
             else:
                 body.append('goto L_%x;' % t)
-        elif i.kind == CALL and i.target not in an.funcs:
-            # a call to something discovery rejected (outside the code, or code reached only from data that
-            # was decoded as instructions): go through the dispatcher, which reports it if it is ever reached
+        elif i.kind == CALL and (i.target not in an.funcs or i.target in self.lazy_externals):
+            # The dispatcher resolves calls across the host trial's DLL boundary and reports missed code.
             body.append('SO(); c->pc = 0x%xu; rt_dispatch(c, 0); SI(); if (__builtin_expect(c->pc != 0x%xu, 0)) return;' % (
                 i.target, i.link | th))
         elif i.kind == CALL and self.cur_abi and self.is_safe(i.target):
@@ -910,13 +1124,26 @@ class Emitter:
         elif i.kind == CALL:
             # A callee that reads flags on entry is split-off code, so it gets a full sync; so does one that returns flags.
             before = 'SO' if i.target in self.flag_reading_entries or i.target in self.flag_returning else 'SOC'
+            # An ARM linkage veneer can forward arguments in saved registers to a runtime-selected function.
+            if self.cur_abi and self.has_indirect_arm_target(i.target):
+                before = 'SO'
             after = 'SICF' if i.target in self.flag_returning else 'SIC'
             give, take = self.custom_sync(i.target)
             body.append('%s();%s %s(c, 0); %s();%s if (__builtin_expect(c->pc != 0x%xu, 0)) return;' % (
                 before, give, fname(i.target), after, take, i.link | th))
         elif i.kind == ICALL:
-            body.append('SOC(); c->pc = tpc; rt_dispatch(c, 0); SIC(); if (__builtin_expect(c->pc != 0x%xu, 0)) return;' % (
-                i.link | th))
+            # Inline call metadata can accompany arguments in saved registers.
+            before = 'SO' if i.has_inline_call_data or an.calls_with_register_snapshot(i) else 'SOC'
+            if self.cur_abi and self.safe_ranges:
+                # A safe callee can return through intermediate pieces outside the fast caller's table.
+                body.append('if (%s) { SO(); c->pc = tpc; rt_dispatch(c, 0); '
+                            'while (__builtin_expect(c->pc != 0x%xu, 0)) rt_dispatch(c, 0); SI(); } '
+                            'else { %s(); c->pc = tpc; rt_dispatch(c, 0); SIC(); '
+                            'if (__builtin_expect(c->pc != 0x%xu, 0)) return; }' % (
+                                self.in_safe_c('tpc'), i.link | th, before, i.link | th))
+            else:
+                body.append('%s(); c->pc = tpc; rt_dispatch(c, 0); SIC(); if (__builtin_expect(c->pc != 0x%xu, 0)) return;' % (
+                    before, i.link | th))
         elif i.kind == JMP:
             if i.jt:
                 cases = ' '.join('case 0x%xu: goto L_%x;' % (t, t & ~1) for t in sorted(set(i.jt)) if (t & 1) == th)
@@ -1049,6 +1276,11 @@ class Emitter:
             defined = {start: 0}
             work = [start]
             reads = wrote = saved = 0
+            tail_defs, call_defs = {}, {}
+
+            def tail(target, st):
+                tail_defs[target] = tail_defs.get(target, st) & st
+
             while work:
                 a = work.pop()
                 i = insts.get(a)
@@ -1057,19 +1289,34 @@ class Emitter:
                 st = defined[a]
                 rd, wr = rw(i)
                 if is_save(i):
+                    # A save does not define the register. A later read can still use its incoming value.
                     saved |= rd
-                    st |= rd
+                    if an.saves_exception_context(i):
+                        reads |= rd & ~st
                 else:
+                    if (i.has_inline_call_data or an.calls_with_register_snapshot(i)
+                            or (i.kind == CALL and self.has_indirect_arm_target(i.target))):
+                        rd |= reserved  # the runtime target can consume an incoming argument
                     reads |= rd & ~st
-                st |= wr
+                if i.kind == CALL and i.target in an.funcs:
+                    call_defs[i.target] = call_defs.get(i.target, st) & st
+                if i.cond == 14:
+                    st |= wr
                 wrote |= wr
                 succ = []
-                if i.kind == B and not ((i.target | th) in an.funcs and i.target != start):
-                    succ.append(i.target)
+                if i.kind == B:
+                    if (i.target | th) in an.funcs and i.target != start:
+                        tail(i.target | th, st)
+                    else:
+                        succ.append(i.target)
                 if i.kind == JMP and i.jt:
                     succ += [t & ~1 for t in i.jt if (t & 1) == th]
                 if i.falls_through:
-                    succ.append(a + i.size)
+                    nxt = a + i.size
+                    if nxt in insts:
+                        succ.append(nxt)
+                    else:
+                        tail(nxt | th, st)
                 for b in succ:
                     if b in insts:
                         old = defined.get(b)
@@ -1080,7 +1327,7 @@ class Emitter:
             if th:
                 reads &= low_thumb
                 wrote &= low_thumb
-            return reads, wrote, saved
+            return reads, wrote, saved, tail_defs, call_defs
 
         called = {}
         for k in keys:
@@ -1092,23 +1339,38 @@ class Emitter:
         eff_in = {k: v[0] & reserved for k, v in sums.items()}
         eff_out = {k: v[1] & ~v[2] & reserved for k, v in sums.items()}
         eff_wrote = {k: v[1] for k, v in sums.items()}
+        incoming_edges = defaultdict(list)
+        for caller, (_, _, _, tail_defs, call_defs) in sums.items():
+            for target, defined in call_defs.items():
+                incoming_edges[target].append((caller, defined))
+            for target in tails.get(caller, ()):
+                incoming_edges[target].append((caller, tail_defs.get(target, 0)))
+        work = [k for k, mask in eff_in.items() if mask]
+        while work:
+            target = work.pop()
+            for caller, defined in incoming_edges[target]:
+                add = eff_in[target] & ~(defined | eff_in[caller])
+                if add:
+                    eff_in[caller] |= add
+                    work.append(caller)
+
         changed = True
         while changed:
             changed = False
             for k, ts in tails.items():
                 if k not in sums:
                     continue
-                r, w, sv = sums[k]
+                sv = sums[k][2]
                 for t in ts:
                     if t not in sums:
                         continue
-                    ni = eff_in[k] | (eff_in[t] & ~w & ~sv)
                     no = eff_out[k] | (eff_out[t] & ~sv)
                     nw = eff_wrote[k] | eff_wrote[t]
-                    if ni != eff_in[k] or no != eff_out[k] or nw != eff_wrote[k]:
-                        eff_in[k], eff_out[k], eff_wrote[k] = ni, no, nw
+                    if no != eff_out[k] or nw != eff_wrote[k]:
+                        eff_out[k], eff_wrote[k] = no, nw
                         changed = True
-        cin = {k: eff_in[k] for k in called if eff_in[k]}
+        # Indirect and split entries also need their incoming reads when initializing locals.
+        cin = {k: mask for k, mask in eff_in.items() if mask}
         cout = {k: eff_out[k] for k in called if eff_out[k]}
         # results in scratch registers: the caller reads one right after the call, and the callee writes it
         for k in keys:
@@ -1144,36 +1406,41 @@ class Emitter:
         distance after the call or the entry, past the short window find_flag_returning looks at. RVCT's early-outs do this: cmp; bcs body;
         return, with the body testing the same flags several instructions past its push."""
         an = self.an
-        changed = True
-        while changed:
-            changed = False
-            for k in keys:
-                insts, _ = an.explore(k)
-                start = k & ~1
-                lo = flags.liveness(insts, k & 1, start, an.funcs, k in fr, fre)
-                for a, i in insts.items():
-                    if i.kind == CALL and lo[a] and i.target in an.funcs and i.target not in fr:
-                        fr.add(i.target)
-                        changed = True
-                first = insts.get(start)
-                if first is None or k in fre:
-                    continue
-                r, w = flags.rw(first)
-                if first.kind in (CALL, ICALL):
-                    live = set(flags.COND_READS[first.cond])
-                else:
-                    live = (lo[start] - (w if first.cond == 14 else set())) | r
-                if live:
-                    fre.add(k)
-                    changed = True
-            for f in list(fr):
-                for t in tails.get(f, ()):
-                    if t not in fr:
-                        fr.add(t)
-                        changed = True
+        tail_callers = defaultdict(set)
+        for caller, targets in tails.items():
+            for target in targets:
+                tail_callers[target].add(caller)
+        pending = set(keys)
+        # A return mark changes its own liveness; an entry mark changes its tail callers.
+        while pending:
+            k = pending.pop()
+            if k in fr:
+                for target in tails.get(k, ()):
+                    if target not in fr:
+                        fr.add(target)
+                        if target in an.funcs:
+                            pending.add(target)
+            insts, _ = an.explore(k)
+            start = k & ~1
+            lo = flags.liveness(insts, k & 1, start, an.funcs, k in fr, fre)
+            for a, i in insts.items():
+                if i.kind == CALL and lo[a] and i.target in an.funcs and i.target not in fr:
+                    fr.add(i.target)
+                    pending.add(i.target)
+            first = insts.get(start)
+            if first is None or k in fre:
+                continue
+            r, w = flags.rw(first)
+            if first.kind in (CALL, ICALL):
+                live = set(flags.COND_READS[first.cond])
+            else:
+                live = (lo[start] - (w if first.cond == 14 else set())) | r
+            if live:
+                fre.add(k)
+                pending.update(tail_callers.get(k, ()))
 
     def run(self, keys):
-        if self.flag_opt:
+        if self.flag_opt and not self.resumable:
             self.find_flag_returning(keys)
         os.makedirs(self.outdir, exist_ok=True)
         for f in os.listdir(self.outdir):
@@ -1219,12 +1486,17 @@ class Emitter:
                 f.write('  {0x%xu, %s, %d},\n' % (addr, fn, k))
                 cnt += 1
             f.write('};\nconst u32 guest_entry_count = %d;\n' % cnt)
+            f.write('const u32 guest_resumable = %d;\n' % self.resumable)
             cros = self.an.img.cros
             if cros:
+                f.write('\nconst u32 guest_has_static_module = 1;\n')
+            if cros and cros.mods:
                 # the slots the runtime's ldr:ro moves each CRO module's code to (tools/recomp/cro.py)
                 f.write('\nconst GuestCro guest_cros[] = {\n')
                 for m in cros.mods:
-                    f.write('  {"%s", 0x%xu, 0x%xu},\n' % (m.name, m.base, m.slot_size()))
+                    # Fixed-width octal escapes cannot absorb following characters in a C literal.
+                    name = ''.join(chr(b) if 32 <= b <= 126 and b not in b'"\\?' else f'\\{b:03o}' for b in m.name.encode('latin-1'))
+                    f.write('  {"%s", 0x%xu, 0x%xu},\n' % (name, m.base, m.slot_size()))
                 f.write('};\nconst u32 guest_cro_count = %d;\n' % len(cros.mods))
             # classes by name, for profiles that find addresses through RTTI (tools/recomp/rtti.py)
             cls = sorted(rtti.classes(self.an.img).items())
@@ -1247,13 +1519,16 @@ def main():
     ap.add_argument('--lazy', help='only emit the function at this address (and new functions it calls)')
     ap.add_argument('--lazy-out', help='C file for --lazy')
     ap.add_argument('--abi', action='store_true', help='Wii U mode: trust the calling convention, drop resume points')
+    ap.add_argument('--resumable', action='store_true', help='experimental: return to dispatcher at calls, services and loop backedges; not whole-game save states')
     ap.add_argument('--safe-range', action='append', default=[], metavar='LO-HI',
                     help='with --abi: generate the functions in this address range (hex) the safe way; may be given more than once')
     args = ap.parse_args()
+    if args.resumable and (args.abi or args.safe_range or args.lazy or args.lazy_out):
+        ap.error('--resumable requires a separate full build without --abi, --safe-range or --lazy')
     if args.lazy:
         return lazy(args)
     img = Image(args.gamedir)
-    an = Analyzer(img)
+    an = Analyzer(img, abi=args.abi, mixed_abi=args.abi and bool(args.safe_range))
     for path in args.extra:
         if os.path.exists(path):
             for line in open(path):
@@ -1263,6 +1538,7 @@ def main():
     keys = an.discover()
     em = Emitter(an, args.outdir)
     em.abi = args.abi
+    em.resumable = args.resumable
     em.safe_ranges = [tuple(int(x, 16) for x in r.split('-')) for r in args.safe_range]
     files = em.run(keys)
     with open(os.path.join(args.outdir, 'funcs.txt'), 'w') as f:
@@ -1308,6 +1584,7 @@ def lazy(args):
                 queue.append(i.target)
     em = Emitter(an, args.outdir)
     em.flag_opt = False
+    em.lazy_externals = known - {root}
     srcs = [em.emit_function(k) for k in new]
     with open(args.lazy_out, 'w') as f:
         f.write('#include "guest.h"\n\n')

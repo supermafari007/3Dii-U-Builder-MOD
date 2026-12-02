@@ -11,7 +11,7 @@ Item {
 
     Image {
         anchors.fill: parent
-        source: root.kind === "icon" ? (app.iconArtUrl || app.artUrl || app.icon)
+        source: root.kind === "icon" ? (app.iconFromRom ? app.icon : (app.iconArtUrl || app.artUrl || app.icon))
               : root.kind === "pad" && app.padArtUrl ? app.padArtUrl
               : app.artStyle === "console" ? app.templateUrl : (app.artUrl || app.icon)
         fillMode: root.kind === "icon" ? Image.PreserveAspectCrop
@@ -30,7 +30,7 @@ Item {
         transform: Scale { xScale: root.width / 1280; yScale: root.height / 720 }
         visible: root.kind !== "icon" && !(root.kind === "pad" && app.padArtUrl) && app.artStyle === "console"
         Rectangle {
-            x: 1280 * 0.072; y: 720 * 0.289; width: 1280 * 0.348; height: 720 * 0.505
+            x: 1280 * 0.0745; y: 720 * 0.2935; width: 1280 * 0.3425; height: 720 * 0.4955
             color: "#f2f4f7"; radius: 1280 * 0.006; clip: true
             Image { anchors.fill: parent; source: app.artUrl || app.icon; fillMode: app.artUrl ? Image.Stretch : Image.PreserveAspectFit; smooth: true; mipmap: true }
         }

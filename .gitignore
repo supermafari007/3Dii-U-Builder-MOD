@@ -4,12 +4,15 @@
 /*
 !/.gitignore
 !/.gitattributes
+!/.github/
 !/README.md
+!/README.es.md
 !/CHANGELOG.md
 !/ARCHITECTURE.md
 !/CONTRIBUTING.md
 !/LICENSE*
 !/THIRD_PARTY_LICENSES.md
+!/docs/
 !/builder/
 !/port/
 !/tools/
@@ -48,6 +51,7 @@ movable.sed
 /builder/build_app/
 /builder/qml_runtime/
 /builder/bin/*.exe
+/builder/bin/makerom
 
 # These hold this PC's console address and paths until they take them as arguments.
 /tools/console_*

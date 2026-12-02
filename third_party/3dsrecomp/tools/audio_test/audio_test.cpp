@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <numbers>
 #include <cstdio>
 #include <functional>
 #include <thread>
@@ -32,6 +33,10 @@ void rt_fatal(const char *fmt, ...) {
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     abort();
+}
+
+namespace mem {
+u8 *paddr_ptr(u32 address) { return const_cast<u8 *>(audio::hle::phys_range(address, 1)); }
 }
 
 using namespace audio::hle;
@@ -184,7 +189,7 @@ static void test_adpcm() {
     // in two pieces (state carried over) must equal decoding at once.
     {
         std::vector<s16> pcm(14 * 200);
-        for (size_t i = 0; i < pcm.size(); i++) pcm[i] = (s16)(12000 * std::sin(i * 2 * M_PI * 440 / 32728));
+        for (size_t i = 0; i < pcm.size(); i++) pcm[i] = (s16)(12000 * std::sin(i * 2 * std::numbers::pi * 440 / 32728));
         std::vector<u8> enc = encode_adpcm(pcm, kCoeffs);
         std::vector<Sample> dec(pcm.size());
         AdpcmState st;
@@ -343,7 +348,7 @@ static void test_interp() {
     // Polyphase (cubic) resampling of a smooth sine is closer to the ideal than linear.
     {
         const float rate = 0.6f;
-        const double w = 2 * M_PI * 1000.0 / 32728 / rate;  // 1 kHz output tone at a 0.6 rate
+        const double w = 2 * std::numbers::pi * 1000.0 / 32728 / rate;  // 1 kHz output tone at a 0.6 rate
         std::vector<Sample> in(1000);
         for (size_t i = 0; i < in.size(); i++) {
             s16 v = (s16)std::lround(16000 * std::sin(w * i));
@@ -425,7 +430,7 @@ struct App {
     bool submit() {
         cur ^= 1;
         R(cur).frame_counter = ++counter;
-        return audio::tick();
+        return audio::tick(true);
     }
     // region the DSP wrote its outputs to during the last frame
     SharedMemory &out() { return R(cur ^ 1); }
@@ -449,9 +454,50 @@ static void setup_master(SharedMemory &m) {
     m.dsp_config.dirty |= CFG_MASTER_VOLUME_DIRTY | CFG_OUTPUT_FORMAT_DIRTY;
 }
 
+// A late or duplicate submission must not consume settings or overwrite guest-owned buffers.
+static void test_submission_ownership() {
+    dsp_init();
+    App app;
+    setup_master(app.next());
+    CHECK(app.submit());
+    app.cur ^= 1;
+    auto &rd = R(app.cur);
+    auto &wr = app.out();
+    rd.frame_counter = ++app.counter;
+    rd.dsp_config.dirty = CFG_MASTER_VOLUME_DIRTY | CFG_AUX_BUS_ENABLE0_DIRTY;
+    rd.dsp_config.master_volume = 0.5f;
+    rd.dsp_config.aux_bus_enable[0] = 1;
+    rd.source_config[0].dirty = SRC_RATE_DIRTY;
+    rd.source_config[0].rate_multiplier = 0.75f;
+    memset(&wr.intermediate, 0x5a, sizeof(wr.intermediate));
+    memset(&wr.final_samples, 0x5a, sizeof(wr.final_samples));
+    SharedMemory before_read = rd, before_write = wr;
+    bool fresh = true;
+    CHECK(audio::tick(false, &fresh));
+    CHECK(!fresh);
+    CHECK(!memcmp(&rd, &before_read, sizeof(rd)));
+    CHECK(!memcmp(&wr, &before_write, sizeof(wr)));
+    CHECK(audio::tick(true, &fresh));
+    CHECK(fresh);
+    CHECK_EQ(rd.dsp_config.dirty, 0);
+    CHECK_EQ(rd.source_config[0].dirty, 0);
+    rd.dsp_config.dirty = CFG_MASTER_VOLUME_DIRTY;
+    rd.source_config[0].dirty = SRC_RATE_DIRTY;
+    before_read = rd; before_write = wr;
+    CHECK(audio::tick(true, &fresh));
+    CHECK(!fresh);
+    CHECK(!memcmp(&rd, &before_read, sizeof(rd)));
+    CHECK(!memcmp(&wr, &before_write, sizeof(wr)));
+    dsp_init();
+    R(0).frame_counter = app.counter;  // reuse the last counter across a component restart
+    CHECK(audio::tick(true, &fresh));
+    CHECK(fresh);
+    set_state(1);
+}
+
 static void test_pipes_and_state() {
     CHECK_EQ(audio::recv_data(0), 1);
-    CHECK(!audio::tick());
+    CHECK(!audio::tick(true));
     dsp_init();
     CHECK_EQ(audio::recv_data(0), 0);
     CHECK_EQ(audio::pipe_readable(2), 32);
@@ -468,18 +514,85 @@ static void test_pipes_and_state() {
     // Address conversion as done by dsp::DSP: VA = (addr << 1) + 0x1FF40000
     CHECK_EQ((0xBFFFu << 1) + 0x1FF40000u, mem::DSP_BASE + kRegion0 + offsetof(SharedMemory, frame_counter));
     CHECK_EQ((0x9E92u << 1) + 0x1FF40000u, mem::DSP_BASE + kRegion0 + offsetof(SharedMemory, source_config));
-    CHECK(audio::tick());
+    CHECK(audio::tick(true));
     set_state(1);  // shutdown
     CHECK_EQ(audio::recv_data(0), 1);
-    CHECK(!audio::tick());
+    CHECK(!audio::tick(true));
     CHECK_EQ(audio::pipe_readable(2), 0);
+}
+
+static void test_unpublished_playback() {
+    Mixer mixer;
+    DspConfig cfg{};
+    IntermediateMix read[2]{}, write[2]{};
+    std::array<QuadFrame, 3> input{};
+    cfg.aux_bus_enable[0] = 1;
+    cfg.aux_return_volume[0] = 1.0f;
+    cfg.output_format = 1;
+    cfg.delay[0].dirty = cfg.delay[0].enable = 1;
+    cfg.delay[0].frame_count = 1;
+    cfg.delay[0].a = 128;
+    cfg.dirty = CFG_AUX_BUS_ENABLE0_DIRTY | CFG_AUX_RETURN_VOLUME0_DIRTY |
+                CFG_OUTPUT_FORMAT_DIRTY | CFG_DELAY0_DIRTY;
+    read[0].pcm32[0][7] = 3000;
+    mixer.tick(cfg, read, write, input);
+    CHECK_EQ(mixer.output()[7][0], 0);
+    read[0].pcm32[0][7] = 9000;  // unfinished return must not enter the delay line
+    cfg.aux_return_volume[0] = 0;
+    cfg.dirty = CFG_AUX_RETURN_VOLUME0_DIRTY;
+    for (int i = 0; i < 2; ++i) {
+        mixer.tick(cfg, read, write, input, false);
+        CHECK_EQ(mixer.output()[7][0], 3000);
+        CHECK_EQ(cfg.dirty, CFG_AUX_RETURN_VOLUME0_DIRTY);
+    }
+    cfg.aux_return_volume[0] = 1;
+    mixer.tick(cfg, read, write, input);
+    CHECK_EQ(mixer.output()[7][0], 3000);
+    mixer.tick(cfg, read, write, input, false);
+    CHECK_EQ(mixer.output()[7][0], 9000);
+
+    // Skipping publication must advance a playing voice exactly as ordinary ticks do.
+    auto run = [](bool skip) {
+        dsp_init();
+        App app;
+        auto &m = app.next();
+        setup_master(m);
+        constexpr u32 pa = 0x20300000;
+        for (int i = 0; i < 2000; ++i) ((s16 *)phys(pa))[i] = (s16)(i + 1);
+        auto &c = m.source_config[0];
+        c.enable = 1;
+        c.rate_multiplier = 1;
+        c.interpolation_mode = (u8)Interp::None;
+        c.gain[0][0] = 1;
+        c.flags1 = 1 | ((u16)Format::PCM16 << 2);
+        c.paddr.set(pa);
+        c.length.set(2000);
+        c.dirty = SRC_ENABLE_DIRTY | SRC_RATE_DIRTY | SRC_INTERP_DIRTY |
+                  SRC_GAIN0_DIRTY | SRC_FORMAT_DIRTY | SRC_EMBEDDED_DIRTY;
+        CHECK(app.submit());
+        for (int i = 0; i < 2; ++i) {
+            if (skip) {
+                bool fresh = true;
+                CHECK(audio::tick(false, &fresh));
+                CHECK(!fresh);
+            } else CHECK(app.submit());
+        }
+        CHECK(app.submit());
+        return std::pair{app.out().source_status[0].buffer_position.get(),
+                         (s16)app.out().final_samples[100][0]};
+    };
+    const auto ordinary = run(false), unpublished = run(true);
+    CHECK(ordinary.first > 0 && ordinary.second > 0);
+    CHECK_EQ(unpublished.first, ordinary.first);
+    CHECK_EQ(unpublished.second, ordinary.second);
+    set_state(1);
 }
 
 static constexpr u32 kSinePA = 0x20100000;
 
 static std::vector<s16> make_sine(size_t n, double freq, double amp) {
     std::vector<s16> v(n);
-    for (size_t i = 0; i < n; i++) v[i] = (s16)std::lround(amp * std::sin(2 * M_PI * freq * i / kSampleRate));
+    for (size_t i = 0; i < n; i++) v[i] = (s16)std::lround(amp * std::sin(2 * std::numbers::pi * freq * i / kSampleRate));
     return v;
 }
 
@@ -566,6 +679,46 @@ static void test_embedded_sine() {
     }
     CHECK_EQ(mism, 0);
     printf("  embedded sine: %zu samples verified, source ended at frame %d\n", left.size(), end_frame);
+}
+
+// A buffer arriving immediately after a short frame belongs to an already
+// playing stream. Do not insert a second silent frame before consuming it.
+static void test_stream_resume_without_extra_blank() {
+    Source source;
+    SourceConfig cfg{};
+    const u32 first = 0x20200000, second = 0x20210000;
+    std::vector<s16> samples(2048, 1000);
+    memcpy(phys(first), samples.data(), 4096);
+    memcpy(phys(second), samples.data(), 4096);
+    cfg.enable = 1;
+    cfg.rate_multiplier = 44100.0f / 32728.0f;
+    cfg.interpolation_mode = (u8)Interp::Linear;
+    cfg.flags1 = 1 | ((u16)Format::PCM16 << 2);
+    cfg.buffers[0].paddr.set(first);
+    cfg.buffers[0].length.set(256);
+    cfg.buffers[0].buffer_id = 1;
+    cfg.buffers_dirty = 1;
+    cfg.dirty = SRC_RESET | SRC_ENABLE_DIRTY | SRC_RATE_DIRTY | SRC_INTERP_DIRTY |
+                SRC_FORMAT_DIRTY | SRC_MONO_STEREO_DIRTY | SRC_BUFFER_QUEUE_DIRTY;
+    source.tick(cfg, kCoeffs, true, true);
+    CHECK_EQ(source.output()[80][0], 0);  // retain the original first-start latency
+    source.tick(cfg, kCoeffs, true, true);
+    CHECK_EQ(source.output()[80][0], 1000);
+    source.tick(cfg, kCoeffs, true, true); // runs short part-way through this frame
+    CHECK_EQ(source.output()[159][0], 0);
+    cfg.buffers[0].paddr.set(second);
+    cfg.buffers[0].length.set(1280);
+    cfg.buffers[0].buffer_id = 2;
+    cfg.buffers_dirty = 1;
+    cfg.dirty = SRC_BUFFER_QUEUE_DIRTY;
+    source.tick(cfg, kCoeffs, true, true);
+    CHECK_EQ(source.output()[80][0], 1000); // ready buffer must play now, not next tick
+    source.reset();
+    cfg.dirty = SRC_ENABLE_DIRTY | SRC_FORMAT_DIRTY | SRC_MONO_STEREO_DIRTY |
+                SRC_BUFFER_QUEUE_DIRTY;
+    cfg.buffers_dirty = 1;
+    source.tick(cfg, kCoeffs, true, true);
+    CHECK_EQ(source.output()[80][0], 0); // reset restores first-start semantics
 }
 
 static void test_buffer_queue_and_gains() {
@@ -738,7 +891,7 @@ static void test_adpcm_source_and_rate() {
     // 22050 Hz ADPCM sine resampled to 32728 Hz with polyphase
     const double fs = 22050;
     std::vector<s16> pcm(14 * 300);
-    for (size_t i = 0; i < pcm.size(); i++) pcm[i] = (s16)(15000 * std::sin(2 * M_PI * 500 * i / fs));
+    for (size_t i = 0; i < pcm.size(); i++) pcm[i] = (s16)(15000 * std::sin(2 * std::numbers::pi * 500 * i / fs));
     auto enc = encode_adpcm(pcm, kCoeffs);
     const u32 pa = 0x20400000;
     memcpy(phys(pa), enc.data(), enc.size());
@@ -772,7 +925,7 @@ static void test_adpcm_source_and_rate() {
     double err = 0, sig = 0;
     for (size_t k = 200; k + 200 < std::min<size_t>(out.size(), (size_t)expect); k++) {
         double t = (k * (fs / kSampleRate) - 2) / fs;
-        double ideal = 15000 * std::sin(2 * M_PI * 500 * t);
+        double ideal = 15000 * std::sin(2 * std::numbers::pi * 500 * t);
         err += (out[k] - ideal) * (out[k] - ideal);
         sig += ideal * ideal;
 
@@ -935,7 +1088,7 @@ static void test_sleep_wakeup() {
     CHECK_EQ(audio::recv_data(0), 1);
     CHECK_EQ(audio::pipe_readable(2), 32);
     audio::pipe_read(2, 32);
-    CHECK(!audio::tick());
+    CHECK(!audio::tick(true));
     memset(g_mem + mem::DSP_BASE, 0xAA, kDspRamSize);  // firmware garbles DSP RAM while asleep
     set_state(2);  // wakeup restores it
     CHECK_EQ(audio::recv_data(0), 0);
@@ -1026,8 +1179,11 @@ int main(int argc, char **argv) {
         {"interp", test_interp},
         {"filters", test_filters},
         {"pipes_and_state", test_pipes_and_state},
+        {"submission_ownership", test_submission_ownership},
+        {"unpublished_playback", test_unpublished_playback},
         {"embedded_sine", test_embedded_sine},
         {"buffer_queue_and_gains", test_buffer_queue_and_gains},
+        {"stream_resume", test_stream_resume_without_extra_blank},
         {"looping_and_play_position", test_looping_and_play_position},
         {"adpcm_source_and_rate", test_adpcm_source_and_rate},
         {"adpcm_chained", test_adpcm_chained},

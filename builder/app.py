@@ -15,13 +15,25 @@ def find_root():
     """the build engine: this source tree, the standalone app's own engine/ folder (make_app.py), or else the 3DS-WiiU-Recomp folder it sits in"""
     if not FROZEN:
         return os.path.dirname(HERE)
-    d = os.path.dirname(os.path.abspath(sys.executable))
-    if os.path.isfile(os.path.join(d, 'engine', 'tools', 'win', 'build3ds.py')):
-        return os.path.join(d, 'engine')
+    executable_dir = os.path.dirname(os.path.abspath(sys.executable))
+    # First check bundled engine/ directly beside the executable or inside macOS .app Contents/Resources
+    direct = [os.path.join(executable_dir, 'engine')]
+    if sys.platform == 'darwin':
+        contents = os.path.dirname(executable_dir)
+        direct.insert(0, os.path.join(contents, 'Resources', 'engine'))
+    for eng in direct:
+        if os.path.isfile(os.path.join(eng, 'tools', 'win', 'build3ds.py')):
+            return eng
+    d = executable_dir
     for _ in range(8):
+        if os.path.isfile(os.path.join(d, 'engine', 'tools', 'win', 'build3ds.py')):
+            return os.path.join(d, 'engine')
         if os.path.isfile(os.path.join(d, 'tools', 'win', 'build3ds.py')):
             return d
-        d = os.path.dirname(d)
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
     return ''
 
 
@@ -57,7 +69,8 @@ def fresh_cache(engine, work):
                 if f.read() == stamp:
                     return
         import shutil
-        shutil.rmtree(os.path.join(work, 'build_win_builder'), ignore_errors=True)
+        build_dir = 'build_mac_builder' if sys.platform == 'darwin' else 'build_win_builder'
+        shutil.rmtree(os.path.join(work, build_dir), ignore_errors=True)
         os.makedirs(work, exist_ok=True)
         with open(mark, 'w') as f:
             f.write(stamp)
@@ -68,11 +81,16 @@ def fresh_cache(engine, work):
 def use_engine(root):
     """With its own engine the app brings its toolchain too, and builds in a folder beside the app when writable (else user's AppData)."""
     if root and os.path.basename(root) == 'engine':
-        app_parent = os.path.dirname(os.path.dirname(os.path.abspath(sys.executable))) if FROZEN else os.path.dirname(os.path.dirname(HERE))
-        local_datos = os.path.join(app_parent, 'Builder_Datos')
-        base = os.environ.get('LOCALAPPDATA') or os.path.join(os.path.expanduser('~'), '.local', 'share')
-        default_work = local_datos if os.path.isdir(local_datos) else os.path.join(base, '3Dii U Builder')
-        work = os.environ.setdefault('THREEDII_WORK', default_work)
+        if sys.platform == 'darwin':
+            base = os.path.join(os.path.expanduser('~'), 'Library', 'Application Support')
+            default_work = os.path.realpath(os.path.join(base, '3Dii U Builder'))
+        else:
+            app_parent = os.path.dirname(os.path.dirname(os.path.abspath(sys.executable))) if FROZEN else os.path.dirname(os.path.dirname(HERE))
+            local_datos = os.path.join(app_parent, 'Builder_Datos')
+            base = os.environ.get('LOCALAPPDATA') or os.path.join(os.path.expanduser('~'), '.local', 'share')
+            default_work = local_datos if os.path.isdir(local_datos) else os.path.realpath(os.path.join(base, '3Dii U Builder'))
+        work = os.path.realpath(os.environ.get('THREEDII_WORK') or default_work)
+        os.environ['THREEDII_WORK'] = work
         if 'THREEDII_ROOT' not in os.environ:  # once, in the window: the builds it starts inherit the cache as it left it
             fresh_cache(root, work)
         root = short_path(root, work)
@@ -96,7 +114,8 @@ def hand_over():
         args = sys.argv[1:]
         while args and args[0] in PYTHON_FLAGS:
             args = args[1:]
-        if updater.may_hand_over(args, os.environ) and not ctypes.windll.user32.GetAsyncKeyState(0x10) & 0x8000:
+        shift_held = (os.name == 'nt' and bool(ctypes.windll.user32.GetAsyncKeyState(0x10) & 0x8000))
+        if updater.may_hand_over(args, os.environ) and not shift_held:
             exe = updater.current(updater.own_tag())
             if exe and updater.hand_over(exe, sys.argv[1:]):
                 sys.exit(0)
@@ -149,14 +168,26 @@ def headless(work):
         sys.exit(1)
 
 
+def _bundle_paths():
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    if sys.platform == 'darwin' and os.path.basename(exe_dir) == 'MacOS':
+        contents = os.path.dirname(exe_dir)
+        app = os.path.dirname(contents)
+        meta = os.path.join(contents, 'Frameworks')
+        if not os.path.isfile(os.path.join(meta, 'files.txt')) and os.path.isfile(os.path.join(contents, 'Resources', 'files.txt')):
+            meta = os.path.join(contents, 'Resources')
+        return app, meta, os.path.join(contents, 'Resources', 'engine')
+    return exe_dir, os.path.join(exe_dir, '_internal'), os.path.join(exe_dir, 'engine')
+
+
 def unpacked_whole():
     """A zip unpacked only in part (Windows' Extract All stops at a path it finds too long, an antivirus takes a file) makes an app that fails
     in ways no tester can read. make_app.py writes down how many files the app has; fewer here means some never arrived."""
     if not FROZEN:
         return True
-    app = os.path.dirname(os.path.abspath(sys.executable))
+    app, meta, _ = _bundle_paths()
     try:
-        with open(os.path.join(app, '_internal', 'files.txt')) as f:
+        with open(os.path.join(meta, 'files.txt')) as f:
             want = int(f.read())
     except (OSError, ValueError):
         return False
@@ -166,11 +197,11 @@ def unpacked_whole():
 def one_version():
     """A new app unzipped over an older one, or its .exe copied into the old folder, runs the new build steps on the old engine, and fails in
     ways no tester can read (a tester's Bloo Kid 2, 2026-11-11). make_app.py gives the app and its engine the same stamp."""
-    app = os.path.dirname(os.path.abspath(sys.executable))
-    if not FROZEN or not os.path.isdir(os.path.join(app, 'engine')):
+    _, meta, eng = _bundle_paths()
+    if not FROZEN or not os.path.isdir(eng):
         return True
     try:
-        with open(os.path.join(app, '_internal', 'stamp.txt')) as f, open(os.path.join(app, 'engine', 'stamp.txt')) as g:
+        with open(os.path.join(meta, 'stamp.txt')) as f, open(os.path.join(eng, 'stamp.txt')) as g:
             return f.read() == g.read()
     except OSError:
         return False
@@ -193,8 +224,18 @@ def cannot_start(why=MISSING):
             why = DAMAGED
     except Exception:  # the damage may include updater.py itself
         pass
-    import ctypes
-    ctypes.windll.user32.MessageBoxW(None, why, '3Dii U Builder can\'t start', 0x10)
+    if os.name == 'nt':
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, why, '3Dii U Builder can\'t start', 0x10)
+    else:
+        print(f'3Dii U Builder can\'t start: {why}', file=sys.stderr, flush=True)
+        if sys.platform == 'darwin':
+            try:
+                import subprocess
+                safe = why.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
+                subprocess.run(['/usr/bin/osascript', '-e', f'display alert "3Dii-U Builder MOD" message "{safe}" as critical'], check=False)
+            except Exception:
+                pass
     sys.exit(1)
 
 
@@ -202,6 +243,8 @@ def main():
     while len(sys.argv) > 1 and sys.argv[1] in PYTHON_FLAGS:
         del sys.argv[1]
     if len(sys.argv) > 1 and sys.argv[1] == '--pipeline':
+        if sys.platform != 'win32':
+            os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         if sys.stdout:
             sys.stdout.reconfigure(line_buffering=True)
         sys.argv = [os.path.join(HERE, 'pipeline.py')] + sys.argv[2:]
@@ -211,6 +254,8 @@ def main():
             pipeline.main()
         headless(build)
     elif len(sys.argv) > 1 and sys.argv[1].endswith('.py'):
+        if sys.platform != 'win32':
+            os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         argv = sys.argv[1:]
         headless(lambda: run_script(argv))
     else:

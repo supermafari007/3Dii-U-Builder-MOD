@@ -578,19 +578,20 @@ def decode_media(i, w):
         p1 = '(s64)((s32)(s16)%s * (s32)(s16)%s)' % (R(i, rn_), m)
         p2 = '(s64)((s32)(s16)(%s >> 16) * (s32)(s16)(%s >> 16))' % (R(i, rn_), m)
         lo, hi = ra, rd_
-        i.code.append('{ s64 acc = (s64)(((u64)%s << 32) | %s); acc += %s %s %s; %s %s }' % (
+        # ARM accumulators wrap; signed host overflow would make these results undefined.
+        i.code.append('{ u64 acc = ((u64)%s << 32) | %s; acc += %s %s %s; %s %s }' % (
             R(i, hi), R(i, lo), p1, '-' if sub else '+', p2, W(i, lo, '(u32)acc'), W(i, hi, '(u32)((u64)acc >> 32)')))
         i.note = 'smlald'
         return
     if op1 == 0x75 and op2 in (0, 1, 6, 7):
-        rnd = '0x80000000ll' if op2 & 1 else '0'
-        prod = '(s64)(s32)%s * (s32)%s' % (R(i, rn_), R(i, rm_))
+        rnd = '0x80000000ull' if op2 & 1 else '0'
+        prod = '(u64)((s64)(s32)%s * (s32)%s)' % (R(i, rn_), R(i, rm_))
         if op2 >= 6:
-            e = '(u32)((((s64)%s << 32) - (%s) + %s) >> 32)' % (R(i, ra), prod, rnd)
+            e = '(u32)((((u64)%s << 32) - (%s) + %s) >> 32)' % (R(i, ra), prod, rnd)
         elif ra == 15:
             e = '(u32)(((%s) + %s) >> 32)' % (prod, rnd)
         else:
-            e = '(u32)((((s64)%s << 32) + (%s) + %s) >> 32)' % (R(i, ra), prod, rnd)
+            e = '(u32)((((u64)%s << 32) + (%s) + %s) >> 32)' % (R(i, ra), prod, rnd)
         i.code.append(W(i, rd_, e))
         i.note = 'smmul'
         return
@@ -678,8 +679,19 @@ def decode_vfp_dp(i, w):
     opc2 = Vn
     opc3 = (w >> 6) & 3
     if opc3 & 1 == 0:
-        i.kind = UDF
-        i.note = 'vmov imm (VFPv3)'
+        # Some emulator-targeted mods inject VFPv3 immediate moves. Lower the
+        # exact constant here even though retail ARM11 programs use VFPv2.
+        if w & 0xF0:
+            i.kind = UDF
+            i.note = 'reserved vfp immediate'
+            return
+        imm = (Vn << 4) | Vm
+        exponent = ((imm >> 4) & 3) + (-3 if imm & 64 else 1)
+        value = (1 + (imm & 15) / 16) * 2.0 ** exponent
+        if imm & 128:
+            value = -value
+        i.code.append(put(d, repr(value) + sfx))
+        i.note = 'vmov immediate' + tag
         return
     if opc2 == 0:
         if opc3 == 1:

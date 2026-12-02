@@ -3,12 +3,14 @@ With a SteamGridDB key (each user's own, from steamgriddb.com > Preferences > AP
 icon come from SteamGridDB, found by the game's name, or by its names in other regions where the site doesn't know this one: those names
 and the key are all it sends there. Without one, or where SteamGridDB has nothing, the cover comes from GameTDB (art.gametdb.com), by the
 four letters at the end of the game's product code (CTR-P-AMKE: AMKE), which are all it sends. GameTDB's list of 3DS games, fetched once for
-all, gives the year a game came out, for the Virtual Console's start-up screens, and its names in other regions. These are the only things
-the builder downloads."""
+all, gives the year a game came out, for the Virtual Console's start-up screens, and its names in other regions. For those screens the
+game's title screen comes from libretro's thumbnails (thumbnails.libretro.com): their list of 3DS title screens, fetched once, and the one
+picture found by the game's names, which are all it asks for. These are the only things the builder downloads."""
 import http.client
 import io
 import json
 import os
+import re
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -88,9 +90,31 @@ def cover(product, folder):
 
 
 TDB = 'https://www.gametdb.com/3dstdb.zip'
-# where a game was sold, by the product code's last letter, as the Virtual Console's screens name it ("Lanzado en Europa: 2007")
-PLACES = {'E': 'América', 'P': 'Europa', 'J': 'Japón', 'K': 'Corea', 'U': 'Australia', 'D': 'Alemania', 'F': 'Francia', 'I': 'Italia', 'S': 'España',
-          'W': 'Taiwán', 'C': 'China'}
+# where a game was sold, by the product code's last letter, as the Virtual Console's screens name it ("Released in Europe: 2007")
+PLACES = {'E': 'North America', 'P': 'Europe', 'J': 'Japan', 'K': 'Korea', 'U': 'Australia', 'D': 'Germany', 'F': 'France', 'I': 'Italy', 'S': 'Spain',
+          'W': 'Taiwan', 'C': 'China'}
+
+PLACES_I18N = {
+    'es': {'E': 'América', 'P': 'Europa', 'J': 'Japón', 'K': 'Corea', 'U': 'Australia', 'D': 'Alemania', 'F': 'Francia', 'I': 'Italia', 'S': 'España', 'W': 'Taiwán', 'C': 'China'},
+    'en': PLACES,
+    'pt': {'E': 'América', 'P': 'Europa', 'J': 'Japão', 'K': 'Coreia', 'U': 'Austrália', 'D': 'Alemanha', 'F': 'França', 'I': 'Itália', 'S': 'Espanha', 'W': 'Taiwan', 'C': 'China'},
+    'fr': {'E': 'Amérique', 'P': 'Europe', 'J': 'Japon', 'K': 'Corée', 'U': 'Australie', 'D': 'Allemagne', 'F': 'France', 'I': 'Italie', 'S': 'Espagne', 'W': 'Taïwan', 'C': 'Chine'},
+    'de': {'E': 'Nordamerika', 'P': 'Europa', 'J': 'Japan', 'K': 'Korea', 'U': 'Australien', 'D': 'Deutschland', 'F': 'Frankreich', 'I': 'Italien', 'S': 'Spanien', 'W': 'Taiwan', 'C': 'China'},
+    'it': {'E': 'America', 'P': 'Europa', 'J': 'Giappone', 'K': 'Corea', 'U': 'Australia', 'D': 'Germania', 'F': 'Francia', 'I': 'Italia', 'S': 'Spagna', 'W': 'Taiwan', 'C': 'Cina'},
+    'nl': {'E': 'Noord-Amerika', 'P': 'Europa', 'J': 'Japan', 'K': 'Korea', 'U': 'Australië', 'D': 'Duitsland', 'F': 'Frankrijk', 'I': 'Italië', 'S': 'Spanje', 'W': 'Taiwan', 'C': 'China'},
+    'ja': {'E': '北米', 'P': '欧州', 'J': '日本', 'K': '韓国', 'U': '豪州', 'D': 'ドイツ', 'F': 'フランス', 'I': 'イタリア', 'S': 'スペイン', 'W': '台湾', 'C': '中国'},
+}
+
+RELEASE_FMT_I18N = {
+    'es': ('Lanzado en {place}: {year}', 'Lanzamiento: {year}'),
+    'en': ('Released in {place}: {year}', 'Released: {year}'),
+    'pt': ('Lançado em {place}: {year}', 'Lançamento: {year}'),
+    'fr': ('Sorti en {place} : {year}', 'Sortie : {year}'),
+    'de': ('Erschienen in {place}: {year}', 'Erschienen: {year}'),
+    'it': ('Pubblicato in {place}: {year}', 'Uscita: {year}'),
+    'nl': ('Uitgebracht in {place}: {year}', 'Uitgebracht: {year}'),
+    'ja': ('{place}発売: {year}年', '発売: {year}年'),
+}
 
 
 def tdb_entries(code, folder, url=TDB):
@@ -124,18 +148,19 @@ def tdb_entries(code, folder, url=TDB):
         return
 
 
-def released(product, folder, url=TDB):
-    """'Released in North America: 2011' for the game of this product code, from GameTDB's list of 3DS games, or '' if the list has no year
-    for it or can't be had"""
+def released(product, folder, url=TDB, lang='es'):
+    """Localized Virtual Console release line matching the ROM's region and the active UI language."""
     code = game_code(product)
     if not code:
         return ''
+    places = PLACES_I18N.get(lang, PLACES_I18N['en'])
+    fmt_place, fmt_plain = RELEASE_FMT_I18N.get(lang, RELEASE_FMT_I18N['en'])
     for gid, e in tdb_entries(code, folder, url):
         if gid.startswith(code):
             year = (e.find('date').get('year') if e.find('date') is not None else '') or ''
             if not year.isdigit():
                 return ''
-            return f'Lanzado en {PLACES[code[3]]}: {year}' if code[3] in PLACES else f'Lanzamiento: {year}'
+            return fmt_place.format(place=places[code[3]], year=year) if code[3] in places else fmt_plain.format(year=year)
     return ''
 
 
@@ -147,6 +172,71 @@ def other_names(product, folder, url=TDB):
         return []
     found = [(gid, (e.findtext("locale[@lang='EN']/title") or '').strip()) for gid, e in tdb_entries(code, folder, url) if gid[:4] != code]
     return list(dict.fromkeys(name for _, name in sorted(found, key=lambda f: f[0][3:4] != 'E') if name))
+
+
+TITLES = 'https://thumbnails.libretro.com/Nintendo%20-%20Nintendo%203DS/Named_Titles/'
+# where a game was sold, by the product code's last letter, in the words libretro's names use ("Mario Kart 7 (USA)")
+SOLD_IN = {'E': ('USA',), 'P': ('Europe',), 'J': ('Japan',), 'K': ('Korea',), 'W': ('Taiwan', 'China'), 'U': ('Australia',), 'D': ('Germany',),
+           'F': ('France',), 'I': ('Italy',), 'S': ('Spain',)}
+
+
+def article_first(name):
+    """a name in libretro's (No-Intro's) order as the game itself says it: "Legend of Zelda, The - Ocarina of Time 3D" is "The Legend of
+    Zelda - Ocarina of Time 3D" """
+    parts = name.split(' - ')
+    for i, part in enumerate(parts):
+        for article in ('The', 'A', 'An'):
+            if part.endswith(', ' + article):
+                parts[i] = article + ' ' + part[:-len(article) - 2]
+    return ' - '.join(parts)
+
+
+def title_names(folder, url=TITLES):
+    """libretro's pictures of 3DS title screens, by file name: their list, fetched into folder the first time; [] if it can't be had"""
+    path = os.path.join(folder, 'libretro_3ds_titles.txt')
+    if not os.path.isfile(path):
+        try:
+            page = fetch(url).decode('utf-8', 'replace')
+        except (OSError, http.client.HTTPException):  # no connection: nothing this time
+            return []
+        names = sorted({urllib.parse.unquote(h) for h in re.findall(r'href="([^"?/][^"]*\.png)"', page)})
+        if not names:  # not the list: the next build asks again
+            return []
+        os.makedirs(folder, exist_ok=True)
+        with open(path + '.part', 'w', encoding='utf-8') as f:
+            f.write('\n'.join(names))
+        os.replace(path + '.part', path)
+    with open(path, encoding='utf-8') as f:
+        return f.read().split('\n')
+
+
+def title_screen(product, names, folder, url=TITLES):
+    """The path of a picture of the game's title screen, as the Virtual Console's start-up screens show a game's: libretro's, found by the
+    game's names (its own, and other regions' from GameTDB), where it was sold first, and downloaded into folder once. libretro's pictures
+    hold both screens, the top one above, or the top one alone. None where libretro has none, or there's no connection."""
+    code = game_code(product)
+    if not code:
+        return None
+    stem = os.path.join(folder, 'title_' + code)
+    if kept(stem):
+        return kept(stem)
+    wanted = {plain(n) for n in names if n}
+    places = SOLD_IN.get(code[3], ()) + ('USA', 'Europe', 'Japan')
+    best = None
+    for name in title_names(folder, url):
+        base, _, tags = name[:-4].partition(' (')  # "Luigi's Mansion - Dark Moon (USA) (En,Fr,Es)": the name, then where and what
+        if not base or plain(article_first(base)) not in wanted:
+            continue
+        where = tags.split(')', 1)[0].split(', ')
+        rank = (next((i for i, place in enumerate(places) if place in where), len(places)), '(Rev ' in name, len(name))
+        if best is None or rank < best[0]:
+            best = (rank, name)
+    if not best:
+        return None
+    try:
+        return keep(fetch(url + urllib.parse.quote(best[1])), stem)
+    except (OSError, http.client.HTTPException):
+        return None
 
 
 def plain(name):
@@ -174,6 +264,57 @@ def first(items, sizes):
     return None
 
 
+def sgdb_game(name, key, base=SGDB, also=None):
+    """SteamGridDB's game of that name, or of one of its names elsewhere (also: a function giving them, asked only when the site has nothing by
+    this one), or else the first whose name holds one of them or is held by one (a subtitle more or less): the site's other answers are other
+    games. None where it has none."""
+    answers = []  # (a name of the game, the site's games for it)
+
+    def ask(n):
+        """the site's games for this name, kept in answers: whether one has exactly that name"""
+        wanted = plain(n)
+        games = [(plain(g.get('name', '')), g) for g in asked('/search/autocomplete/' + urllib.parse.quote(n, safe=''), key, base)]
+        answers.append((wanted, games))
+        return any(found == wanted for found, _ in games)
+
+    if not ask(name) and also:
+        for other in also():
+            if plain(other) not in (wanted for wanted, _ in answers) and ask(other):
+                break
+    return next((g for wanted, games in answers for found, g in games if found == wanted),
+                next((g for wanted, games in answers for found, g in games if found and (found in wanted or wanted in found)), None))
+
+
+def banner_choices(name, key, folder, title_id, product='', base=SGDB, also=None, most=6):
+    """Start-up art to choose from, as paths downloaded into folder: SteamGridDB's wide banners for the game (with the player's key, the
+    site's best first, most of them), GameTDB's cover, and libretro's picture of its title screen. Whatever can't be had is left out; BadKey if
+    the key is wrong."""
+    found = []
+    if key:
+        try:
+            game = sgdb_game(name, key, base, also)
+            if game:
+                filters = 'types=static&nsfw=false&humor=false&mimes=image/png,image/jpeg'
+                grids = [i for i in asked(f'/grids/game/{game["id"]}?dimensions=920x430,460x215&{filters}', key, base) if i.get('url')]
+                for item in grids[:most]:
+                    stem = os.path.join(folder, f'sgdb_{title_id}_choice_{item.get("id", len(found))}')
+                    path = kept(stem) or keep(fetch(item['url']), stem)
+                    if path:
+                        found.append(path)
+        except BadKey:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+            pass
+    for get in (lambda: cover(product, folder), lambda: title_screen(product, [name] + list(also() if also else []), folder)):
+        try:
+            path = get()
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+            path = None
+        if path and path not in found:
+            found.append(path)
+    return found
+
+
 def steamgriddb(name, key, folder, title_id, base=SGDB, also=None):
     """This game's banner and icon from SteamGridDB, as {'banner': path or None, 'icon': path or None}, downloaded into folder if they
     aren't there yet. The game is the one of that name, or of one of its names elsewhere (also: a function giving them, asked only when the
@@ -184,21 +325,7 @@ def steamgriddb(name, key, folder, title_id, base=SGDB, also=None):
     if all(have.values()):
         return have
     try:
-        answers = []  # (a name of the game, the site's games for it)
-
-        def ask(n):
-            """the site's games for this name, kept in answers: whether one has exactly that name"""
-            wanted = plain(n)
-            games = [(plain(g.get('name', '')), g) for g in asked('/search/autocomplete/' + urllib.parse.quote(n, safe=''), key, base)]
-            answers.append((wanted, games))
-            return any(found == wanted for found, _ in games)
-
-        if not ask(name) and also:
-            for other in also():
-                if plain(other) not in (wanted for wanted, _ in answers) and ask(other):
-                    break
-        game = next((g for wanted, games in answers for found, g in games if found == wanted),
-                    next((g for wanted, games in answers for found, g in games if found and (found in wanted or wanted in found)), None))
+        game = sgdb_game(name, key, base, also)
         if not game:
             return have
         filters = 'types=static&nsfw=false&humor=false&mimes=image/png,image/jpeg'
@@ -219,4 +346,4 @@ def steamgriddb(name, key, folder, title_id, base=SGDB, also=None):
 
 def is_case_scan(path, folder):
     """whether path is a GameTDB cover that cover() fetched into folder, not a picture the user picked or SteamGridDB's"""
-    return bool(path and folder) and os.path.dirname(os.path.abspath(path)) == os.path.abspath(folder) and not os.path.basename(path).startswith('sgdb_')
+    return os.path.dirname(os.path.abspath(path)) == os.path.abspath(folder) and not os.path.basename(path).startswith('sgdb_')

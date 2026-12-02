@@ -7,6 +7,9 @@ namespace kernel {
 
 namespace {
 struct DspState {
+#ifdef RECOMP_RESUMABLE
+    void state_fields(checkpoint::Archive &a) { a.fields(semaphore, pipe_irq, other_irq, game_waits, held, owed); }
+#endif
     std::shared_ptr<Event> semaphore = make_event(ONESHOT, "DSP semaphore");
     std::shared_ptr<Event> pipe_irq[4];   // per pipe channel (interrupt type 2)
     std::shared_ptr<Event> other_irq[2];  // interrupt types 0/1
@@ -31,44 +34,32 @@ static void dsp_interrupt() {  // (kernel lock held) the frame is there for the 
 }
 
 void dsp_tick() {
+    checkpoint::Scope state_lock(checkpoint::gate());
     // The sound doesn't wait for the kernel lock (lock_soon): a call of the game's can hold it for longer than there is sound queued, and one did
     // in Kid Icarus's loading screens (2026-11-11). A frame made without the lock is one the game hasn't come for, and an interrupt that
     // couldn't go to the game goes with the next frame that has the lock.
-    bool seen = false, waiting = false;
+    bool seen = false;
     Lock lk(kmutex, std::defer_lock);
     if (lock_soon(lk)) {
-        if (dsp.owed) {
-            dsp_interrupt();
-            dsp.owed = false;
-        } else {
-            // A frame the game hasn't come for (it isn't waiting on the pipe's event yet) is played all the same, but kept from the game: see
-            // generate_frame. Waiting for the game instead stopped the sound whenever its sound thread was late, by a file read or a busy frame:
-            // gaps of 5 ms about once a second in NSMB2 (2026-11-10). The limit is for a game that polls for a later frame instead of waiting.
-            auto &ev = dsp.pipe_irq[2];
-            waiting = ev && !ev->waiters.empty();
-            if (waiting) {
-                dsp.game_waits = true;
-                dsp.held = 0;
-                seen = true;
-            } else if (ev && !dsp.game_waits && ++dsp.held >= 20) {
-                seen = true;
-            } else if (!ev) {
-                seen = true;
-            }
-        }
+        if (dsp.owed) dsp_interrupt();
+        dsp.owed = false;
+        // A frame the game hasn't come for (it isn't waiting on the pipe's event yet) is played all the same, but kept from the game: see
+        // generate_frame. Waiting for the game instead stopped the sound whenever its sound thread was late, by a file read or a busy frame:
+        // gaps of 5 ms about once a second in NSMB2 (2026-11-10). The limit is for a game that polls for a later frame instead of waiting.
+        auto &ev = dsp.pipe_irq[2];
+        seen = !(ev && ev->waiters.empty() && dsp.game_waits && ++dsp.held < 100);
+        if (seen) dsp.held = 0;
+        if (ev && !ev->waiters.empty()) dsp.game_waits = true;
         lk.unlock();
     }
     bool fresh = true;
-    // Never force-wake nn::snd for an unchanged frame_counter: during >100 ms stalls (level loads, shader compiles,
-    // menu transitions) a duplicate wake causes nn::snd to re-queue active wave buffers into a cyclic voice list
-    // and spin forever on the high-priority audio thread. Startup (both frame_counters == 0) is still treated as fresh.
-    if (!audio::tick(seen, &fresh, false)) return;
-    if (!fresh) return;
+    if (!audio::tick(seen, &fresh) || !fresh) return;  // fresh: taken (seen), and on a submission of the game's since the last interrupt
     if (lock_soon(lk)) dsp_interrupt();
     else dsp.owed = true;
 }
 
 struct Dsp : Service {
+    SERVICE_CHECKPOINT(Dsp)
     using Service::Service;
     void handle(IPC &ipc) override {
         switch (ipc.cmd()) {
@@ -133,14 +124,7 @@ struct Dsp : Service {
             u32 irq = ipc[1], ch = ipc[2];
             auto ev = get<Event>(ipc[4]);
             VLOG("[dsp] RegisterInterruptEvents irq=%u ch=%u ev=%p\n", irq, ch, (void *)ev.get());
-            if (irq == 2 && ch < 4) {
-                dsp.pipe_irq[ch] = ev;
-                if (ch == 2) {
-                    dsp.game_waits = false;
-                    dsp.held = 0;
-                    dsp.owed = false;
-                }
-            }
+            if (irq == 2 && ch < 4) dsp.pipe_irq[ch] = ev;
             else if (irq < 2) dsp.other_irq[irq] = ev;
             ipc.ok();
             break;
@@ -160,5 +144,10 @@ struct Dsp : Service {
 };
 
 void register_dsp() { register_service(std::make_shared<Dsp>("dsp::DSP")); }
+
+
+#ifdef RECOMP_RESUMABLE
+void checkpoint_dsp(checkpoint::Image &im) { im.take(dsp); }
+#endif
 
 }  // namespace kernel

@@ -588,7 +588,6 @@ void *gx2_fog_lut();
 void gx2_flush_cpu_batch();
 bool gx2_memory_fill(u32 start, u32 end, u32 value, u32 control);  // true: done, guest memory needn't be filled too
 extern bool gx2_skip_pass;  // what's being drawn now is a right eye nothing will show
-extern bool gx2_skip_copies;  // and its texture copies only feed that same right eye
 bool gx2_texture_copy(u32 in_paddr, u32 out_paddr, u32 size, u32 in_width_gap, u32 out_width_gap);  // true: done on the GPU, guest memory left as it was
 void gx2_copied_to_memory(u32 paddr, u32 size);  // a texture copy or display transfer wrote guest memory (an LCD buffer the game fills itself)
 extern u64 g_cpu_route[4];  // draws shaded on the CPU: through a geometry shader (draws, vertices), continuing a primitive (draws, vertices)
@@ -675,6 +674,15 @@ struct VtxCpuStats {
     u64 geometry_prims;
 };
 extern VtxCpuStats vtx_cpu;
+enum GpuFallbackWhy { GPUF_MISSING_VS, GPUF_FORCED, GPUF_MISSING_GS, GPUF_LIMIT, GPUF_COUNT };
+extern GpuFallbackWhy gpu_fallback_why;
+extern u64 gpu_fallback_key;
+void vtx_report_hotspots();
+extern u64 gpu_fallback_draws[GPUF_COUNT];
+extern std::atomic<bool> g_cpu_vs_simd;
+extern std::atomic<bool> g_pool_idle_spin;
+extern std::atomic<bool> g_cpu_timing;  // opt-in timing counters; no alarm sampler or shader tracing
+inline bool cpu_timing_enabled() { return kMeasure || g_cpu_timing.load(std::memory_order_relaxed); }
 extern bool g_gs_shared;  // a draw's geometry shader runs go to two threads where they can (vertex.cpp: gs_run_shared); a switch for a console
 // texture decoding (texture.cpp), for RECOMP_STATS (the Metal backend logs and resets them)
 extern double g_tex_decode_ms;

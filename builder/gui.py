@@ -3,8 +3,10 @@
 Questions come up inside the window one at a time: a choice that asks several things is a generator that yields each question and is sent the
 answer (App.run_flow), and messages wait their turn in the same queue."""
 import base64
+import datetime
 import json
 import os
+import platform
 import queue
 import shutil
 import subprocess
@@ -13,8 +15,8 @@ import tempfile
 import threading
 
 import shiboken6
-from PySide6.QtCore import QBuffer, QIODevice, QObject, Property, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QColor, QFontDatabase, QGuiApplication, QIcon, QImage, QPixmap
+from PySide6.QtCore import QBuffer, QFileSystemWatcher, QIODevice, QObject, Property, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QIcon, QImage, QPixmap
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
 from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog
@@ -23,13 +25,15 @@ import covers
 import credits
 import decrypt
 import dumps
+import i18n
 import mods
 import pipeline
 import saves
+import transfer_tools
 import updater
 import user_files
 
-APP, VERSION = credits.APP, credits.VERSION
+APP, VERSION = '3Dii-U Builder MOD', '2.1.0 MOD'
 SETTINGS_DIR = '3Dii U Builder'
 _HERE_RAW = os.path.dirname(os.path.abspath(__file__))
 HERE = os.path.dirname(_HERE_RAW) if _HERE_RAW.lower().endswith('.zip') else _HERE_RAW
@@ -74,6 +78,32 @@ HELP = {
 def settings_file():
     base = os.environ.get('APPDATA') if WIN else os.path.join(os.path.expanduser('~'), '.config')
     return os.path.join(base or HERE, SETTINGS_DIR, 'settings.json')
+
+
+def error_log_path():
+    """Root folder log.txt (beside 3Dii U Builder.exe), created only on build failure and deleted after a successful build."""
+    root = os.path.dirname(os.path.abspath(sys.executable)) if FROZEN else os.path.dirname(HERE)
+    return os.path.join(root, 'log.txt')
+
+
+_DEFAULT_BUILDS_NAMES = {
+    'es': 'Compilados',
+    'en': 'Builds',
+    'pt': 'Compilados',
+    'fr': 'Compilations',
+    'de': 'Erstellt',
+    'it': 'Compilati',
+    'nl': 'Gebouwd',
+    'ja': 'ビルド済み',
+}
+
+
+def default_builds_dir():
+    """Default compiled WUP output folder in the app installation root, localized to the OS system language."""
+    root = os.path.dirname(os.path.abspath(sys.executable)) if FROZEN else os.path.dirname(HERE)
+    sys_lang = i18n.detect_windows_language()
+    folder_name = _DEFAULT_BUILDS_NAMES.get(sys_lang, 'Builds')
+    return os.path.join(root, folder_name)
 
 
 def covers_folder():
@@ -199,18 +229,208 @@ def png_url(img):
     return 'data:image/png;base64,' + base64.b64encode(bytes(buf.data())).decode()
 
 
+def upscale_3ds_icon(rows, target_size=256):
+    """Upscale a 48x48 3DS SMDH icon to Wii U HD quality (128x128 / 256x256):
+    1) Edge-directed 2x pass (soft EPX/Scale2x) smooths diagonal stair-stepping on cartoon outlines.
+    2) Smooth bicubic resampling to 128x128 (native Wii U iconTex size).
+    3) Edge-clamped unsharp mask restores crisp micro-contrast without ringing halos.
+    4) Optional smooth scale to target_size for HiDPI UI preview."""
+    h = len(rows)
+    w = len(rows[0]) if h else 0
+    if not w or not h:
+        return QImage()
+
+    def _dist(a, b):
+        return abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
+
+    def _blend(a, b, p):
+        # 70% edge-pair average + 30% center pixel for smooth, halo-free diagonals
+        return (
+            (a[0] + b[0]) * 7 // 20 + p[0] * 3 // 10,
+            (a[1] + b[1]) * 7 // 20 + p[1] * 3 // 10,
+            (a[2] + b[2]) * 7 // 20 + p[2] * 3 // 10,
+        )
+
+    # Pass 1: Edge-directed 2x (48x48 -> 96x96)
+    buf96 = bytearray(w * 2 * h * 2 * 3)
+    stride96 = w * 2 * 3
+    for y in range(h):
+        row = rows[y]
+        row_u = rows[y - 1] if y > 0 else row
+        row_d = rows[y + 1] if y + 1 < h else row
+        y2 = y * 2
+        off0 = y2 * stride96
+        off1 = (y2 + 1) * stride96
+        for x in range(w):
+            p = row[x]
+            u = row_u[x]
+            d = row_d[x]
+            l = row[x - 1] if x > 0 else p
+            r = row[x + 1] if x + 1 < w else p
+            if _dist(u, d) > 36 and _dist(l, r) > 36:
+                tl = _blend(u, l, p) if _dist(u, l) < 62 else p
+                tr = _blend(u, r, p) if _dist(u, r) < 62 else p
+                bl = _blend(d, l, p) if _dist(d, l) < 62 else p
+                br = _blend(d, r, p) if _dist(d, r) < 62 else p
+            else:
+                tl = tr = bl = br = p
+            x6 = x * 6
+            buf96[off0 + x6:off0 + x6 + 6] = bytes((tl[0], tl[1], tl[2], tr[0], tr[1], tr[2]))
+            buf96[off1 + x6:off1 + x6 + 6] = bytes((bl[0], bl[1], bl[2], br[0], br[1], br[2]))
+
+    img96 = QImage(bytes(buf96), w * 2, h * 2, stride96, QImage.Format_RGB888).copy()
+    img128 = img96.scaled(128, 128, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).convertToFormat(QImage.Format_RGB888)
+
+    # Pass 2: Clamped unsharp mask at 128x128 for crisp Wii U icon clarity
+    s = 128
+    bpl = img128.bytesPerLine()
+    raw = bytes(img128.constBits())
+    grid = [[(raw[y * bpl + x * 3], raw[y * bpl + x * 3 + 1], raw[y * bpl + x * 3 + 2]) for x in range(s)] for y in range(s)]
+    out = bytearray(s * s * 3)
+    for y in range(s):
+        ym = y - 1 if y > 0 else 0
+        yp = y + 1 if y + 1 < s else s - 1
+        ry, rym, ryp = grid[y], grid[ym], grid[yp]
+        base = y * s * 3
+        for x in range(s):
+            xm = x - 1 if x > 0 else 0
+            xp = x + 1 if x + 1 < s else s - 1
+            c = ry[x]
+            u, d, l, r = rym[x], ryp[x], ry[xm], ry[xp]
+            idx = base + x * 3
+            for ch in range(3):
+                blur = (c[ch] * 4 + u[ch] + d[ch] + l[ch] + r[ch]) >> 3
+                val = c[ch] + ((c[ch] - blur) * 11 // 10)
+                lo = min(c[ch], u[ch], d[ch], l[ch], r[ch])
+                hi = max(c[ch], u[ch], d[ch], l[ch], r[ch])
+                if val < lo:
+                    val = lo
+                elif val > hi:
+                    val = hi
+                out[idx + ch] = 0 if val < 0 else (255 if val > 255 else val)
+
+    sharp128 = QImage(bytes(out), s, s, s * 3, QImage.Format_RGB888).copy()
+    if target_size and target_size != 128:
+        return sharp128.scaled(target_size, target_size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    return sharp128
+
+
 def icon_url(rows):
-    """a game's 48x48 icon (rows of RGB) as a picture the window can show"""
-    img = QImage(48, 48, QImage.Format_RGB32)
-    for y, row in enumerate(rows):
-        for x, (r, g, b) in enumerate(row):
-            img.setPixel(x, y, QColor(r, g, b).rgb())
-    return png_url(img)
+    """a game's 48x48 icon (rows of RGB) upscaled to crisp HD quality for the UI"""
+    return png_url(upscale_3ds_icon(rows, 256))
+
+
+def save_hq_rom_icon(dump):
+    """Save a crisp 128x128 HQ-upscaled PNG of the ROM's original 48x48 SMDH icon for Wii U packaging."""
+    if not dump or not getattr(dump, 'icon', None):
+        return None
+    try:
+        folder = covers_folder()
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f'rom_hq_{dump.title_id:016x}.png')
+        upscale_3ds_icon(dump.icon, 128).save(path, 'PNG')
+        return path
+    except OSError:
+        return None
+
+
+def strip_3ds_box_banner(path):
+    """Detect and cleanly crop the white right-side 'Nintendo 3DS' case spine from 3DS box-art covers,
+    framing only the game illustration. Non-box images (without the white right spine) are returned unchanged."""
+    if not path or not os.path.isfile(path):
+        return path
+    base = os.path.basename(path)
+    if base.startswith(('clean_art_', 'rom_hq_')):
+        return path
+    img = QImage(path)
+    if img.isNull():
+        return path
+    w, h = img.width(), img.height()
+    if w < 120 or h < 120:
+        return path
+    ratio = w / float(h)
+    # 3DS box covers sit around 1.00 - 1.25 aspect ratio (typical ~1.12)
+    if not (0.94 <= ratio <= 1.28):
+        return path
+    rgb = img.convertToFormat(QImage.Format_RGB888)
+    bpl = rgb.bytesPerLine()
+    raw = bytes(rgb.constBits())
+
+    def col_whiteness(x):
+        step = max(1, h // 90)
+        white = 0
+        total = 0
+        for y in range(int(h * 0.06), int(h * 0.94), step):
+            idx = y * bpl + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            if r >= 212 and g >= 212 and b >= 212 and max(r, g, b) - min(r, g, b) <= 28:
+                white += 1
+            total += 1
+        return white / float(total) if total else 0.0
+
+    # Measure average whiteness in the rightmost Nintendo 3DS spine strip (89%..98% of width)
+    x_start, x_end = int(w * 0.89), max(int(w * 0.89) + 1, int(w * 0.98))
+    sample_cols = range(x_start, x_end, max(1, (x_end - x_start) // 10))
+    avg_white = sum(col_whiteness(x) for x in sample_cols) / float(len(list(sample_cols)))
+    if avg_white < 0.56:
+        return path  # No white 3DS side strip detected -> keep original image intact
+
+    # Walk leftward from 90% down to 80% to find where the illustration begins
+    cut_x = int(w * 0.87)
+    for x in range(int(w * 0.90), int(w * 0.80), -1):
+        if col_whiteness(x) < 0.42:
+            cut_x = max(1, x - 2)  # trim 2px seam line cleanly
+            break
+
+    # Also trim thin outer white case border (up to 3% on left/top/bottom) if present
+    left_x = 0
+    for x in range(0, int(w * 0.03)):
+        if col_whiteness(x) < 0.55:
+            left_x = x
+            break
+
+    def row_whiteness(y):
+        step = max(1, cut_x // 90)
+        white = 0
+        total = 0
+        for x in range(left_x, cut_x, step):
+            idx = y * bpl + x * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            if r >= 212 and g >= 212 and b >= 212 and max(r, g, b) - min(r, g, b) <= 28:
+                white += 1
+            total += 1
+        return white / float(total) if total else 0.0
+
+    top_y = 0
+    for y in range(0, int(h * 0.03)):
+        if row_whiteness(y) < 0.55:
+            top_y = y
+            break
+    bot_y = h
+    for y in range(h - 1, int(h * 0.96), -1):
+        if row_whiteness(y) < 0.55:
+            bot_y = y + 1
+            break
+
+    cropped = img.copy(left_x, top_y, max(32, cut_x - left_x), max(32, bot_y - top_y))
+    try:
+        import hashlib
+        st = os.stat(path)
+        key = hashlib.md5(f'{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}'.encode('utf-8')).hexdigest()[:12]
+        folder = covers_folder()
+        os.makedirs(folder, exist_ok=True)
+        out_path = os.path.join(folder, f'clean_art_{key}.png')
+        if not os.path.isfile(out_path):
+            cropped.save(out_path, 'PNG')
+        return out_path
+    except OSError:
+        return path
 
 
 def draw_icon(size):
-    """the app's icon, the 3Dii U logo (icon.png, the user's, 2026-11-09), at size x size: the window's, the rail's and the exe's (make_app.py)"""
-    img = QImage(os.path.join(HERE, 'icon.png'))
+    """the app's icon, the 3Dii U MOD emblem at size x size: the window's and the exe's (make_app.py)"""
+    emblem = os.path.join(HERE, 'logo_emblem.png')
+    img = QImage(emblem if os.path.isfile(emblem) else os.path.join(HERE, 'icon.png'))
     return img.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation).convertToFormat(QImage.Format_ARGB32)
 
 
@@ -249,6 +469,12 @@ class App(QObject):
     keyRefused = Signal()  # SteamGridDB turned the key down: from fetch_cover's thread
     updateEvent = Signal(str, object)  # what, value: from the updater's worker threads, the value passed as it is
     logChanged = Signal()
+    gamesDirReady = Signal(int, list)  # scan generation, list of discovered 3DS games
+    ttEvent = Signal(str, object)  # Wii U Transfer Tools worker events
+    buildsCompleted = Signal()  # emitted when single build or full queue finishes cleanly
+    queueChanged = Signal()  # dedicated signal for queue list so ListView never resets on unrelated UI updates
+    queueCoverReady = Signal(str, str, str)  # tid_hex, cover_path, release_text for queued games
+    gamesDirCoverReady = Signal(str, str)  # path, cover_url for Games Directory items
 
     def _p(kind, name, notify=changed):
         return Property(kind, lambda self: self._s[name], notify=notify)
@@ -262,9 +488,11 @@ class App(QObject):
     iconText, hasIconArt, iconArtUrl, tileUrl = _p(str, 'iconText'), _p(bool, 'hasIconArt'), _p(str, 'iconArtUrl'), _p(str, 'tileUrl')
     bezelText, hasBezel = _p(str, 'bezelText'), _p(bool, 'hasBezel')
     padArtText, hasPadArt, padArtUrl, gameSoundText, hasGameSound = _p(str, 'padArtText'), _p(bool, 'hasPadArt'), _p(str, 'padArtUrl'), _p(str, 'gameSoundText'), _p(bool, 'hasGameSound')
+    bootSoundMode, outputFormat = _p(str, 'bootSoundMode'), _p(str, 'outputFormat')
     saveText, hasSave = _p(str, 'saveText'), _p(bool, 'hasSave')
-    isMk7, mk7Online = _p(bool, 'isMk7'), _p(bool, 'mk7Online')
-    artKeySet, soundSet, soundCustom, artStyle = _p(bool, 'artKeySet'), _p(bool, 'soundSet'), _p(bool, 'soundCustom'), _p(str, 'artStyle')
+    ONLINE_PLAY_AVAILABLE = False
+    isMk7, mk7Online, mk7NeedUpdate, onlinePlayAvailable = _p(bool, 'isMk7'), _p(bool, 'mk7Online'), _p(bool, 'mk7NeedUpdate'), _p(bool, 'onlinePlayAvailable')
+    artKeySet, soundSet, soundCustom, artStyle, perfMode, perfJobs, perfMaxJobs, isMac = _p(bool, 'artKeySet'), _p(bool, 'soundSet'), _p(bool, 'soundCustom'), _p(str, 'artStyle'), _p(str, 'perfMode'), _p(int, 'perfJobs'), _p(int, 'perfMaxJobs'), _p(bool, 'isMac')
     library = _p('QVariantList', 'library')
     templateUrl = _p(str, 'templateUrl')
     logoUrl = _p(str, 'logoUrl')
@@ -276,9 +504,34 @@ class App(QObject):
     log = _p(str, 'log', logChanged)
     resultText, where, dialog = _p(str, 'resultText'), _p(str, 'where'), _p('QVariant', 'dialog')
     games, others, version, rootOk = _p('QVariantList', 'games'), _p('QVariantList', 'others'), _p(str, 'version'), _p(bool, 'rootOk')
+    compatItems = _p('QVariantList', 'compatItems')
+    compatWiiuCount, compatCemuCount, compatLimitedCount, compatTotalCount = _p(int, 'compatWiiuCount'), _p(int, 'compatCemuCount'), _p(int, 'compatLimitedCount'), _p(int, 'compatTotalCount')
+    compatMatchCount, compatHasMore = _p(int, 'compatMatchCount'), _p(bool, 'compatHasMore')
+    qrAndroidUrl, androidApkUrl, ttLatestVersion = _p(str, 'qrAndroidUrl'), _p(str, 'androidApkUrl'), _p(str, 'ttLatestVersion')
+    ttSourceDir, ttPackages, ttUsingTempDir = _p(str, 'ttSourceDir'), _p('QVariantList', 'ttPackages'), _p(bool, 'ttUsingTempDir')
+    ttServerRunning, ttLocalIp, ttServerPort = _p(bool, 'ttServerRunning'), _p(str, 'ttLocalIp'), _p(int, 'ttServerPort')
+    ttClients, ttSpeedText, ttCurrentPkg = _p(int, 'ttClients'), _p(str, 'ttSpeedText'), _p(str, 'ttCurrentPkg')
+    ttDrives, ttSelectedUsb, ttSelectedSd = _p('QVariantList', 'ttDrives'), _p(str, 'ttSelectedUsb'), _p(str, 'ttSelectedSd')
+    ttAndroidDevices, ttSelectedAndroidId, ttManualAndroidDir = _p('QVariantList', 'ttAndroidDevices'), _p(str, 'ttSelectedAndroidId'), _p(str, 'ttManualAndroidDir')
+    ttAndroidWifiRunning, ttAndroidWifiUrl, ttAndroidWifiQrUrl = _p(bool, 'ttAndroidWifiRunning'), _p(str, 'ttAndroidWifiUrl'), _p(str, 'ttAndroidWifiQrUrl')
+    ttBusy, ttProgress, ttStatusText, ttDoneText, ttErrorText = _p(bool, 'ttBusy'), _p(float, 'ttProgress'), _p(str, 'ttStatusText'), _p(str, 'ttDoneText'), _p(str, 'ttErrorText')
+    ttSdInstalling, ttSdInstallMsg = _p(bool, 'ttSdInstalling'), _p(str, 'ttSdInstallMsg')
     faq, themeMode, dark = _p('QVariantList', 'faq'), _p(str, 'themeMode'), _p(bool, 'dark')
     updateState, updateTitle, updateNotes, updateProgress = _p(str, 'updateState'), _p(str, 'updateTitle'), _p(str, 'updateNotes'), _p(int, 'updateProgress')
     updateMessage, releaseTag, updateSetAside = _p(str, 'updateMessage'), _p(str, 'releaseTag'), _p(bool, 'updateSetAside')
+    uiLang, uiLangPref, tr = _p(str, 'uiLang'), _p(str, 'uiLangPref'), _p('QVariantMap', 'tr')
+    languages = _p('QVariantList', 'languages')
+    gamesDir, gamesDirItems, gamesDirScanning, gamesDirOpen = _p(str, 'gamesDir'), _p('QVariantList', 'gamesDirItems'), _p(bool, 'gamesDirScanning'), _p(bool, 'gamesDirOpen')
+    queueItems = _p('QVariantList', 'queueItems', queueChanged)
+    queueRunning, queueCount = _p(bool, 'queueRunning'), _p(int, 'queueCount')
+    ttWuhbOnly = _p(bool, 'ttWuhbOnly')
+    hasWaitingQueue = _p(bool, 'hasWaitingQueue')
+    editingQueueIndex, editingQueueName = _p(int, 'editingQueueIndex'), _p(str, 'editingQueueName')
+    hasRomIcon, iconFromRom = _p(bool, 'hasRomIcon'), _p(bool, 'iconFromRom')
+    sourceUrl, originalUrl = _p(str, 'sourceUrl'), _p(str, 'originalUrl')
+    cacheSizeText, newLogoUrl = _p(str, 'cacheSizeText'), _p(str, 'newLogoUrl')
+    boot9Ok, seeddbOk = _p(bool, 'boot9Ok'), _p(bool, 'seeddbOk')
+    gameTitleId, gameRegion = _p(str, 'gameTitleId'), _p(str, 'gameRegion')
     del _p
 
     def __init__(self):
@@ -286,53 +539,953 @@ class App(QObject):
         self.st = load_settings()
         if not self.st.get('keys'):
             self.st['keys'] = decrypt.KEYS_DEFAULT
+        if not self.st.get('folder'):
+            def_dir = default_builds_dir()
+            try:
+                os.makedirs(def_dir, exist_ok=True)
+            except OSError:
+                pass
+            self.st['folder'] = def_dir
+        if not self.st.get('target'):
+            self.st['target'] = 'folder'
         decrypt.use_keys(self.st['keys'])
         self.game = self.update = self.dlc = self.mod = self.art = self.icon_art = None  # the mod, the banner art and the icon art are paths
+        self.rom_hq_icon = None  # 128x128 HQ upscaled PNG of the ROM's original 48x48 SMDH icon
         self.bezel = None  # the GamePad's picture beside the screens, a path
         self.pad_art = self.game_sound = None  # the GamePad's start-up picture and the game's start-up sound (a .btsnd), paths
         self.save_in = None  # the folder of a 3DS save to pack into the build (saves.py)
         self.refused_key = None  # the SteamGridDB key it turned down, if it did (fetch_cover)
         self.proc, self.result, self.cancelled = None, None, False
         self.lines, self.log_lines, self.dialogs, self.flow = queue.Queue(), [], [], None
-        compat = json.load(open(os.path.join(HERE, 'compat.json'), encoding='utf-8'))
+        self._compat_raw = json.load(open(os.path.join(HERE, 'compat.json'), encoding='utf-8'))
+        try:
+            with open(os.path.join(HERE, 'catalog_3ds.json'), encoding='utf-8') as f:
+                self._catalog_raw = json.load(f)
+        except (OSError, ValueError):
+            self._catalog_raw = []
         try:  # the Help page's questions and answers: without them the app still runs
             with open(os.path.join(HERE, 'faq.json'), encoding='utf-8') as f:
                 faq = json.load(f)
         except (OSError, ValueError):
             faq = []
         faq = [e for e in faq if isinstance(e, dict) and isinstance(e.get('q'), str) and isinstance(e.get('a'), str) and e['q'] and e['a']]             if isinstance(faq, list) else []
-        theme_mode = self.st.get('theme')
+        theme_mode = self.st.get('theme') or 'system'
+        ui_lang_pref = self.st.get('ui_lang', 'auto')
+        ui_lang = i18n.resolve_language(ui_lang_pref)
+        faq = i18n.FAQ.get(ui_lang, i18n.FAQ['en'])
+        self._compat_tab = 'wiiu'
+        self._compat_query = ''
+        self._compat_limit = 60
+        self._compat_wiiu, self._compat_cemu, self._compat_limited, self._compat_all = self._build_compat_data(ui_lang)
+        init_items, init_match, init_more = self._slice_compat()
+        games_dir = self.st.get('games_dir', '')
+        if games_dir and not os.path.isdir(games_dir):
+            games_dir = ''
+        self._queue_jobs = []  # internal build snapshots
+        self._queue_active = -1
+        self._editing_queue_idx = -1
+        self._dir_scan_gen = 0
+        # One-time migration: prioritize Jingle ROM as default boot sound
+        if not self.st.get('boot_sound_jingle_v1'):
+            self.st['boot_sound_mode'] = 'jingle'
+            self.st['boot_sound_jingle_v1'] = True
+            save_settings(self.st)
+        self._dir_cache = {}
         self._s = dict(hasGame=False, gameName='', maker='', badge='', known=False, icon='', meta='',
                        note='Selecciona un juego de 3DS para comenzar. El programa leerá su título e icono y te permitirá agregar actualizaciones, DLC o mods.', releaseText='',
-                       updateText='Ninguno', hasUpdate=False, dlcText='Ninguno', hasDlc=False, modText='Ninguno', hasMod=False, artText=NO_ART, hasArt=False, artUrl='', iconText=NO_ART, hasIconArt=False, iconArtUrl='', tileUrl='', bezelText=NO_BEZEL, hasBezel=False, padArtText=NO_PAD_ART, hasPadArt=False, padArtUrl='', templateUrl=QUrl.fromLocalFile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'nintendo_3ds_template.png')).toString(), gameSoundText=NO_GAME_SOUND, hasGameSound=False, saveText=NO_SAVE, hasSave=False, isMk7=False, mk7Online=bool(self.st.get('mk7_pretendo_online', False)), artKeySet=bool(self.st.get('sgdb_key')), soundSet=os.path.isfile(BOOT_SOUND) or os.path.isfile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'bootSound.btsnd')), soundCustom=os.path.isfile(BOOT_SOUND), artStyle=self.st.get('art_style', 'console'), library=[], keysOk=False, keysNeeded=False, keysText='', otpOk=False,
+                       updateText='Ninguno', hasUpdate=False, dlcText='Ninguno', hasDlc=False, modText='Ninguno', hasMod=False, artText=NO_ART, hasArt=False, artUrl='', iconText=NO_ART, hasIconArt=False, iconArtUrl='', tileUrl='', bezelText=NO_BEZEL, hasBezel=False, padArtText=NO_PAD_ART, hasPadArt=False, padArtUrl='', templateUrl=QUrl.fromLocalFile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'nintendo_3ds_template.png')).toString(), gameSoundText=NO_GAME_SOUND, hasGameSound=False, bootSoundMode=self.st.get('boot_sound_mode', 'jingle'), outputFormat=self.st.get('output_format', 'wup'), saveText=NO_SAVE, hasSave=False, isMk7=False, mk7Online=bool(self.ONLINE_PLAY_AVAILABLE and self.st.get('mk7_pretendo_online', False)), mk7NeedUpdate=False, onlinePlayAvailable=self.ONLINE_PLAY_AVAILABLE, artKeySet=bool(self.st.get('sgdb_key')), soundSet=os.path.isfile(BOOT_SOUND) or os.path.isfile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'bootSound.btsnd')), soundCustom=os.path.isfile(BOOT_SOUND), artStyle=self.st.get('art_style', 'console'), perfMode=self.st.get('perf_mode', 'balanced'), perfJobs=max(2, (os.cpu_count() or 4) - 2), perfMaxJobs=(os.cpu_count() or 4), isMac=(sys.platform == 'darwin'), library=[], keysOk=False, keysNeeded=False, keysText='', otpOk=False,
                        otpText='', sysOk=False, sysText='', target=self.st.get('target', 'card'), destText='', cards=[], building=False, view='form', stages=[],
                        stage=-1, failed=False, progress=0.0, detail='', log='', resultText='', where='', dialog=None, version=VERSION,
                        rootOk=bool(pipeline.ROOT) and os.path.isfile(os.path.join(pipeline.ROOT, 'tools', 'win', 'build3ds.py')),
-                       games=[dict(name=g['name'], status=g['status'], note=g['note']) for k, g in compat.items() if not k.startswith('_') and g.get('status') in ('Plays', 'Complete')],
-                       others=compat.get('_cemu', []),  # shown only: they build as untested games, by their own code
-                       faq=faq, themeMode=theme_mode if theme_mode in ('system', 'light', 'dark') else 'system', dark=False,
+                       games=[],
+                       others=[],
+                       compatItems=init_items,
+                       compatWiiuCount=len(self._compat_wiiu),
+                       compatCemuCount=len(self._compat_cemu),
+                       compatLimitedCount=len(self._compat_limited),
+                       compatTotalCount=len(self._compat_all),
+                       compatMatchCount=init_match,
+                       compatHasMore=init_more,
+                       qrAndroidUrl=QUrl.fromLocalFile(os.path.join(HERE, 'qr_android_apk.png')).toString(),
+                       androidApkUrl=transfer_tools.ANDROID_APK_URL,
+                       ttLatestVersion=transfer_tools.DEFAULT_TT_VERSION,
+                       ttSourceDir=self.st.get('folder') or default_builds_dir(),
+                       ttPackages=[], ttUsingTempDir=False,
+                       ttServerRunning=False, ttLocalIp=transfer_tools.get_local_ip(), ttServerPort=transfer_tools.TCP_PORT,
+                       ttClients=0, ttSpeedText='0 MB/s', ttCurrentPkg='',
+                       ttDrives=[], ttSelectedUsb='', ttSelectedSd='',
+                       ttAndroidDevices=[], ttSelectedAndroidId='', ttManualAndroidDir='',
+                       ttAndroidWifiRunning=False, ttAndroidWifiUrl='', ttAndroidWifiQrUrl='',
+                       ttBusy=False, ttProgress=0.0, ttStatusText='', ttDoneText='', ttErrorText='', ttWuhbOnly=False,
+                       ttSdInstalling=False, ttSdInstallMsg='',
+                       faq=faq, themeMode=theme_mode if theme_mode in ('system', 'light', 'dark') else 'system', dark=True,
                        updateState='', updateTitle='', updateNotes='', updateProgress=0, updateMessage='', releaseTag=updater.own_tag(),
-                       updateSetAside=False)
+                       updateSetAside=False,
+                       uiLangPref=ui_lang_pref, uiLang=ui_lang, tr=i18n.STRINGS[ui_lang], languages=i18n.LANGUAGE_META,
+                       gamesDir=games_dir, gamesDirItems=[], gamesDirScanning=False, gamesDirOpen=False,
+                       queueItems=[], queueRunning=False, queueCount=0, hasWaitingQueue=False, editingQueueIndex=-1, editingQueueName='', hasRomIcon=False, iconFromRom=False, cacheSizeText='...',
+                       newLogoUrl=QUrl.fromLocalFile(os.path.join(HERE, 'logo_emblem.png')).toString(),
+                       sourceUrl=credits.SOURCE, originalUrl=credits.ORIGINAL,
+                       boot9Ok=False, seeddbOk=False, gameTitleId='', gameRegion='')
         self._s['templateUrl'] = QUrl.fromLocalFile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'nintendo_3ds_template_clean.png')).toString()
         self._s['logoUrl'] = QUrl.fromLocalFile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'nintendo_3ds_logo.png')).toString()
+        self._s['perfJobs'] = self._perf_jobs()
         self.release, self.update_job, self.check_job, self.update_stop, self.shown, self.ask_again = None, None, None, threading.Event(), False, False
         self.set(updateSetAside=self.set_aside(updater.failed_tags()))
         ready = updater.activated()  # a version downloaded before (Later, or a start with Shift held) is ready without a check
         if updater.tag_key(self._s['releaseTag']) and updater.tag_key(ready) and updater.tag_key(ready) > updater.tag_key(self._s['releaseTag']):
             self.set(updateState='ready', updateTitle=ready)
         self.updateEvent.connect(self.update_event)
-        self.auto_check = QTimer(self, singleShot=True, interval=4000)  # a few seconds after the window shows: the start isn't slowed
+        self.auto_check = QTimer(self, singleShot=True, interval=2500)  # runs in background shortly after startup without slowing launch
         self.auto_check.timeout.connect(lambda: self.check_update(False))
         QGuiApplication.styleHints().colorSchemeChanged.connect(self.apply_theme)  # "system" follows Windows switching while the window is open
         self.apply_theme()
         self.coverReady.connect(self.cover_ready)
         self.releaseReady.connect(self.release_ready)
         self.keyRefused.connect(self.key_refused)
-        self.refresh_library()
+        self.gamesDirReady.connect(self._on_games_dir_ready)
+        self.ttEvent.connect(self._on_tt_event)
+        self.queueCoverReady.connect(self._on_queue_cover_ready)
+        self.gamesDirCoverReady.connect(self._on_games_dir_cover_ready)
+        self._tt_server = None
+        self._tt_android_http = None
+        self._tt_temp_dir = ''
+        self._tt_cancel = threading.Event()
+        self._tt_timer = QTimer(self, interval=800)
+        self._tt_timer.timeout.connect(self._poll_tt_server)
+        self._dir_watcher = QFileSystemWatcher(self)
+        self._dir_watcher.directoryChanged.connect(self._on_games_dir_fs_change)
+        self._dir_debounce = QTimer(self, singleShot=True, interval=650)
+        self._dir_debounce.timeout.connect(self._scan_games_dir_async)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
+        # Fast startup: defer disk/SD/library scans until right after the window paints its first frame
+        QTimer.singleShot(35, self._deferred_startup)
+
+    def _deferred_startup(self):
+        self.refresh_library()
         self.refresh_cards()
         self.refresh_files()
+        if self._s['gamesDir']:
+            self._setup_games_dir_watcher(self._s['gamesDir'])
+            self._scan_games_dir_async()
+        threading.Thread(target=self._scan_cache_size, daemon=True).start()
+
+    def _scan_cache_size(self):
+        work = os.environ.get('THREEDII_WORK') or pipeline.WORK
+        total = 0
+        for sub in ('build_win_builder', 'objcache'):
+            p = os.path.join(work, sub)
+            if os.path.isdir(p):
+                for r, _, fs in os.walk(p):
+                    for fn in fs:
+                        try:
+                            total += os.path.getsize(os.path.join(r, fn))
+                        except OSError:
+                            pass
+        txt = f'{total / (1024**3):.2f} GB' if total >= 1024**3 else f'{total / (1024**2):.0f} MB'
+        QTimer.singleShot(0, lambda: self.set(cacheSizeText=txt))
+
+    def _thumb_for_code(self, code, cdir, creg=''):
+        if not code or len(code) != 4:
+            return ''
+        local = os.path.join(cdir, code + '.jpg')
+        if os.path.isfile(local):
+            return QUrl.fromLocalFile(local).toString()
+        reg = creg or {'E': 'US', 'A': 'US', 'P': 'EN', 'U': 'EN', 'Z': 'EN', 'J': 'JA', 'F': 'FR', 'D': 'DE', 'S': 'ES', 'I': 'IT', 'K': 'KO', 'W': 'ZH'}.get(code[3], 'US')
+        return f'https://art.gametdb.com/3ds/cover/{reg}/{code}.jpg'
+
+    def _build_compat_data(self, lang):
+        compat = self._compat_raw
+        catalog = self._catalog_raw
+        cdir = covers_folder()
+        # Verified 4-letter GameTDB codes + exact cover regions from 3dstdb.zip
+        pid_codes = {
+            '0004000000030100': ('AKDE', 'US'), '0004000000030800': ('AMKE', 'US'), '0004000000032D00': ('ASSE', 'US'),
+            '0004000000033500': ('AQEE', 'US'), '0004000000033600': ('AQEP', 'EN'), '0004000000054000': ('AREE', 'US'),
+            '0004000000055F00': ('AGGE', 'US'), '0004000000076500': ('AGGP', 'EN'), '000400000007AE00': ('ABEE', 'US'),
+            '0004000000086300': ('EGDE', 'US'), '000400000008C300': ('EC6E', 'US'), '00040000000A5E00': ('AG5E', 'US'),
+            '00040000000A8500': ('AKKE', 'US'), '00040000000D5A00': ('AYME', 'US'), '00040000000EC300': ('BZLE', 'US'),
+            '00040000000F2F00': ('AL6E', 'US'), '000400000010BF00': ('BALE', 'US'), '0004000000123400': ('AQQE', 'US'),
+            '0004000000125500': ('AJRE', 'US'), '0004000000132700': ('AYNE', 'US'), '0004000000138F00': ('BHDE', 'US'),
+            '0004000000148900': ('BRXP', 'EN'), '0004000000154500': ('JCPE', 'US'), '000400000018A400': ('BPJE', 'US'), '00040000001B4E00': ('ADQE', 'US'),
+            '00040000001B5000': ('A2AE', 'US'), '00040000001B5100': ('A2BE', 'US'), '00040000001B8F00': ('BRME', 'US'),
+            '00040000001BB200': ('A9AE', 'US'), '00040000001D1400': ('A3RE', 'US'), '00040000001D1C00': ('AWXE', 'US'),
+            '00040000001D6800': ('ALZE', 'US'), '00040000001D7100': ('AQ2E', 'US'),
+        }
+        name_to_code = {covers.plain(c['name']): (c['code'], c.get('creg', 'US')) for c in catalog if c.get('name') and c.get('code')}
+
+        def resolve_code(pid, name):
+            return pid_codes.get(pid) or name_to_code.get(covers.plain(name or ''), ('', ''))
+
+        def make_item(pid, code, creg, name, ed, status, note, platform):
+            return dict(
+                id=pid, code=code, name=name, edition=ed, status=status, note=note,
+                thumb=self._thumb_for_code(code, cdir, creg),
+                thumbFallback=(f'https://art.gametdb.com/3ds/cover/US/{code}.jpg' if code and creg != 'US' else ''),
+                platform=platform,
+                _q=f'{name} {pid} {code} {ed} {note}'.lower(),
+            )
+
+        top_profiles = {k: v for k, v in compat.items() if not k.startswith('_') and isinstance(v, dict)}
+        wiiu_extra = compat.get('_wiiu', {}) if isinstance(compat.get('_wiiu'), dict) else {}
+        cemu_raw = compat.get('_cemu', {})
+
+        used_fams = set()
+        wiiu_list = []
+        for pid, g in top_profiles.items():
+            if g.get('status') in ('Plays', 'Complete'):
+                code, creg = resolve_code(pid, g.get('name', ''))
+                if code:
+                    used_fams.add(code[:3])
+                wiiu_list.append(make_item(
+                    pid, code, creg, g.get('name', ''),
+                    i18n.localize_edition(g.get('edition', ''), lang),
+                    g.get('status', 'Plays'),
+                    i18n.localize_compat_note('wiiu', pid, g.get('note', ''), lang),
+                    'wiiu',
+                ))
+        for pid, g in wiiu_extra.items():
+            if isinstance(g, dict) and g.get('status', 'Plays') in ('Plays', 'Complete'):
+                code, creg = resolve_code(pid, g.get('name', ''))
+                if code:
+                    used_fams.add(code[:3])
+                wiiu_list.append(make_item(
+                    pid, code, creg, g.get('name', ''),
+                    i18n.localize_edition(g.get('edition', ''), lang),
+                    g.get('status', 'Plays'),
+                    i18n.localize_compat_note('wiiu', pid, g.get('note', ''), lang),
+                    'wiiu',
+                ))
+        wiiu_list.sort(key=lambda x: (x['name'].lower(), x['edition'].lower()))
+
+        cemu_list = []
+        if isinstance(cemu_raw, dict):
+            for pid, g in cemu_raw.items():
+                if not isinstance(g, dict):
+                    continue
+                base = top_profiles.get(pid) or wiiu_extra.get(pid) or {}
+                nm = g.get('name') or base.get('name', pid)
+                code, creg = resolve_code(pid, nm)
+                if code:
+                    used_fams.add(code[:3])
+                cemu_list.append(make_item(
+                    pid, code, creg, nm,
+                    i18n.localize_edition(g.get('edition') or base.get('edition', ''), lang),
+                    g.get('status', 'Plays'),
+                    i18n.localize_compat_note('cemu', pid, g.get('note', ''), lang),
+                    'cemu',
+                ))
+            cemu_list.sort(key=lambda x: (x['name'].lower(), x['edition'].lower()))
+
+        cat_note = i18n.STRINGS[lang]['compat_catalog_note']
+        limited_list = [g for g in cemu_list if g['status'] == 'Limited']
+        for item in catalog:
+            code = item.get('code', '')
+            if code and code[:3] in used_fams:
+                continue
+            yr = item.get('year', '')
+            ed = i18n.localize_edition(item.get('edition', ''), lang)
+            ed_txt = f'{ed} · {yr}' if ed and yr else (ed or yr)
+            limited_list.append(make_item(
+                code, code, item.get('creg', 'US'), item.get('name', ''),
+                ed_txt, 'Limited', cat_note, 'catalog',
+            ))
+        all_list = wiiu_list + cemu_list + [g for g in limited_list if g['platform'] == 'catalog']
+        return wiiu_list, cemu_list, limited_list, all_list
+
+    def _slice_compat(self):
+        tab = self._compat_tab
+        src = (self._compat_wiiu if tab == 'wiiu'
+               else self._compat_cemu if tab == 'cemu'
+               else self._compat_limited if tab == 'limited'
+               else self._compat_all)
+        q = self._compat_query.strip().lower()
+        if q:
+            matched = [g for g in src if q in g['_q']]
+        else:
+            matched = src
+        total = len(matched)
+        lim = self._compat_limit
+        # Strip internal _q before sending slice to QML
+        page = [{k: v for k, v in g.items() if k != '_q'} for g in matched[:lim]]
+        return page, total, total > lim
+
+    def _emit_compat_slice(self):
+        page, total, more = self._slice_compat()
+        self.set(
+            compatItems=page,
+            compatWiiuCount=len(self._compat_wiiu),
+            compatCemuCount=len(self._compat_cemu),
+            compatLimitedCount=len(self._compat_limited),
+            compatTotalCount=len(self._compat_all),
+            compatMatchCount=total,
+            compatHasMore=more,
+        )
+
+    @Slot(str, str)
+    def setCompatFilter(self, tab, query):
+        self._compat_tab = tab if tab in ('wiiu', 'cemu', 'limited', 'all') else 'wiiu'
+        self._compat_query = query or ''
+        self._compat_limit = 60
+        self._emit_compat_slice()
+
+    @Slot()
+    def loadMoreCompat(self):
+        if self._s.get('compatHasMore'):
+            self._compat_limit += 60
+            self._emit_compat_slice()
+
+    @Slot(str)
+    def setUiLanguage(self, pref):
+        if pref not in ('auto',) + i18n.SUPPORTED_LANGS:
+            pref = 'auto'
+        self.st['ui_lang'] = pref
+        save_settings(self.st)
+        lang = i18n.resolve_language(pref)
+        self._compat_wiiu, self._compat_cemu, self._compat_limited, self._compat_all = self._build_compat_data(lang)
+        page, total, more = self._slice_compat()
+        self.set(uiLangPref=pref, uiLang=lang, tr=i18n.STRINGS[lang],
+                 faq=i18n.FAQ.get(lang, i18n.FAQ['en']),
+                 compatItems=page,
+                 compatWiiuCount=len(self._compat_wiiu),
+                 compatCemuCount=len(self._compat_cemu),
+                 compatLimitedCount=len(self._compat_limited),
+                 compatTotalCount=len(self._compat_all),
+                 compatMatchCount=total,
+                 compatHasMore=more)
+        if self.game:
+            tid_hex = f'{self.game.title_id:016x}'
+            ov = self.st.get('metadata', {}).get(tid_hex, {})
+            nm, pub = self.game.pick_name_for_lang(lang)
+            if not ov.get('name') and nm:
+                self.set(gameName=nm)
+            if not ov.get('publisher') and pub:
+                self.set(maker=pub)
+            threading.Thread(target=self.fetch_release, args=(self.game,), daemon=True).start()
+
+    # ---- Games Directory (indexed folder + real-time watcher + multi-select queue)
+    def _setup_games_dir_watcher(self, folder):
+        watched = self._dir_watcher.directories()
+        if watched:
+            self._dir_watcher.removePaths(watched)
+        if not folder or not os.path.isdir(folder):
+            return
+        paths = [folder]
+        try:
+            with os.scandir(folder) as it:
+                for entry in it:
+                    if entry.is_dir(follow_symlinks=False):
+                        paths.append(entry.path)
+                        if len(paths) >= 65:
+                            break
+        except OSError:
+            pass
+        self._dir_watcher.addPaths(paths)
+
+    def _on_games_dir_fs_change(self, _path):
+        folder = self._s.get('gamesDir', '')
+        if folder and os.path.isdir(folder):
+            self._setup_games_dir_watcher(folder)
+            self._dir_debounce.start()
+        else:
+            self.set(gamesDirItems=[], gamesDirScanning=False)
+
+    def _pick_games_directory(self, open_modal=False):
+        tr = self._s['tr']
+        title = tr.get('dir_pick_title', 'Seleccionar carpeta de juegos 3DS')
+        start = self._s.get('gamesDir') or os.path.expanduser('~')
+        p = QFileDialog.getExistingDirectory(None, title, start)
+        if not p or not os.path.isdir(p):
+            return False
+        self.st['games_dir'] = p
+        save_settings(self.st)
+        self._dir_cache.clear()
+        self.set(gamesDir=p, gamesDirItems=[], gamesDirOpen=bool(open_modal))
+        self._setup_games_dir_watcher(p)
+        self._scan_games_dir_async()
+        return True
+
+    @Slot()
+    def openGamesDirectory(self):
+        folder = self._s.get('gamesDir', '')
+        if not folder or not os.path.isdir(folder):
+            self._pick_games_directory(open_modal=True)
+            return
+        self.set(gamesDirOpen=True)
+        if not self._s['gamesDirItems'] and not self._s['gamesDirScanning']:
+            self._scan_games_dir_async()
+
+    @Slot()
+    def closeGamesDirectory(self):
+        self.set(gamesDirOpen=False)
+
+    @Slot()
+    def changeGamesDirectory(self):
+        self._pick_games_directory(open_modal=True)
+
+    @Slot()
+    def chooseGamesDirectoryFromSettings(self):
+        self._pick_games_directory(open_modal=False)
+
+    @Slot()
+    def clearGamesDirectory(self):
+        self.st['games_dir'] = ''
+        save_settings(self.st)
+        self._dir_cache.clear()
+        self._setup_games_dir_watcher('')
+        self.set(gamesDir='', gamesDirItems=[], gamesDirScanning=False, gamesDirOpen=False)
+
+    @Slot()
+    def refreshGamesDirectory(self):
+        folder = self._s.get('gamesDir', '')
+        if not folder or not os.path.isdir(folder):
+            self.set(gamesDirItems=[], gamesDirScanning=False)
+            return
+        self._setup_games_dir_watcher(folder)
+        self._scan_games_dir_async()
+
+    def _scan_games_dir_async(self):
+        folder = self._s.get('gamesDir', '')
+        if not folder or not os.path.isdir(folder):
+            self.set(gamesDirItems=[], gamesDirScanning=False)
+            return
+        self._dir_scan_gen += 1
+        gen = self._dir_scan_gen
+        self.set(gamesDirScanning=True)
+        keys_dir = self.st.get('keys', '')
+        have_keys = decrypt.have_keys(keys_dir)
+        covers_dir = covers_folder()
+        saved_meta = dict(self.st.get('metadata', {}))
+        saved_icons = dict(self.st.get('icon_art', {}))
+        saved_art = dict(self.st.get('art', {}))
+
+        def worker():
+            found_files = []
+            try:
+                base_depth = folder.rstrip(os.sep).count(os.sep)
+                for root, dirs, files in os.walk(folder):
+                    depth = root.rstrip(os.sep).count(os.sep) - base_depth
+                    if depth >= 2:
+                        dirs[:] = []
+                    for fn in files:
+                        if fn.lower().endswith(DUMP_EXTS):
+                            found_files.append(os.path.join(root, fn))
+            except OSError:
+                pass
+
+            items = []
+            new_cache = {}
+            for path in found_files:
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                ckey = (path, st.st_mtime_ns, st.st_size)
+                cached = self._dir_cache.get(ckey)
+                if cached is not None:
+                    new_cache[ckey] = cached
+                    if cached.get('_include', True):
+                        items.append(cached['item'])
+                    continue
+
+                ext = os.path.splitext(path)[1].upper().lstrip('.')
+                sz = st.st_size
+                size_txt = f'{sz / (1024**3):.2f} GB' if sz >= 1024**3 else f'{sz / (1024**2):.0f} MB'
+                filename = os.path.basename(path)
+                fallback_name = os.path.splitext(filename)[0]
+                item = dict(
+                    path=path, filename=filename, name=fallback_name,
+                    product='', titleId='', ext=ext, sizeText=size_txt,
+                    icon='', cover='', encrypted=False, known=False, status='',
+                )
+                include = True
+                try:
+                    d = dumps.Dump(path)
+                    if d.kind not in ('game', 'demo'):
+                        include = False
+                    else:
+                        tid_hex = f'{d.title_id:016x}'
+                        enc = d.encrypted()
+                        item['product'] = d.product or ''
+                        item['titleId'] = f'{d.title_id:016X}'
+                        item['encrypted'] = enc
+                        if not enc or have_keys:
+                            try:
+                                decrypt.use_keys(keys_dir)
+                                d.read_names()
+                            except Exception:
+                                pass
+                        info = pipeline.profile_for(d) or pipeline.derived(d)
+                        ov = saved_meta.get(tid_hex, {})
+                        item['name'] = ov.get('name') or d.name or info.get('name') or fallback_name
+                        item['known'] = info.get('status') in ('Plays', 'Complete')
+                        item['status'] = info.get('status', '')
+                        if d.icon:
+                            item['icon'] = icon_url(d.icon)
+                        art_p = (saved_icons.get(tid_hex) or saved_art.get(tid_hex)
+                                 or os.path.join(covers_dir, (covers.game_code(d.product) or '-') + '.jpg'))
+                        if art_p and os.path.isfile(art_p):
+                            item['cover'] = QUrl.fromLocalFile(art_p).toString()
+                except Exception:
+                    pass
+                entry = dict(_include=include, item=item)
+                new_cache[ckey] = entry
+                if include:
+                    items.append(item)
+
+            items.sort(key=lambda x: x['name'].lower())
+            self._dir_cache = new_cache
+            self.gamesDirReady.emit(gen, items)
+            missing_cov = [(it['path'], it['product']) for it in items if not it.get('cover') and it.get('product')]
+            if missing_cov:
+                threading.Thread(target=self._fetch_games_dir_covers, args=(gen, missing_cov, covers_dir), daemon=True).start()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _fetch_games_dir_covers(self, gen, missing_cov, covers_dir):
+        from concurrent.futures import ThreadPoolExecutor
+        def one(pair):
+            path, product = pair
+            if gen != self._dir_scan_gen:
+                return
+            try:
+                p = covers.cover(product, covers_dir)
+                if p and os.path.isfile(p):
+                    clean = strip_3ds_box_banner(p)
+                    url = QUrl.fromLocalFile(clean if clean and os.path.isfile(clean) else p).toString()
+                    self.gamesDirCoverReady.emit(path, url)
+            except Exception:
+                pass
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(ex.map(one, missing_cov))
+
+    @Slot(str, str)
+    def _on_games_dir_cover_ready(self, path, cover_url):
+        items = list(self._s.get('gamesDirItems', []))
+        changed = False
+        for i, it in enumerate(items):
+            if it.get('path') == path and not it.get('cover'):
+                updated = dict(it)
+                updated['cover'] = cover_url
+                items[i] = updated
+                changed = True
+                # Also update cache so rescans keep the cover immediately
+                for cval in self._dir_cache.values():
+                    if cval.get('item', {}).get('path') == path:
+                        cval['item']['cover'] = cover_url
+                break
+        if changed:
+            self.set(gamesDirItems=items)
+
+    @Slot(int, list)
+    def _on_games_dir_ready(self, gen, items):
+        if gen != self._dir_scan_gen:
+            return
+        self.set(gamesDirItems=items, gamesDirScanning=False)
+
+    @Slot(str)
+    def openFromDirectory(self, path):
+        self.set(gamesDirOpen=False)
+        if path and os.path.isfile(path):
+            self.open_game(path, ask=True)
+
+    @Slot('QVariantList')
+    def addMultipleToQueue(self, paths):
+        if not paths:
+            return
+        dest = self.st.get('card', '') if self._s['target'] == 'card' else self.st.get('folder', '')
+        covers_dir = covers_folder()
+        added = 0
+        skipped = []
+        need_covers = []
+        for path in paths:
+            if not path or not os.path.isfile(path):
+                continue
+            try:
+                d = dumps.Dump(path)
+                if d.kind not in ('game', 'demo'):
+                    skipped.append(os.path.basename(path))
+                    continue
+                if d.encrypted() and not decrypt.have_keys(self.st['keys']):
+                    skipped.append(os.path.basename(path))
+                    continue
+                decrypt.use_keys(self.st['keys'])
+                d.read_names()
+            except Exception:
+                skipped.append(os.path.basename(path))
+                continue
+
+            tid_hex = f'{d.title_id:016x}'
+            info = pipeline.profile_for(d) or pipeline.derived(d)
+            known = info['status'] in ('Plays', 'Complete')
+            ov = self.st.get('metadata', {}).get(tid_hex, {})
+            shown_name = ov.get('name', info['name'])
+            shown_maker = ov.get('publisher', d.publisher or '')
+            badge = ('Completo en Wii U' if info['status'] == 'Complete' else 'Jugable en Wii U') if known else 'Sin probar'
+            rom_hq = save_hq_rom_icon(d)
+            saved_art = self.st.get('art', {}).get(tid_hex)
+            saved_icon = self.st.get('icon_art', {}).get(tid_hex)
+            art_p = saved_art if saved_art and os.path.isfile(saved_art) else None
+            icon_p = saved_icon if saved_icon and os.path.isfile(saved_icon) else None
+            if not art_p:
+                cand_cover = os.path.join(covers_dir, (covers.game_code(d.product) or '-') + '.jpg')
+                if os.path.isfile(cand_cover):
+                    art_p = cand_cover
+            need_covers.append((tid_hex, d.product or '', shown_name))
+            eff_icon = icon_p or art_p or rom_hq
+            icon_u = icon_url(d.icon) if d.icon else ''
+            art_clean = strip_3ds_box_banner(eff_icon) if eff_icon and os.path.isfile(eff_icon) else ''
+            thumb_u = QUrl.fromLocalFile(art_clean).toString() if art_clean and os.path.isfile(art_clean) else icon_u
+            pad_art_p = self.st.get('pad_art', {}).get(tid_hex)
+            pad_art_p = pad_art_p if pad_art_p and os.path.isfile(pad_art_p) else None
+            sound_p = self.st.get('boot_sound', {}).get(tid_hex)
+            sound_p = sound_p if sound_p and os.path.isfile(sound_p) else None
+            save_p = self.st.get('save_in', {}).get(tid_hex)
+            save_p = save_p if save_p and os.path.isdir(save_p) else None
+            extras = []
+            if save_p:
+                extras.append('Save')
+            self._queue_jobs.append(dict(
+                tid_hex=tid_hex,
+                product=d.product or '',
+                name=shown_name,
+                maker=shown_maker,
+                badge=badge,
+                releaseText='',
+                icon=icon_u,
+                thumb=thumb_u,
+                rom_hq_icon=rom_hq,
+                icon_from_rom=False,
+                game_path=d.path,
+                update_path=None,
+                dlc_path=None,
+                mod=None,
+                mod_text='Ninguno',
+                art=art_p,
+                icon_art=eff_icon,
+                raw_icon_art=icon_p,
+                pad_art=pad_art_p,
+                game_sound=sound_p,
+                boot_sound_mode=self._s.get('bootSoundMode') or 'jingle',
+                output_format=self._s.get('outputFormat') or 'wup',
+                save_in=save_p,
+                art_style=self._s['artStyle'],
+                target=self._s['target'],
+                dest=dest,
+                mk7_online=False,
+                extras=extras,
+                status='waiting',
+                progress=0.0,
+                stageText='',
+            ))
+            added += 1
+        if added:
+            self._sync_queue_view()
+            if need_covers:
+                threading.Thread(target=self._fetch_queue_covers, args=(need_covers, covers_dir), daemon=True).start()
+        self.set(gamesDirOpen=False)
+        if skipped and not added:
+            self.tell('No se pudieron añadir', 'Algunos volcados están cifrados sin claves o no son juegos válidos: ' + ', '.join(skipped[:3]), 'warn')
+
+    def _fetch_queue_covers(self, items, covers_dir):
+        from concurrent.futures import ThreadPoolExecutor
+        ui_lang = self._s.get('uiLang', 'es')
+        def one(entry):
+            tid_hex, product, _name = entry
+            cover_p = ''
+            rel_txt = ''
+            try:
+                p = covers.cover(product, covers_dir)
+                if p and os.path.isfile(p):
+                    cover_p = p
+            except Exception:
+                pass
+            try:
+                rel_txt = covers.released(product, covers_dir, lang=ui_lang) or ''
+            except Exception:
+                pass
+            if cover_p or rel_txt:
+                self.queueCoverReady.emit(tid_hex, cover_p, rel_txt)
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(ex.map(one, items))
+
+    @Slot(str, str, str)
+    def _on_queue_cover_ready(self, tid_hex, cover_path, release_text):
+        has_cov = bool(cover_path and os.path.isfile(cover_path))
+        art_clean = strip_3ds_box_banner(cover_path) if has_cov else ''
+        thumb_u = QUrl.fromLocalFile(art_clean).toString() if art_clean and os.path.isfile(art_clean) else (QUrl.fromLocalFile(cover_path).toString() if has_cov else '')
+        dirty = False
+        for i, job in enumerate(self._queue_jobs):
+            if job.get('tid_hex') == tid_hex:
+                if has_cov and not job.get('art'):
+                    job['art'] = cover_path
+                    if not job.get('raw_icon_art'):
+                        job['icon_art'] = cover_path
+                    if not job.get('icon_from_rom'):
+                        job['thumb'] = thumb_u
+                    dirty = True
+                if release_text and not job.get('releaseText'):
+                    job['releaseText'] = release_text
+                if i == self._editing_queue_idx and self.game and f'{self.game.title_id:016x}' == tid_hex:
+                    if has_cov and not self.art:
+                        self.set_art(cover_path, self.icon_art, remember=False)
+                    if release_text and not self._s.get('releaseText'):
+                        self.set(releaseText=release_text)
+        if dirty:
+            self._sync_queue_view()
+
+    @Slot()
+    def clearCache(self):
+        if self._s['building']:
+            return
+        work = os.environ.get('THREEDII_WORK') or pipeline.WORK
+        for sub in ('build_win_builder', 'objcache'):
+            shutil.rmtree(os.path.join(work, sub), ignore_errors=True)
+        self.set(cacheSizeText='0 MB')
+
+    def _build_job_snapshot(self):
+        dest = self.st.get('card', '') if self._s['target'] == 'card' else self.st.get('folder', '')
+        extras = []
+        if self.update:
+            extras.append('Upd')
+        if self.dlc:
+            extras.append('DLC')
+        if self.mod:
+            extras.append('Mod')
+        if self.save_in:
+            extras.append('Save')
+        if self.ONLINE_PLAY_AVAILABLE and self._s['isMk7'] and self._s['mk7Online']:
+            extras.append('Online')
+        eff_icon_art = self.rom_hq_icon if self._s['iconFromRom'] else (self.icon_art or self.art or self.rom_hq_icon)
+        thumb_url = self._s['icon'] if self._s['iconFromRom'] else (self._s['iconArtUrl'] or self._s['artUrl'] or self._s['icon'])
+        return dict(
+            name=self._s['gameName'],
+            maker=self._s['maker'],
+            badge=self._s['badge'],
+            releaseText=self._s['releaseText'],
+            icon=self._s['icon'],
+            thumb=thumb_url,
+            rom_hq_icon=self.rom_hq_icon,
+            icon_from_rom=bool(self._s['iconFromRom']),
+            game_path=self.game.path,
+            update_path=self.update.path if self.update else None,
+            dlc_path=self.dlc.path if self.dlc else None,
+            mod=self.mod,
+            mod_text=self._s['modText'],
+            art=self.art,
+            icon_art=eff_icon_art,
+            raw_icon_art=self.icon_art,
+            pad_art=self.pad_art,
+            game_sound=self.game_sound,
+            boot_sound_mode=self._s['bootSoundMode'],
+            output_format=self._s['outputFormat'],
+            save_in=self.save_in,
+            art_style=self._s['artStyle'],
+            target=self._s['target'],
+            dest=dest,
+            mk7_online=bool(self.ONLINE_PLAY_AVAILABLE and self._s['isMk7'] and self._s['mk7Online']),
+            extras=extras,
+            status='waiting',
+            progress=0.0,
+            stageText='',
+        )
+
+    def _sync_queue_view(self):
+        items = [dict(
+            name=j['name'], badge=j['badge'], icon=j['icon'],
+            thumb=j.get('thumb') or j.get('icon', ''),
+            extras=j.get('extras', []),
+            editing=(i == self._editing_queue_idx),
+            status=j['status'], progress=j['progress'], stageText=j['stageText']
+        ) for i, j in enumerate(self._queue_jobs)]
+        edit_name = self._queue_jobs[self._editing_queue_idx]['name'] if 0 <= self._editing_queue_idx < len(self._queue_jobs) else ''
+        has_wait = any(j['status'] == 'waiting' for j in self._queue_jobs)
+        self._s['queueItems'] = items
+        self.queueChanged.emit()
+        self.set(queueCount=len(items), hasWaitingQueue=has_wait, editingQueueIndex=self._editing_queue_idx, editingQueueName=edit_name)
+
+    def _mk7_missing_update(self):
+        return bool(self.ONLINE_PLAY_AVAILABLE and self.game and self.game.title_id in pipeline.MK7_TITLE_IDS and self._s.get('mk7Online')
+                    and (not self.update or self.update.version < 3072))
+
+    @Slot()
+    def addToQueue(self):
+        if not self.game:
+            return
+        if self._mk7_missing_update():
+            self.tell('Actualización v1.2 obligatoria', 'Mario Kart 7 con Online Pretendo requiere adjuntar su Actualización v1.2 antes de añadirlo a la cola.', 'warn')
+            return
+        if 0 <= self._editing_queue_idx < len(self._queue_jobs):
+            self.saveQueueEdit()
+            return
+        self._queue_jobs.append(self._build_job_snapshot())
+        self._sync_queue_view()
+
+    @Slot(int)
+    def editQueueItem(self, idx):
+        """Load a waiting queue item back into the main editor so the user can adjust extras, art, or options before building."""
+        if self._s['building'] or not (0 <= idx < len(self._queue_jobs)):
+            return
+        job = self._queue_jobs[idx]
+        if job['status'] != 'waiting':
+            return
+        if not os.path.isfile(job['game_path']):
+            self.tell('Archivo no encontrado', f'No se encuentra {os.path.basename(job["game_path"])}.', 'warn')
+            return
+        if not self.game or os.path.normcase(os.path.abspath(self.game.path)) != os.path.normcase(os.path.abspath(job['game_path'])):
+            self.open_game(job['game_path'], ask=False)
+            if not self.game:
+                return
+        # Restore exact snapshot settings (preserving auto-fetched art/release when job has none yet)
+        self.set_extra('update', self.open_dump(job['update_path']) if job.get('update_path') and os.path.isfile(job['update_path']) else None)
+        self.set_extra('dlc', self.open_dump(job['dlc_path']) if job.get('dlc_path') and os.path.isfile(job['dlc_path']) else None)
+        if job.get('mod') and os.path.exists(job['mod']):
+            what = job.get('mod_text', '').split('  ·  ')[0] if '  ·  ' in job.get('mod_text', '') else 'Mod'
+            self.set_extra('mod', job['mod'], what)
+        else:
+            self.set_extra('mod', None)
+        eff_art = job.get('art') if job.get('art') and os.path.isfile(job['art']) else self.art
+        eff_icon = job.get('raw_icon_art') if job.get('raw_icon_art') and os.path.isfile(job['raw_icon_art']) else self.icon_art
+        self.set_art(eff_art, eff_icon, remember=False)
+        self.set_pad_art(job.get('pad_art'), remember=False)
+        self.set_game_sound(job.get('game_sound'), remember=False)
+        self.set_save(job.get('save_in'), remember=False)
+        self.set(
+            gameName=job['name'],
+            maker=job.get('maker') or self._s['maker'],
+            releaseText=job.get('releaseText') or self._s['releaseText'],
+            artStyle=job.get('art_style', self._s['artStyle']),
+            bootSoundMode=job.get('boot_sound_mode') or self._s.get('bootSoundMode') or 'jingle',
+            outputFormat=job.get('output_format') or self._s.get('outputFormat') or 'wup',
+            mk7Online=bool(job.get('mk7_online', False)),
+            iconFromRom=bool(job.get('icon_from_rom', False)),
+        )
+        self.set(mk7NeedUpdate=self._mk7_missing_update())
+        self._editing_queue_idx = idx
+        self._sync_queue_view()
+
+    @Slot()
+    def saveQueueEdit(self):
+        if not self.game or not (0 <= self._editing_queue_idx < len(self._queue_jobs)):
+            self._editing_queue_idx = -1
+            self._sync_queue_view()
+            return
+        if self._mk7_missing_update():
+            self.tell('Actualización v1.2 obligatoria', 'Mario Kart 7 con Online Pretendo requiere adjuntar su Actualización v1.2.', 'warn')
+            return
+        self._queue_jobs[self._editing_queue_idx] = self._build_job_snapshot()
+        self._editing_queue_idx = -1
+        self._sync_queue_view()
+
+    @Slot()
+    def cancelQueueEdit(self):
+        self._editing_queue_idx = -1
+        self._sync_queue_view()
+
+    @Slot(int)
+    def removeFromQueue(self, idx):
+        if 0 <= idx < len(self._queue_jobs) and idx != self._queue_active:
+            self._queue_jobs.pop(idx)
+            if self._queue_active > idx:
+                self._queue_active -= 1
+            if self._editing_queue_idx == idx:
+                self._editing_queue_idx = -1
+            elif self._editing_queue_idx > idx:
+                self._editing_queue_idx -= 1
+            self._sync_queue_view()
+
+    @Slot(int, int)
+    def moveQueueItem(self, idx, delta):
+        nxt = idx + delta
+        if 0 <= idx < len(self._queue_jobs) and 0 <= nxt < len(self._queue_jobs):
+            if idx == self._queue_active or nxt == self._queue_active:
+                return
+            self._queue_jobs[idx], self._queue_jobs[nxt] = self._queue_jobs[nxt], self._queue_jobs[idx]
+            if self._editing_queue_idx == idx:
+                self._editing_queue_idx = nxt
+            elif self._editing_queue_idx == nxt:
+                self._editing_queue_idx = idx
+            self._sync_queue_view()
+
+    @Slot()
+    def clearQueue(self):
+        self._editing_queue_idx = -1
+        if self._s['building']:
+            self._queue_jobs = [j for i, j in enumerate(self._queue_jobs) if i == self._queue_active]
+            self._queue_active = 0 if self._queue_jobs else -1
+        else:
+            self._queue_jobs = []
+            self._queue_active = -1
+        self._sync_queue_view()
+
+    @Slot()
+    def runQueue(self):
+        if self._s['building']:
+            return
+        if 0 <= self._editing_queue_idx < len(self._queue_jobs):
+            self.saveQueueEdit()
+        nxt = next((i for i, j in enumerate(self._queue_jobs) if j['status'] == 'waiting'), -1)
+        if nxt < 0:
+            return
+        self.set(queueRunning=True)
+        self._start_queue_job(nxt)
+
+    def _start_queue_job(self, idx):
+        job = self._queue_jobs[idx]
+        out_fmt = job.get('output_format') or self._s.get('outputFormat') or 'wup'
+        if not self._s['rootOk'] or (out_fmt != 'homebrew' and not otp_ok(self.st.get('otp', ''))):
+            self.set(queueRunning=False)
+            self.tell('Faltan archivos requeridos', 'Verifica que engine y otp.bin estén configurados antes de iniciar la cola.', 'warn')
+            return
+        dest = job['dest'] or (self.st.get('card', '') if job['target'] == 'card' else self.st.get('folder', ''))
+        if not dest or not os.path.isdir(dest):
+            self.set(queueRunning=False)
+            self.tell('Destino no válido', 'Selecciona una carpeta WUP o tarjeta SD válida.', 'warn')
+            return
+        self.find_system(True)
+        if not dumps.have_system_archives(pipeline.ARCHIVES):
+            self.set(queueRunning=False)
+            self.tell('Faltan los archivos del sistema de 3DS', HELP['system'][1], 'warn')
+            return
+        self._queue_active = idx
+        job['status'] = 'running'
+        job['progress'] = 0.0
+        job['stageText'] = 'Iniciando...'
+        self._sync_queue_view()
+        argv = [sys.executable, '--pipeline'] if FROZEN else [sys.executable.replace('pythonw.exe', 'python.exe'), '-u', os.path.join(HERE, 'pipeline.py')]
+        argv += ['--game', job['game_path'], '--output-format', out_fmt, '--card' if job['target'] == 'card' else '--out', dest, '--keys', self.st['keys'], '--jobs', str(self._perf_jobs())]
+        if out_fmt != 'homebrew' or otp_ok(self.st.get('otp', '')):
+            argv += ['--otp', self.st['otp']]
+        if job['update_path']:
+            argv += ['--update', job['update_path']]
+        if job['dlc_path']:
+            argv += ['--dlc', job['dlc_path']]
+        if job['mod']:
+            argv += ['--mod', job['mod']]
+        argv += ['--art-style', job['art_style'], '--ui-lang', self._s['uiLang']]
+        if job['art']:
+            argv += ['--art', job['art']]
+        if job['art_style'] == 'console':
+            argv += ['--tdb', covers_folder()]
+        argv += ['--name', job['name'], '--publisher', job['maker']]
+        if job['icon_art']:
+            argv += ['--icon-art', job['icon_art']]
+        if job['pad_art']:
+            argv += ['--pad-art', job['pad_art']]
+        smode = job.get('boot_sound_mode') or self._s.get('bootSoundMode') or 'jingle'
+        argv += ['--boot-sound-mode', smode]
+        if smode == 'custom' and job['game_sound']:
+            argv += ['--boot-sound', job['game_sound']]
+        if job['save_in']:
+            argv += ['--save', job['save_in']]
+        self.log_lines, self.result, self.cancelled = [], None, False
+        stages = [i18n.tr_stage(n, self._s['uiLang']) for n, _ in pipeline.stages_for(out_fmt) if n != 'Copying' or job['target'] == 'card']
+        self.set(building=True, view='building', stages=stages, stage=0, failed=False, progress=0.0, detail='Iniciando...', log='')
+        self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace',
+                                     creationflags=NO_WINDOW, start_new_session=not WIN, env=dict(os.environ, PYTHONIOENCODING='utf-8'))
+        threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
+        self.timer.start(100)
 
     def set(self, **kw):
         self._s.update(kw)
@@ -384,18 +1537,42 @@ class App(QObject):
 
     @Slot(str)
     def setArtStyle(self, style):
-        """the start-up screens: the art as it is, or laid out as the Wii U's Virtual Console shows a game (tools/make_game_title.py, console_screens)"""
+        """the start-up screens: the art as it is ('picture'), or laid out as the Wii U's Virtual Console ('console')"""
+        if style == 'banner':
+            style = 'picture'
         if style not in ('picture', 'console'):
             return
         self.st['art_style'] = style
         save_settings(self.st)
         self.set(artStyle=style)
 
+    def _perf_jobs(self):
+        cpus = os.cpu_count() or 4
+        mode = self._s.get('perfMode', 'balanced')
+        if mode == 'conservative':
+            return max(1, cpus // 2)
+        if mode == 'max':
+            return max(1, cpus)
+        return max(2, cpus - 2)
+
+    @Slot(str)
+    def setPerfMode(self, mode):
+        if mode not in ('conservative', 'balanced', 'max'):
+            return
+        self.st['perf_mode'] = mode
+        save_settings(self.st)
+        self._s['perfMode'] = mode
+        self.set(perfMode=mode, perfJobs=self._perf_jobs())
+
     @Slot(bool)
     def setMk7Online(self, enabled):
+        if not self.ONLINE_PLAY_AVAILABLE:
+            self.set(mk7Online=False, mk7NeedUpdate=False)
+            return
         self.st['mk7_pretendo_online'] = bool(enabled)
         save_settings(self.st)
         self.set(mk7Online=bool(enabled))
+        self.set(mk7NeedUpdate=self._mk7_missing_update())
 
     @Slot(str)
     def setThemeMode(self, mode):
@@ -450,19 +1627,20 @@ class App(QObject):
             return
         try:
             decrypt.use_keys(self.st['keys'])
-            d.read_names()
+            d.read_names(self._s['uiLang'])
         except dumps.DumpError as e:
             self.tell('No se pudo leer este juego', str(e), 'error')
             return
         self.game, self.update, self.dlc, self.mod = d, None, None, None
+        self.rom_hq_icon = save_hq_rom_icon(d)
         info = pipeline.profile_for(d) or pipeline.derived(d)
         known = info['status'] in ('Plays', 'Complete')  # compat.json: tested on a real Wii U, or finished there
         overrides = self.st.get('metadata', {}).get(f'{d.title_id:016x}', {})
-        shown_name = overrides.get('name', info['name'])
+        shown_name = overrides.get('name') or d.name or info['name']
         shown_publisher = overrides.get('publisher', d.publisher or '')
         info['name'] = shown_name
         info['publisher'] = shown_publisher
-        self.set(hasGame=True, isMk7=(d.title_id in pipeline.MK7_TITLE_IDS), gameName=shown_name, maker=shown_publisher, releaseText='', known=known, badge=('Completo en Wii U' if info['status'] == 'Complete' else 'Jugable en Wii U') if known else 'Sin probar',
+        self.set(hasGame=True, hasRomIcon=bool(self.rom_hq_icon), isMk7=(d.title_id in pipeline.ONLINE_PLAY_TITLE_IDS), gameName=shown_name, maker=shown_publisher, releaseText='', known=known, badge=('Completo en Wii U' if info['status'] == 'Complete' else 'Jugable en Wii U') if known else 'Sin probar',
                  icon=icon_url(d.icon) if d.icon else '', meta=f'{d.product}  ·  {d.title_id:016X}  ·  {describe(d)}', view='form')
         self.set_extra('update', None)
         self.set_extra('dlc', None)
@@ -479,7 +1657,7 @@ class App(QObject):
         save = self.st.get('save_in', {}).get(f'{d.title_id:016x}')
         self.set_save(save if save and os.path.isdir(save) else None, remember=False)
         threading.Thread(target=self.fetch_release, args=(d,), daemon=True).start()
-        if saved is None:  # nothing chosen yet: its cover art, fetched off the window's thread
+        if saved is None or (saved and not os.path.isfile(saved)):  # nothing chosen yet (or stale path): fetch cover art
             threading.Thread(target=self.fetch_cover, args=(d, info['name']), daemon=True).start()
         self.refresh_files()
         self.remember_game(d, info['name'])
@@ -502,7 +1680,8 @@ class App(QObject):
         for g in self.st.get('library', []):
             art = (self.st.get('icon_art', {}).get(g['id']) or self.st.get('art', {}).get(g['id'])  # a square icon fills a tile best
                    or os.path.join(covers_dir, (covers.game_code(g['product']) or '-') + '.jpg'))
-            cover = QUrl.fromLocalFile(art).toString() if os.path.isfile(art) else ''
+            art_clean = strip_3ds_box_banner(art) if art and os.path.isfile(art) else ''
+            cover = QUrl.fromLocalFile(art_clean).toString() if art_clean and os.path.isfile(art_clean) else ''
             name = self.st.get('metadata', {}).get(g['id'], {}).get('name', g['name'])
             shown.append(dict(path=g['path'], name=name, icon=g['icon'], cover=cover, current=bool(self.game and self.game.path == g['path'])))
         self.set(library=shown)
@@ -525,10 +1704,13 @@ class App(QObject):
 
     def refresh_note(self):
         info = pipeline.profile_for(self.game)
-        if info:
-            note = f'Probado en una Wii U real: {info["note"][0].lower() + info["note"][1:]}'
+        raw_note = (info.get('note') or '').strip() if info else ''
+        if info and info.get('status') in ('Plays', 'Complete') and raw_note:
+            note = f'Probado en una Wii U real: {raw_note[0].lower() + raw_note[1:]}'
             if self.update:
                 note += ' Se probó sin su actualización: debería funcionar igual con ella, pero todavía nadie lo ha comprobado.'
+        elif info and info.get('status') in ('Plays', 'Complete'):
+            note = 'Probado en una Wii U real.'
         else:
             note = 'Todavía nadie ha probado este juego en una Wii U: puede que no inicie o que se detenga a mitad de la ejecución.'
         if self.mod:
@@ -623,6 +1805,7 @@ class App(QObject):
     def chooseIcon(self):
         path = self.ask_picture(f'Imagen cuadrada para el icono del menú de Wii U de {self._s["gameName"]}')
         if path:
+            self.set(iconFromRom=False)
             self.set_art(self.art, path)
 
     @Slot()
@@ -632,6 +1815,16 @@ class App(QObject):
     @Slot()
     def removeIcon(self):
         self.set_art(self.art, None)
+
+    @Slot(bool)
+    def setIconFromRom(self, from_rom):
+        """Toggle Wii U icon between the HD-upscaled 3DS ROM icon (True) and the cropped template/custom art (False)."""
+        self.set(iconFromRom=bool(from_rom))
+
+    @Slot()
+    def useRomIcon(self):
+        """Use the HD-upscaled original 3DS ROM icon as the Wii U Home Menu icon."""
+        self.set(iconFromRom=True)
 
     @Slot()
     def chooseBezel(self):
@@ -671,11 +1864,12 @@ class App(QObject):
 
     def set_pad_art(self, path, remember=True):
         """the GamePad's start-up screen of its own (tools/make_game_title.py, pad_art), remembered for the game"""
-        self.pad_art = path
+        clean_path = strip_3ds_box_banner(path) if path else None
+        self.pad_art = clean_path
         if self.game and remember:
             self.keep_for_game('pad_art', path)
-        self.set(padArtText=os.path.basename(path) if path else NO_PAD_ART, hasPadArt=bool(path),
-                 padArtUrl=QUrl.fromLocalFile(path).toString() if path else '')
+        self.set(padArtText=os.path.basename(path) if path else NO_PAD_ART, hasPadArt=bool(clean_path),
+                 padArtUrl=QUrl.fromLocalFile(clean_path).toString() if clean_path else '')
 
     @Slot()
     def editMetadata(self):
@@ -699,11 +1893,38 @@ class App(QObject):
         self.set(gameName=title, maker=publisher)
         self.refresh_library()
 
+    @Slot(str)
+    def setBootSoundMode(self, mode):
+        if mode not in ('vc', 'jingle', 'custom'):
+            return
+        if mode == 'custom' and not self.game_sound and self.game:
+            sound = os.path.join(GAME_SOUNDS, f'{self.game.title_id:016x}.btsnd')
+            if self.ask_sound(f'Sonido para reproducir al iniciar {self._s["gameName"]}', sound):
+                self.set_game_sound(sound)
+            else:
+                return
+        self.st['boot_sound_mode'] = mode
+        save_settings(self.st)
+        self.set(bootSoundMode=mode)
+
+    @Slot(str)
+    def setOutputFormat(self, fmt):
+        if fmt not in ('wup', 'homebrew'):
+            return
+        self.st['output_format'] = fmt
+        save_settings(self.st)
+        self.set(outputFormat=fmt)
+
     @Slot()
     def chooseGameSound(self):
+        if not self.game:
+            return
         sound = os.path.join(GAME_SOUNDS, f'{self.game.title_id:016x}.btsnd')
         if self.ask_sound(f'Sonido para reproducir al iniciar {self._s["gameName"]}', sound):
             self.set_game_sound(sound)
+            self.st['boot_sound_mode'] = 'custom'
+            save_settings(self.st)
+            self.set(bootSoundMode='custom')
 
     @Slot()
     def removeGameSound(self):
@@ -713,6 +1934,10 @@ class App(QObject):
             except OSError:
                 pass  # forgotten either way: the build goes back to the sound for every game
         self.set_game_sound(None)
+        if self._s.get('bootSoundMode') == 'custom':
+            self.st['boot_sound_mode'] = 'jingle'
+            save_settings(self.st)
+            self.set(bootSoundMode='jingle')
 
     def set_game_sound(self, path, remember=True):
         """the game's own start-up sound, a .btsnd made from the player's WAV (tools/make_boot_sound.py), remembered for the game"""
@@ -766,9 +1991,9 @@ class App(QObject):
             self.coverReady.emit(title_id, banner or '', icon or '')
 
     def fetch_release(self, game):
-        """Fetch release metadata even when the user already supplied custom artwork."""
+        """Fetch localized release metadata even when the user already supplied custom artwork."""
         try:
-            released = covers.released(game.product, covers_folder())
+            released = covers.released(game.product, covers_folder(), lang=self._s.get('uiLang', 'es'))
         except (OSError, ValueError):
             released = ''
         self.releaseReady.emit(f'{game.title_id:016x}', released)
@@ -791,7 +2016,9 @@ class App(QObject):
     def set_art(self, path, icon=None, remember=True, removed=False):
         """the pictures this game's start-up screens and Wii U Menu icon are made from, remembered for the game: path for both, or for the
         screens alone where icon is the icon's. removed: the player took the art away, remembered as '' so none is fetched again"""
-        self.art, self.icon_art = path, icon
+        clean_art = strip_3ds_box_banner(path) if path else None
+        clean_icon = strip_3ds_box_banner(icon) if icon else None
+        self.art, self.icon_art = clean_art, clean_icon
         if self.game and remember:
             title, arts, icons = f'{self.game.title_id:016x}', self.st.setdefault('art', {}), self.st.setdefault('icon_art', {})
             if path or removed:
@@ -804,9 +2031,9 @@ class App(QObject):
                 icons.pop(title, None)
             save_settings(self.st)
         url = lambda p: QUrl.fromLocalFile(p).toString() if p else ''  # noqa: E731
-        self.set(artText=source(path) if path else NO_ART, hasArt=bool(path or icon), artUrl=url(path),
-                 iconText=source(icon) if icon else NO_ICON_ART if path else NO_ART, hasIconArt=bool(icon), iconArtUrl=url(icon),
-                 tileUrl=url(icon or path))  # the Build page's tile: a square icon fills it best
+        self.set(artText=source(path) if path else NO_ART, hasArt=bool(clean_art or clean_icon), artUrl=url(clean_art),
+                 iconText=source(icon) if icon else NO_ICON_ART if path else NO_ART, hasIconArt=bool(clean_icon), iconArtUrl=url(clean_icon),
+                 tileUrl=url(clean_icon or clean_art))  # the Build page's tile: a square icon fills it best
         if remember:
             self.refresh_library()
 
@@ -871,6 +2098,7 @@ class App(QObject):
         text = f'{describe(d)}  ·  {os.path.basename(d.path)}' if d else 'Ninguno'  # the window cuts it to fit
         if kind == 'update':
             self.set(updateText=text, hasUpdate=d is not None)
+            self.set(mk7NeedUpdate=self._mk7_missing_update())
             if self.game:
                 self.refresh_note()
         else:
@@ -907,7 +2135,9 @@ class App(QObject):
 
     @Slot(str)
     def explain(self, what):
-        self.tell(*HELP[what])
+        lang = self._s.get('uiLang', 'en')
+        guides = i18n.HELP_GUIDES.get(lang, i18n.HELP_GUIDES['en'])
+        self.tell(*guides.get(what, HELP[what]))
 
     def import_system(self, folder):
         """the system archives from a folder into the ones every build takes (pipeline.ARCHIVES), once: they stay for the next games"""
@@ -982,11 +2212,14 @@ class App(QObject):
         if self._s['target'] == 'card':
             dest = f'{card}   {"Tarjeta de Wii U" if os.path.isdir(os.path.join(card, "wiiu")) else "Tarjeta SD"}' if card else 'No se detectó ninguna tarjeta SD'
         else:
-            dest = short(folder, 40) if folder else 'Selecciona una carpeta...'
+            dest = short(folder, 54) if folder else 'Selecciona una carpeta...'
         have = decrypt.have_keys(keys)
+        b9 = os.path.isfile(os.path.join(keys, 'boot9.bin')) if keys else False
+        sd = os.path.isfile(os.path.join(keys, 'seeddb.bin')) if keys else False
         system = dumps.have_system_archives(pipeline.ARCHIVES)
         source = short(self.st['system'], 26) if self.st.get('system') else ''
-        self.set(sysOk=system, sysText=(source or 'Configurados') if system else 'No configurados')  # short: the row has its pills beside it
+        self.set(sysOk=system, sysText=(source or 'Configurados') if system else 'No configurados',
+                 boot9Ok=b9 or have, seeddbOk=sd or have)  # short: the row has its pills beside it
         self.set(keysOk=have, keysNeeded=needed and not have,
                  keysText=short(keys, 26) if have else 'No configuradas' if needed else 'Solo para volcados cifrados',
                  otpOk=otp_ok(otp), otpText=short(otp, 26) if otp_ok(otp) else 'No seleccionado', destText=dest)
@@ -1004,8 +2237,7 @@ class App(QObject):
         except Exception:  # started() must run whatever happens to the connection
             pass
         threading.Thread(target=updater.started, daemon=True).start()  # it waits on the launch record's lock
-        if FROZEN and updater.tag_key(self._s['releaseTag']):  # a development build checks only when asked
-            self.auto_check.start()
+        self.auto_check.start()
 
     def set_aside(self, failed):
         """whether a release newer than this app failed to start here: older failures it has moved past aren't worth a note"""
@@ -1131,14 +2363,26 @@ class App(QObject):
     # ---- building
     @Slot()
     def build(self):
-        if not self.game or self._s['building'] or self._s['updateState'] == 'restarting':
+        if self._s['building'] or self._s['updateState'] == 'restarting':
+            return
+        # Unified Build button: if there are waiting items in the queue, run the queue automatically
+        if any(j['status'] == 'waiting' for j in self._queue_jobs):
+            if 0 <= self._editing_queue_idx < len(self._queue_jobs):
+                self.saveQueueEdit()
+            self.runQueue()
+            return
+        if not self.game:
+            return
+        if self._mk7_missing_update():
+            self.tell('Actualización v1.2 obligatoria', 'Mario Kart 7 con Online Pretendo requiere adjuntar su Actualización v1.2 antes de compilar.', 'warn')
             return
         if not self._s['rootOk']:
             self.tell('Falta el motor de compilación', 'La carpeta engine, junto a 3Dii U Builder.exe, contiene el recompilador y su cadena de herramientas. Vuelve a copiar '
                                                      'toda la carpeta 3Dii U Builder, incluida la carpeta engine.', 'error')
             return
-        if not otp_ok(self.st.get('otp', '')):
-            self.tell('Falta otp.bin', 'Selecciona el otp.bin de tu Wii U: debe tener exactamente 1024 bytes.', 'warn')
+        out_fmt = self._s.get('outputFormat') or 'wup'
+        if out_fmt != 'homebrew' and not otp_ok(self.st.get('otp', '')):
+            self.tell('Falta otp.bin', 'Selecciona el otp.bin de tu Wii U (1024 bytes), o cambia el formato a Homebrew (.wuhb).', 'warn')
             return
         dest = self.st.get('card', '') if self._s['target'] == 'card' else self.st.get('folder', '')
         if not dest or not os.path.isdir(dest):
@@ -1150,32 +2394,35 @@ class App(QObject):
             return
         save_settings(self.st)
         argv = [sys.executable, '--pipeline'] if FROZEN else [sys.executable.replace('pythonw.exe', 'python.exe'), '-u', os.path.join(HERE, 'pipeline.py')]
-        argv += ['--game', self.game.path, '--otp', self.st['otp'], '--card' if self._s['target'] == 'card' else '--out', dest, '--keys', self.st['keys']]
+        argv += ['--game', self.game.path, '--output-format', out_fmt, '--card' if self._s['target'] == 'card' else '--out', dest, '--keys', self.st['keys'], '--jobs', str(self._perf_jobs())]
+        if out_fmt != 'homebrew' or otp_ok(self.st.get('otp', '')):
+            argv += ['--otp', self.st['otp']]
         for kind in ('update', 'dlc'):
             if getattr(self, kind):
                 argv += [f'--{kind}', getattr(self, kind).path]
         if self.mod:
             argv += ['--mod', self.mod]
-        argv += ['--art-style', self._s['artStyle']]
+        argv += ['--art-style', self._s['artStyle'], '--ui-lang', self._s['uiLang']]
         if self.art:
             argv += ['--art', self.art]
         if self._s['artStyle'] == 'console':
             argv += ['--tdb', covers_folder()]
         argv += ['--name', self._s['gameName'], '--publisher', self._s['maker']]
-        if self.icon_art:
-            argv += ['--icon-art', self.icon_art]
+        eff_icon_art = self.rom_hq_icon if self._s['iconFromRom'] else (self.icon_art or self.art or self.rom_hq_icon)
+        if eff_icon_art and os.path.isfile(eff_icon_art):
+            argv += ['--icon-art', eff_icon_art]
         if self.bezel:
             argv += ['--pad-bezel', self.bezel]
         if self.pad_art:
             argv += ['--pad-art', self.pad_art]
-        if self.game_sound:
+        smode = self._s.get('bootSoundMode') or 'jingle'
+        argv += ['--boot-sound-mode', smode]
+        if smode == 'custom' and self.game_sound:
             argv += ['--boot-sound', self.game_sound]
         if self.save_in:
             argv += ['--save', self.save_in]
-        if self._s['isMk7'] and self._s['mk7Online']:
-            argv += ['--mk7-online']
         self.log_lines, self.result, self.cancelled = [], None, False
-        stages = [n for n, _ in pipeline.STAGES if n != 'Copiando' or self._s['target'] == 'card']
+        stages = [i18n.tr_stage(n, self._s['uiLang']) for n, _ in pipeline.stages_for(out_fmt) if n != 'Copying' or self._s['target'] == 'card']
         self.set(building=True, view='building', stages=stages, stage=0, failed=False, progress=0.0, detail='Iniciando...', log='')
         self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace',
                                      creationflags=NO_WINDOW, start_new_session=not WIN, env=dict(os.environ, PYTHONIOENCODING='utf-8'))
@@ -1189,7 +2436,7 @@ class App(QObject):
         self.lines.put(None)
 
     def poll(self):
-        done, logged = False, False
+        done, logged, queue_dirty = False, False, False
         try:
             while True:
                 line = self.lines.get_nowait()
@@ -1197,11 +2444,21 @@ class App(QObject):
                     done = True
                     break
                 if line.startswith('@stage '):
-                    name = line[7:]
+                    name = i18n.tr_stage(line[7:], self._s['uiLang'])
                     if name in self._s['stages']:
                         self.set(stage=self._s['stages'].index(name))
+                    if 0 <= self._queue_active < len(self._queue_jobs):
+                        if self._queue_jobs[self._queue_active]['stageText'] != name:
+                            self._queue_jobs[self._queue_active]['stageText'] = name
+                            queue_dirty = True
                 elif line.startswith('@progress '):
-                    self.set(progress=float(line.split()[1]) / 100)  # the pipeline's 0-100; the window's bars go 0 to 1
+                    p = float(line.split()[1]) / 100
+                    self.set(progress=p)  # the pipeline's 0-100; the window's bars go 0 to 1
+                    if 0 <= self._queue_active < len(self._queue_jobs):
+                        prev = self._queue_jobs[self._queue_active].get('progress', 0.0)
+                        if abs(p - prev) >= 0.005 or p in (0.0, 1.0):
+                            self._queue_jobs[self._queue_active]['progress'] = p
+                            queue_dirty = True
                 elif line.startswith(('@done ', '@error ')):
                     self.result = line
                 else:
@@ -1211,24 +2468,117 @@ class App(QObject):
                         self.set(detail=short(line.strip(), 96, end=True))
         except queue.Empty:
             pass
+        if queue_dirty:
+            self._sync_queue_view()
         if logged:
             self._s['log'] = '\n'.join(self.log_lines[-500:])
             self.logChanged.emit()
         if not done:
             return
         self.timer.stop()
+        if 0 <= self._queue_active < len(self._queue_jobs):
+            job = self._queue_jobs[self._queue_active]
+            if self.result and self.result.startswith('@done '):
+                job['status'] = 'done'
+                job['progress'] = 1.0
+                job['stageText'] = 'OK'
+            elif self.cancelled:
+                job['status'] = 'waiting'
+                job['progress'] = 0.0
+                job['stageText'] = ''
+            else:
+                job['status'] = 'failed'
+                job['stageText'] = 'Error'
+            self._queue_active = -1
+            self._sync_queue_view()
+            if not self.cancelled and self._s['queueRunning']:
+                nxt = next((i for i, j in enumerate(self._queue_jobs) if j['status'] == 'waiting'), -1)
+                if nxt >= 0:
+                    self._start_queue_job(nxt)
+                    return
+            self.set(queueRunning=False)
         if self.result and self.result.startswith('@done '):
+            self._clear_error_log()
             where = self.result[6:]
+            is_wuhb = where.lower().endswith('.wuhb') or (self._s.get('outputFormat') == 'homebrew')
             msg = (f'{self._s["gameName"]} se guardó en tu tarjeta SD, en install\\{os.path.basename(where)}. Inserta la tarjeta en tu Wii U e instálalo con WUP '
                    f'Installer GX2.' if self._s['target'] == 'card' else
-                   f'El paquete WUP se guardó en {where}. Cópialo a la carpeta install de tu tarjeta SD e instálalo con WUP Installer GX2.')
-            self.set(building=False, view='done', stage=len(self._s['stages']), where=where,
-                     resultText=msg + ' Si ya tenías instalada una versión anterior de este juego, elimínala primero desde la consola.')
+                   f'El paquete se guardó en {where}.')
+            self.set(building=False, view='done', stage=len(self._s['stages']), where=where, ttWuhbOnly=is_wuhb,
+                     resultText=msg)
+            self._reset_after_build()
+            self.buildsCompleted.emit()
         elif self.cancelled:
             self.set(building=False, view='form')
         else:
+            err_msg = self.result[7:] if self.result else 'La compilación se detuvo sin código de éxito.'
+            self._write_error_log(err_msg)
             self.set(building=False, view='failed', failed=True,
-                     resultText=self.result[7:] if self.result else 'La compilación se detuvo. Pulsa «Detalles» para ver el registro.')
+                     resultText=err_msg)
+
+    def _reset_after_build(self):
+        """Clear both the build queue and the compiler form once compilation finishes and hands off to Wii U Transfer Tools."""
+        self._queue_jobs = []
+        self._queue_active = -1
+        self._editing_queue_idx = -1
+        self.game = None
+        self.update = self.dlc = self.mod = None
+        self.art = self.icon_art = self.pad_art = self.bezel = self.game_sound = self.save_in = None
+        self.rom_hq_icon = None
+        self._sync_queue_view()
+        self.set(
+            hasGame=False, hasRomIcon=False, gameName='', maker='', badge='', known=False,
+            icon='', meta='', releaseText='',
+            updateText='Ninguno', hasUpdate=False, dlcText='Ninguno', hasDlc=False,
+            modText='Ninguno', hasMod=False,
+            artText=NO_ART, hasArt=False, artUrl='',
+            iconText=NO_ART, hasIconArt=False, iconArtUrl='', tileUrl='',
+            padArtText=NO_PAD_ART, hasPadArt=False, padArtUrl='',
+            gameSoundText=NO_GAME_SOUND, hasGameSound=False,
+            saveText=NO_SAVE, hasSave=False,
+            isMk7=False, mk7NeedUpdate=False, iconFromRom=False,
+            view='form', building=False, progress=0.0, detail='',
+        )
+
+    def _clear_error_log(self):
+        """Remove root log.txt once a build succeeds."""
+        for p in (error_log_path(), os.path.join(os.environ.get('THREEDII_WORK') or pipeline.WORK, 'log.txt')):
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+            except OSError:
+                pass
+
+    def _write_error_log(self, error_msg):
+        """Write a complete diagnostic log.txt in the app root folder when a build fails."""
+        stage_idx = self._s.get('stage', -1)
+        stages = self._s.get('stages', [])
+        stage_name = stages[stage_idx] if 0 <= stage_idx < len(stages) else 'Desconocida'
+        header = [
+            f'=== {APP} {VERSION} — Registro de error ===',
+            f'Fecha:        {datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}',
+            f'Sistema:      {platform.platform()} ({platform.machine()})',
+            f'Juego:        {self._s.get("gameName", "")} ({self._s.get("meta", "")})',
+            f'Archivo ROM:  {self.game.path if self.game else "-"}',
+            f'Actualización:{self.update.path if self.update else "Ninguna"}',
+            f'DLC:          {self.dlc.path if self.dlc else "Ninguno"}',
+            f'Mod:          {self.mod or "Ninguno"}',
+            f'Partida 3DS:  {self.save_in or "Ninguna"}',
+            f'Estilo arte:  {self._s.get("artStyle", "")} | Icono ROM: {self._s.get("iconFromRom", False)}',
+            f'Destino:      {self._s.get("target", "")} -> {self._s.get("destText", "")}',
+            f'Etapa fallo:  {stage_name} ({round(self._s.get("progress", 0.0) * 100)}%)',
+            f'Error:        {error_msg}',
+            '',
+            '--- Salida completa del compilador ---',
+        ]
+        body = '\n'.join(header + self.log_lines) + '\n'
+        for path in (error_log_path(), os.path.join(os.environ.get('THREEDII_WORK') or pipeline.WORK, 'log.txt')):
+            try:
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write(body)
+                return
+            except OSError:
+                continue
 
     @Slot()
     def cancel(self):
@@ -1259,6 +2609,366 @@ class App(QObject):
         """the app is quitting: a build and an update download stop with it"""
         self.cancel()
         self.cancelUpdate()
+        self._tt_cancel.set()
+        if self._tt_server:
+            self._tt_server.stop()
+        if self._tt_android_http:
+            self._tt_android_http.stop()
+
+    # ---- Wii U Transfer Tools (Network NFSA server, USB, SD, Android & SD Installer)
+    def _tt_effective_dirs(self):
+        """Return directories scanned by Wii U Transfer Tools.
+        If user picked a temporary folder inside Transfer Tools, use only that folder temporarily.
+        Otherwise, automatically include the compiler's output folder, the default root Builds folder, and SD card."""
+        if self._tt_temp_dir and os.path.isdir(self._tt_temp_dir):
+            return [self._tt_temp_dir]
+        raw = [self.st.get('folder', ''), default_builds_dir(), self.st.get('card', '')]
+        out = []
+        seen = set()
+        for d in raw:
+            if d and os.path.isdir(d):
+                k = os.path.normcase(os.path.abspath(d))
+                if k not in seen:
+                    seen.add(k)
+                    out.append(d)
+        if not out:
+            def_dir = default_builds_dir()
+            try:
+                os.makedirs(def_dir, exist_ok=True)
+            except OSError:
+                pass
+            out.append(def_dir)
+        return out
+
+    def _enrich_tt_thumbs(self, pkgs):
+        """Attach game cover/icon thumbnails to compiled WUP packages."""
+        cdir = covers_folder()
+        lib = self.st.get('library', [])
+        lib_by_plain = {}
+        for g in lib:
+            art = (self.st.get('icon_art', {}).get(g['id']) or self.st.get('art', {}).get(g['id'])
+                   or os.path.join(cdir, (covers.game_code(g.get('product', '')) or '-') + '.jpg'))
+            thumb = QUrl.fromLocalFile(art).toString() if art and os.path.isfile(art) else g.get('icon', '')
+            if thumb:
+                lib_by_plain[covers.plain(g.get('name', ''))] = thumb
+        compat_by_wup = {}
+        for pid, info in self._compat_raw.items():
+            if not pid.startswith('_') and isinstance(info, dict) and info.get('title_id'):
+                compat_by_wup[info['title_id'].upper()] = (pid, info.get('name', ''))
+        cat_by_plain = {covers.plain(c['name']): (c['code'], c.get('creg', 'US')) for c in self._catalog_raw if c.get('name') and c.get('code')}
+        for p in pkgs:
+            thumb = ''
+            wup_tid = (p.get('wup_tid') or '').upper()
+            cname = p.get('name', '').replace('_', ' ')
+            plain_nm = covers.plain(cname)
+            if plain_nm in lib_by_plain:
+                thumb = lib_by_plain[plain_nm]
+            if not thumb and wup_tid in compat_by_wup:
+                _pid, nm = compat_by_wup[wup_tid]
+                pn = covers.plain(nm)
+                if pn in lib_by_plain:
+                    thumb = lib_by_plain[pn]
+                elif pn in cat_by_plain:
+                    code, creg = cat_by_plain[pn]
+                    thumb = self._thumb_for_code(code, cdir, creg)
+            if not thumb and plain_nm in cat_by_plain:
+                code, creg = cat_by_plain[plain_nm]
+                thumb = self._thumb_for_code(code, cdir, creg)
+            if not thumb and plain_nm:
+                # Partial match fallback for shortened folder names (e.g. "BOXBOY" -> "BOXBOY!")
+                for k, (code, creg) in cat_by_plain.items():
+                    if k.startswith(plain_nm) or plain_nm.startswith(k):
+                        if min(len(k), len(plain_nm)) >= 5:
+                            thumb = self._thumb_for_code(code, cdir, creg)
+                            break
+            p['thumb'] = thumb
+        return pkgs
+
+    @Slot()
+    def refreshTransferTools(self):
+        dirs = self._tt_effective_dirs()
+        display_src = self._tt_temp_dir if (self._tt_temp_dir and os.path.isdir(self._tt_temp_dir)) else (self.st.get('folder') or default_builds_dir())
+        using_temp = bool(self._tt_temp_dir and os.path.isdir(self._tt_temp_dir))
+        def worker():
+            try:
+                pkgs = self._enrich_tt_thumbs(transfer_tools.scan_wup_packages_multi(dirs))
+            except Exception:
+                pkgs = []
+            try:
+                drives = transfer_tools.detect_removable_drives()
+            except Exception:
+                drives = []
+            try:
+                androids = transfer_tools.detect_android_devices()
+            except Exception:
+                androids = []
+            try:
+                ip = transfer_tools.get_local_ip()
+            except Exception:
+                ip = '127.0.0.1'
+            self.ttEvent.emit('scan', dict(src=display_src, using_temp=using_temp, pkgs=pkgs, drives=drives, androids=androids, ip=ip))
+            latest = transfer_tools.fetch_latest_release()
+            qr_path = ''
+            if latest.get('apk_url') and latest.get('apk_url') != transfer_tools.ANDROID_APK_URL:
+                qr_path = transfer_tools.ensure_qr_for_url(latest['apk_url'], covers_folder())
+            self.ttEvent.emit('latest', dict(version=latest.get('version', transfer_tools.DEFAULT_TT_VERSION),
+                                             apk_url=latest.get('apk_url', transfer_tools.ANDROID_APK_URL),
+                                             qr_path=qr_path))
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot()
+    def chooseTransferSourceDir(self):
+        """Temporarily browse another folder inside Wii U Transfer Tools without altering the compiler's saved output folder."""
+        start = self._tt_temp_dir or self.st.get('folder') or default_builds_dir()
+        p = QFileDialog.getExistingDirectory(None, self._s['tr'].get('tt_source_dir', 'Compiled games folder (WUP)'), start)
+        if p and os.path.isdir(p):
+            self._tt_temp_dir = p
+            self.set(ttSourceDir=p, ttUsingTempDir=True, ttDoneText='', ttErrorText='')
+            if self._tt_server and self._tt_server.is_running:
+                self._tt_server.set_root(p, extra_roots=[])
+            self.refreshTransferTools()
+
+    @Slot()
+    def resetTransferSourceDir(self):
+        """Return Wii U Transfer Tools to automatic detection (compiler folder + default Builds folder)."""
+        self._tt_temp_dir = ''
+        dirs = self._tt_effective_dirs()
+        self.set(ttSourceDir=self.st.get('folder') or default_builds_dir(), ttUsingTempDir=False, ttDoneText='', ttErrorText='')
+        if self._tt_server and self._tt_server.is_running and dirs:
+            self._tt_server.set_root(dirs[0], extra_roots=dirs[1:])
+        self.refreshTransferTools()
+
+    @Slot('QVariantList')
+    def toggleTransferServer(self, selected_names):
+        if self._tt_server and self._tt_server.is_running:
+            self._tt_timer.stop()
+            self._tt_server.stop()
+            self.set(ttServerRunning=False, ttClients=0, ttSpeedText='0 MB/s', ttCurrentPkg='')
+            return
+        dirs = self._tt_effective_dirs()
+        if not dirs:
+            self.set(ttErrorText=self._s['tr'].get('tt_no_pkgs', 'No compiled WUP packages found.'))
+            return
+        allowed = set(str(n) for n in (selected_names or []) if n)
+        try:
+            self._tt_server = transfer_tools.TransferServer(
+                dirs[0], tcp_port=transfer_tools.TCP_PORT,
+                allowed_names=allowed or None, extra_roots=dirs[1:],
+            )
+            self._tt_server.start()
+            self._tt_timer.start()
+            self.set(ttServerRunning=True, ttLocalIp=transfer_tools.get_local_ip(), ttClients=0, ttSpeedText='0 MB/s', ttCurrentPkg='', ttErrorText='', ttDoneText='')
+        except OSError as e:
+            self.set(ttServerRunning=False, ttErrorText=str(e))
+
+    def _poll_tt_server(self):
+        if not self._tt_server or not self._tt_server.is_running:
+            self._tt_timer.stop()
+            return
+        st = self._tt_server.get_stats(reset_window=True)
+        mb_s = st['bytes_sent_window'] / (0.8 * 1024 * 1024)
+        self.set(ttClients=st['client_count'], ttSpeedText=f'{mb_s:.1f} MB/s', ttCurrentPkg=st['current_pkg'])
+
+    @Slot(str)
+    def selectUsbDrive(self, path):
+        self.set(ttSelectedUsb=path, ttErrorText='', ttDoneText='')
+
+    @Slot()
+    def chooseUsbDest(self):
+        p = QFileDialog.getExistingDirectory(None, self._s['tr'].get('tt_dest_usb', 'USB Drive'), self._s.get('ttSelectedUsb', ''))
+        if p:
+            self.set(ttSelectedUsb=p, ttErrorText='', ttDoneText='')
+
+    @Slot(str)
+    def selectSdDrive(self, path):
+        self.set(ttSelectedSd=path, ttErrorText='', ttDoneText='')
+
+    @Slot()
+    def chooseSdDest(self):
+        p = QFileDialog.getExistingDirectory(None, self._s['tr'].get('tt_dest_sd', 'SD Card'), self._s.get('ttSelectedSd', ''))
+        if p:
+            self.set(ttSelectedSd=p, ttErrorText='', ttDoneText='')
+
+    @Slot(str)
+    def selectAndroidDevice(self, dev_id):
+        self.set(ttSelectedAndroidId=dev_id, ttManualAndroidDir='', ttErrorText='', ttDoneText='')
+
+    @Slot()
+    def chooseAndroidManualDir(self):
+        p = QFileDialog.getExistingDirectory(None, self._s['tr'].get('tt_dest_android', 'Android'), self._s.get('ttManualAndroidDir', ''))
+        if p:
+            self.set(ttManualAndroidDir=p, ttSelectedAndroidId='', ttErrorText='', ttDoneText='')
+
+    def _resolve_pkg_paths(self, selected_paths):
+        paths = [str(p) for p in (selected_paths or []) if p and os.path.isdir(str(p))]
+        if not paths:
+            paths = [p['path'] for p in self._s.get('ttPackages', []) if p.get('path') and os.path.isdir(p['path'])]
+        return paths
+
+    def _start_copy_job(self, paths, mode, dest_info):
+        if self._s['ttBusy']:
+            return
+        if not paths:
+            self.set(ttErrorText=self._s['tr'].get('tt_no_pkgs', 'No compiled WUP packages found.'))
+            return
+        self._tt_cancel.clear()
+        self.set(ttBusy=True, ttProgress=0.0, ttStatusText='', ttDoneText='', ttErrorText='')
+
+        def worker():
+            try:
+                def prog(frac, name):
+                    self.ttEvent.emit('progress', (frac, name))
+                if mode == 'android':
+                    transfer_tools.copy_packages_to_android(paths, dest_info, prog, self._tt_cancel)
+                else:
+                    transfer_tools.copy_packages_to_install(paths, dest_info['path'], prog, self._tt_cancel)
+                if self._tt_cancel.is_set():
+                    self.ttEvent.emit('cancelled', None)
+                else:
+                    self.ttEvent.emit('done', mode)
+            except Exception as e:
+                self.ttEvent.emit('error', str(e))
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot('QVariantList')
+    def sendToUsb(self, selected_paths):
+        dest = self._s.get('ttSelectedUsb', '')
+        if not dest or not os.path.isdir(dest):
+            self.set(ttErrorText=self._s['tr'].get('tt_no_drive', 'Select a USB drive'))
+            return
+        self._start_copy_job(self._resolve_pkg_paths(selected_paths), 'usb', {'path': dest})
+
+    @Slot('QVariantList')
+    def sendToSd(self, selected_paths):
+        dest = self._s.get('ttSelectedSd', '')
+        if not dest or not os.path.isdir(dest):
+            self.set(ttErrorText=self._s['tr'].get('tt_no_drive', 'Select an SD card'))
+            return
+        self._start_copy_job(self._resolve_pkg_paths(selected_paths), 'sd', {'path': dest})
+
+    @Slot('QVariantList')
+    def sendToAndroid(self, selected_paths):
+        manual = self._s.get('ttManualAndroidDir', '')
+        if manual and os.path.isdir(manual):
+            self._start_copy_job(self._resolve_pkg_paths(selected_paths), 'android', {'kind': 'folder', 'path': manual})
+            return
+        sel_id = self._s.get('ttSelectedAndroidId', '')
+        dev = next((d for d in self._s.get('ttAndroidDevices', []) if d.get('id') == sel_id), None)
+        if not dev and self._s.get('ttAndroidDevices'):
+            dev = self._s['ttAndroidDevices'][0]
+        if dev:
+            self._start_copy_job(self._resolve_pkg_paths(selected_paths), 'android', dev)
+            return
+        # No Android auto-detected: immediately open native folder picker so the user can pick their device/folder in 1 click
+        p = QFileDialog.getExistingDirectory(None, self._s['tr'].get('tt_dest_android', 'Target Android Device'), '')
+        if p and os.path.isdir(p):
+            self.set(ttManualAndroidDir=p, ttSelectedAndroidId='', ttErrorText='', ttDoneText='')
+            self._start_copy_job(self._resolve_pkg_paths(selected_paths), 'android', {'kind': 'folder', 'path': p})
+
+    @Slot('QVariantList')
+    def toggleAndroidWifiShare(self, selected_paths):
+        if self._tt_android_http and self._tt_android_http.is_running:
+            self._tt_android_http.stop()
+            self._tt_android_http = None
+            self.set(ttAndroidWifiRunning=False, ttAndroidWifiUrl='', ttAndroidWifiQrUrl='')
+            return
+        paths = self._resolve_pkg_paths(selected_paths)
+        if not paths:
+            self.set(ttErrorText=self._s['tr'].get('tt_no_pkgs', 'No compiled WUP packages found.'))
+            return
+        try:
+            srv = transfer_tools.AndroidHttpServer(paths, port=transfer_tools.ANDROID_HTTP_PORT)
+            url = srv.start()
+            self._tt_android_http = srv
+            self.set(ttAndroidWifiRunning=True, ttAndroidWifiUrl=url, ttAndroidWifiQrUrl='', ttErrorText='', ttDoneText='')
+
+            def make_qr():
+                qr_p = transfer_tools.ensure_qr_for_url(url, covers_folder())
+                if qr_p and os.path.isfile(qr_p):
+                    self.ttEvent.emit('android_qr', QUrl.fromLocalFile(qr_p).toString())
+            threading.Thread(target=make_qr, daemon=True).start()
+        except OSError as e:
+            self.set(ttAndroidWifiRunning=False, ttErrorText=str(e))
+
+    @Slot()
+    def openCompiledFolder(self):
+        dirs = self._tt_effective_dirs()
+        target = dirs[0] if dirs else default_builds_dir()
+        if os.path.isdir(target):
+            if WIN:
+                os.startfile(target)
+            else:
+                subprocess.Popen(['xdg-open', target])
+
+    @Slot()
+    def cancelTransferCopy(self):
+        self._tt_cancel.set()
+
+    @Slot()
+    def installTransferToolsToSd(self):
+        if self._s['ttSdInstalling']:
+            return
+        drives = transfer_tools.detect_removable_drives()
+        wiiu_sd = next((d['path'] for d in drives if d.get('is_wiiu_sd')), '') or self._s.get('ttSelectedSd', '')
+        if not wiiu_sd or not os.path.isdir(wiiu_sd):
+            wiiu_sd = QFileDialog.getExistingDirectory(None, self._s['tr'].get('tt_pick_sd_title', 'Select your Wii U SD card'), '')
+        if not wiiu_sd or not os.path.isdir(wiiu_sd):
+            return
+        self.set(ttSdInstalling=True, ttSdInstallMsg=self._s['tr'].get('tt_installing_sd', 'Installing Wii U Transfer Tools to SD card...'))
+
+        def worker():
+            try:
+                ver = transfer_tools.install_wiiu_transfer_tools_to_sd(wiiu_sd)
+                self.ttEvent.emit('sd_ok', ver)
+            except Exception as e:
+                self.ttEvent.emit('sd_err', str(e))
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(str, object)
+    def _on_tt_event(self, kind, val):
+        tr = self._s['tr']
+        if kind == 'scan':
+            drives = val['drives']
+            androids = val['androids']
+            usb_cur = self._s.get('ttSelectedUsb', '')
+            if not usb_cur or not os.path.isdir(usb_cur):
+                non_sd = [d['path'] for d in drives if not d.get('is_wiiu_sd')]
+                usb_cur = non_sd[0] if non_sd else (drives[0]['path'] if drives else '')
+            sd_cur = self._s.get('ttSelectedSd', '')
+            if not sd_cur or not os.path.isdir(sd_cur):
+                wiiu_sds = [d['path'] for d in drives if d.get('is_wiiu_sd')]
+                sd_cur = wiiu_sds[0] if wiiu_sds else (drives[0]['path'] if drives else '')
+            and_id = self._s.get('ttSelectedAndroidId', '')
+            if not any(d.get('id') == and_id for d in androids):
+                and_id = androids[0]['id'] if androids else ''
+            self.set(
+                ttSourceDir=val['src'], ttUsingTempDir=bool(val.get('using_temp', False)),
+                ttPackages=val['pkgs'], ttDrives=drives,
+                ttSelectedUsb=usb_cur, ttSelectedSd=sd_cur,
+                ttAndroidDevices=androids, ttSelectedAndroidId=and_id, ttLocalIp=val['ip'],
+            )
+        elif kind == 'progress':
+            frac, name = val
+            self.set(ttProgress=float(frac), ttStatusText=name)
+        elif kind == 'done':
+            msg = tr.get('tt_done_android') if val == 'android' else tr.get('tt_done_wiiu')
+            self.set(ttBusy=False, ttProgress=1.0, ttStatusText='', ttDoneText=msg, ttErrorText='')
+        elif kind == 'cancelled':
+            self.set(ttBusy=False, ttProgress=0.0, ttStatusText='')
+        elif kind == 'error':
+            self.set(ttBusy=False, ttErrorText=str(val))
+        elif kind == 'sd_ok':
+            ver_txt = f' (v{val})' if isinstance(val, str) and val and not (':' in val or '\\' in val) else ''
+            self.set(ttSdInstalling=False, ttSdInstallMsg=tr.get('tt_installed_sd_ok', 'Wii U Transfer Tools installed on SD card.') + ver_txt)
+        elif kind == 'sd_err':
+            self.set(ttSdInstalling=False, ttSdInstallMsg=str(val))
+        elif kind == 'latest':
+            upd = dict(ttLatestVersion=val['version'], androidApkUrl=val['apk_url'])
+            if val.get('qr_path') and os.path.isfile(val['qr_path']):
+                upd['qrAndroidUrl'] = QUrl.fromLocalFile(val['qr_path']).toString()
+            self.set(**upd)
+        elif kind == 'android_qr':
+            self.set(ttAndroidWifiQrUrl=str(val))
 
 
 def window_qml(layout):
@@ -1279,28 +2989,47 @@ def place(win):
     win.setGeometry(area.x() + (area.width() - w) // 2, area.y() + (area.height() - h) // 2, w, h)
 
 
+def _build_app_icon():
+    ico = QIcon()
+    for sz in (16, 24, 32, 48, 64, 128, 256):
+        ico.addPixmap(QPixmap.fromImage(draw_icon(sz)))
+    return ico
+
+
 def create(argv=None):
     """the application, its window and the App behind it, not yet running"""
+    if WIN:
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('3DiiU.Builder.MOD.2.1')
+        except Exception:
+            pass
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     qt = QApplication(argv or sys.argv)
     qt.setApplicationName(APP)
-    qt.setWindowIcon(QIcon(QPixmap.fromImage(draw_icon(256))))
-    if WIN:
-        import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('3DiiU.Builder')  # the taskbar shows this app's icon, not Python's
+    _families = set(QFontDatabase.families())
+    _ui_font = next((f for f in ('Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Noto Sans') if f in _families), '')
+    if _ui_font:
+        fnt = QFont(_ui_font, 10)
+        fnt.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+        qt.setFont(fnt)
+    app_icon = _build_app_icon()
+    qt.setWindowIcon(app_icon)
     state = App()
     qt.applicationStateChanged.connect(state.came_back)
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty('app', state)
     engine.rootContext().setContextProperty('T', theme())
-    engine.rootContext().setContextProperty('appIcon', png_url(draw_icon(512)))  # the rail shows it at 162: 512 stays sharp up to a 4K window
-    engine.load(window_qml(state.st.get('layout')))
+    logo_file = os.path.join(HERE, 'logo_256.png')
+    engine.rootContext().setContextProperty('appIcon', QUrl.fromLocalFile(logo_file).toString() if os.path.isfile(logo_file) else png_url(draw_icon(512)))
+    engine.load(QUrl.fromLocalFile(os.path.join(HERE, 'ui', 'Main.qml')))
     if not engine.rootObjects():  # the saved layout's window didn't load: the modern one, so the app always shows one
         state.st['layout'] = 'modern'
         save_settings(state.st)
         engine.load(window_qml('modern'))
     for win in engine.rootObjects():  # its first frame on screen is when it has really been shown (App.windowShown)
         quick = shiboken6.wrapInstance(shiboken6.getCppPointer(win)[0], QQuickWindow)
+        quick.setIcon(app_icon)
         # it comes at every frame, from the render thread: windowShown ends the connection at the first
         state.frames = quick.frameSwapped.connect(state.windowShown, Qt.ConnectionType.QueuedConnection)
     return qt, engine, state
@@ -1312,7 +3041,7 @@ def run():
         return 1
     win = engine.rootObjects()[0]  # loaded hidden, so a check can load it without showing it
     place(win)
-    win.show()
+    win.showMaximized()
 
     def swap(layout):  # the other window, shown before this one goes, so the app never has no window
         old = engine.rootObjects()[-1]
