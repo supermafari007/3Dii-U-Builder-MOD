@@ -69,9 +69,9 @@ Partiendo de la base creada por el proyecto original **3Dii U Builder**, esta ed
 - **Suite 100% nativa multiplataforma:** Compilaciones nativas para **Windows**, **macOS (Intel y Apple Silicon)** con instalador `.dmg` Retina con flecha hacia `Applications`, y **Linux (`x86_64`)** en formato `.deb`/`.zip` sin depender de Wine ni Proton. Detección automática del idioma del sistema (8 idiomas, respetando el cambio manual del usuario), inicio maximizado y actualizador automático multiplataforma.
 - **Motor de compilación acelerado:** Preprocesado GCC en una sola pasada (`objcache`), ordenamiento LPT (archivos grandes primero), lotes de 32 shaders, caché persistente de shaders de 512 MB (`shadercache`) y selector de **Rendimiento del Compilador** (*Conservador / Balanceado / Máximo*) en Ajustes.
 - **Wii U Transfer Tools integrado:** Envía tus juegos WUP compilados directamente a tu Wii U mediante **Modo Red (servidor Wi-Fi NFSA)**, **Memoria USB**, **Tarjeta SD** (con instalador de `WiiU_Transfer.wuhb` para Aroma) y **Android USB MTP** (Windows MTP Shell y Linux GVfs MTP nativo).
-- **Presentación y controles in-game en Wii U:**
-  - Nuevo diseño de GamePad **Inferior 16:9** a pantalla completa con táctil borde a borde.
-  - **Menú de Red / Multijugador** y **Selector de Mii** rediseñados al estilo vectorial MOD, sincronizados con el idioma del Builder en los 8 idiomas.
+- **Menús In-Game, Presentación y Controles en Wii U:**
+  - **Menú In-Game MOD mejorado (`L3` — Click del stick izquierdo):** Interfaz vectorial mejorada estilo MOD (dark-slate + cian), sincronizada automáticamente con el idioma del Builder en los 8 idiomas, con el nuevo diseño de GamePad **Inferior 16:9** (táctil borde a borde), **Menú de Red / Multijugador** y **Selector de Mii**.
+  - **Selector de Mandos integrado (`R3` — Click del stick derecho):** Presiona el stick derecho durante la partida para abrir el nuevo **Menú de Mandos** y alternar al instante entre Wii U GamePad, Wii U Pro Controller y Classic Controller.
   - Plantilla Virtual Console MOD con recorte automático del lomo de carátula 3DS, sonido de arranque personalizado (`bootSound.btsnd`), **Circle Pad Pro (`ir:USER`)**, apuntado con giroscopio por stick derecho en Pro Controller y salida limpia `ProcUI`.
 - **Estabilidad y compatibilidad:** Módulos `.cro.p` comprimidos (`NDCF + zlib`), bloqueo limpio de StreetPass, mejoras de audio/DSP anti-bucle y rampa suave, mejoras de video (`y2r`), `+444` nuevos shaders de hardware y límite seguro de registros GPU (`48/200`).
 
@@ -81,6 +81,12 @@ Partiendo de la base creada por el proyecto original **3Dii U Builder**, esta ed
 
 ### En tu Wii U
 Necesitas **[Aroma](https://aroma.foryour.cafe/)** con el módulo **sigpatches** (`01_sigpatches.rpn`); sin él, los títulos generados se detienen con el error `199-9999`. Para instalar los paquetes WUP puedes usar **Wii U Transfer Tools** (integrado en la app) o **[WUP Installer GX2](https://github.com/Fangal-Airbag/wup-installer-gx2)**.
+
+#### Atajos In-Game (Wii U)
+| Botón | Acción |
+|---|---|
+| **`L3`** *(Click del stick izquierdo)* | Abre el **Menú In-Game MOD mejorado** (diseños de pantalla, GamePad Inferior 16:9, opciones visuales, Red/Multijugador y Selector de Mii) |
+| **`R3`** *(Click del stick derecho)* | Abre el **Selector de Mandos integrado** (alterna al instante entre Wii U GamePad, Wii U Pro Controller y Classic Controller) |
 
 ### Archivos que debes aportar desde tus consolas
 Descarga el instalador para tu sistema desde [GitHub Releases](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases) (o consulta [`builder/README.md`](builder/README.md) para ejecutarlo desde código fuente). Deberás aportar tus propios archivos extraídos legalmente:

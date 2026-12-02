@@ -69,9 +69,9 @@ Building on top of the upstream **3Dii U Builder** foundation, this edition (`su
 - **True Cross-Platform Native Suite:** Native builds for **Windows**, **macOS (Intel & Apple Silicon)** with a Retina drag-to-Applications `.dmg`, and **Linux (`x86_64`)** `.deb`/`.zip` with zero Wine/Proton overhead. Automatic OS language detection (8 languages, with manual user override), maximized startup, and cross-platform auto-updater.
 - **Faster Compilation Engine:** Single-pass GCC preprocessing (`objcache`), LPT largest-first scheduling, 32-shader batching, persistent 512 MB LRU shader cache (`shadercache`), and a dedicated **Compiler Performance** CPU selector (*Conservative / Balanced / Maximum*) in Settings.
 - **Integrated Wii U Transfer Tools:** Send compiled WUP packages directly to your Wii U via **Network (NFSA Wi-Fi Server)**, **USB Drive**, **SD Card** (including one-click Aroma `WiiU_Transfer.wuhb` installation), and **Android USB MTP** (Windows MTP Shell & native Linux GVfs MTP).
-- **In-Game Wii U Presentation & Controls:**
-  - New **GamePad Bottom 16:9** full-screen layout with edge-to-edge touch input.
-  - MOD-styled vector **Network / Multiplayer Menu** and **Mii Selector** synchronized with the Builder's UI language across all 8 languages.
+- **In-Game Wii U Menus, Presentation & Controls:**
+  - **Improved In-Game MOD Menu (`L3` — Left Stick Click):** Redesigned, cleaner dark-slate/cyan vector interface synchronized with the Builder's UI language across all 8 languages, including **GamePad Bottom 16:9** full-screen touch layout, **Network / Multiplayer Menu**, and **Mii Selector**.
+  - **Integrated Controller Selector (`R3` — Right Stick Click):** Press the right stick in-game to open the dedicated **Controller Menu** and switch seamlessly between Wii U GamePad, Wii U Pro Controller, and Classic Controller on the fly.
   - Virtual Console MOD banner template with automatic 3DS box-spine cropping, custom boot jingle/sound (`bootSound.btsnd`), Circle Pad Pro (`ir:USER`), right-stick gyro aiming on Pro Controller, and clean `ProcUI` exit handling.
 - **Stability & Compatibility:** Compressed `.cro.p` modules (`NDCF + zlib`), clean StreetPass stubbing, DSP/audio anti-loop & soft-ramp fixes, `y2r` video improvements, `+444` additional hardware shaders, and safe GPU register partitioning (`48/200`).
 
@@ -81,6 +81,12 @@ Building on top of the upstream **3Dii U Builder** foundation, this edition (`su
 
 ### On Your Wii U
 You need **[Aroma](https://aroma.foryour.cafe/)** with the **sigpatches** module (`01_sigpatches.rpn`); without it, generated titles halt with error `199-9999`. Install compiled WUP packages using the built-in **Wii U Transfer Tools** or **[WUP Installer GX2](https://github.com/Fangal-Airbag/wup-installer-gx2)**.
+
+#### In-Game Shortcuts (Wii U)
+| Input | Action |
+|---|---|
+| **`L3`** *(Left Stick Click)* | Open the improved **In-Game MOD Menu** (screen layouts, GamePad Bottom 16:9, display options, Network/Multiplayer, Mii Selector) |
+| **`R3`** *(Right Stick Click)* | Open the integrated **Controller Selector Menu** (switch between Wii U GamePad, Wii U Pro Controller, and Classic Controller) |
 
 ### User-Supplied Files (From Your Own Consoles)
 Download the installer for your OS from [GitHub Releases](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases) (or see [`builder/README.md`](builder/README.md) to run from source). You must provide your own legally dumped files:
