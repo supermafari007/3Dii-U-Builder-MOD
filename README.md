@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v2.1.0-00BCEB?style=for-the-badge" alt="Release v2.1.0" />
+    <img src="https://img.shields.io/badge/Release-v2.1.1%20(Win)%20%7C%20v2.1.0%20(Mac%2FLinux)-00BCEB?style=for-the-badge" alt="Release v2.1.1 / v2.1.0" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-EUPL--1.2-10B981?style=for-the-badge" alt="License EUPL-1.2" />
@@ -25,15 +25,15 @@
 
 ---
 
-## Downloads (v2.1.0)
+## Downloads
 
-| Platform | Architecture | Installer | Portable / Auto-Updater |
-|---|---|---|---|
-| **Windows 10 / 11** | `x86_64` | `3Dii-U Builder MOD 2.1.0 Setup.exe` | `3Dii-U Builder MOD 2.1.0.zip` |
-| **macOS 14 Sonoma+** | **Intel (`x86_64`) & Apple Silicon** *(via Rosetta 2)* | `3Dii-U Builder MOD 2.1.0 macOS.dmg` | `3Dii-U-Builder-MOD-2.1.0-macOS.zip` |
-| **Linux** *(Ubuntu / Zorin / Debian & derivatives)* | `x86_64` (`amd64`) | `3Dii-U-Builder-MOD-2.1.0-amd64.deb` | `3Dii-U-Builder-MOD-2.1.0-Linux.zip` |
+| Platform | Version | Architecture | Installer | Portable / Auto-Updater |
+|---|---|---|---|---|
+| **Windows 10 / 11** | **`v2.1.1`** *(Hotfix)* | `x86_64` | [Setup.exe](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.1.1/3Dii-U.Builder.MOD.2.1.1.Setup.exe) | [Windows .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.1.1/3Dii-U.Builder.MOD.2.1.1.zip) |
+| **macOS 14 Sonoma+** | **`v2.1.0`** | **Intel (`x86_64`) & Apple Silicon** *(via Rosetta 2)* | [macOS .dmg](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.1.0/3Dii-U.Builder.MOD.2.1.0.macOS.dmg) | [macOS .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.1.0/3Dii-U-Builder-MOD-2.1.0-macOS.zip) |
+| **Linux** *(Ubuntu / Zorin / Debian & derivatives)* | **`v2.1.0`** | `x86_64` (`amd64`) | [Linux .deb](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.1.0/3Dii-U-Builder-MOD-2.1.0-amd64.deb) | [Linux .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.1.0/3Dii-U-Builder-MOD-2.1.0-Linux.zip) |
 
-> All installers bundle `devkitPPC`, `wut`, `CafeGLSL` (`v0.2.0` + `v1.0.0-rc1`), `makerom`, and `shadergen` out of the box — no manual toolchain setup or Wine/Proton required.
+> **Windows `v2.1.1` Hotfix:** Fully isolates MOD data folders (`%LOCALAPPDATA%\3Dii-U Builder MOD` & `%APPDATA%\3Dii-U Builder MOD`) from official `3Dii U Builder v2.0.2` and hardens the `engine` junction check. macOS and Linux users remain on `v2.1.0`. All installers bundle `devkitPPC`, `wut`, `CafeGLSL` (`v0.2.0` + `v1.0.0-rc1`), `makerom`, and `shadergen` out of the box — no manual toolchain setup or Wine/Proton required.
 
 ---
 
