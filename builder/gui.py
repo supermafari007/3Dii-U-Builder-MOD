@@ -33,8 +33,9 @@ import transfer_tools
 import updater
 import user_files
 
-APP, VERSION = '3Dii-U Builder MOD', '2.1.0 MOD'
-SETTINGS_DIR = '3Dii U Builder'
+APP, VERSION = '3Dii-U Builder MOD', '2.1.1 MOD'
+SETTINGS_DIR = '3Dii-U Builder MOD'
+LEGACY_SETTINGS_DIR = '3Dii U Builder'
 _HERE_RAW = os.path.dirname(os.path.abspath(__file__))
 HERE = os.path.dirname(_HERE_RAW) if _HERE_RAW.lower().endswith('.zip') else _HERE_RAW
 FROZEN = getattr(sys, 'frozen', False)
@@ -126,10 +127,33 @@ def source(path):
 
 
 def load_settings():
-    try:
-        return json.load(open(settings_file(), encoding='utf-8'))
-    except (OSError, ValueError):
-        return {}
+    sf = settings_file()
+    if os.path.isfile(sf):
+        try:
+            return json.load(open(sf, encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}
+    # One-time migration from legacy '3Dii U Builder' settings folder (isolates MOD from official v2.0.2)
+    base = os.environ.get('APPDATA') if WIN else os.path.join(os.path.expanduser('~'), '.config')
+    old_dir = os.path.join(base or HERE, LEGACY_SETTINGS_DIR)
+    old_sf = os.path.join(old_dir, 'settings.json')
+    if os.path.isfile(old_sf):
+        try:
+            data = json.load(open(old_sf, encoding='utf-8'))
+            if isinstance(data, dict):
+                os.makedirs(os.path.dirname(sf), exist_ok=True)
+                old_cov = os.path.join(old_dir, 'covers')
+                new_cov = covers_folder()
+                if os.path.isdir(old_cov) and not os.path.exists(new_cov):
+                    try:
+                        shutil.copytree(old_cov, new_cov)
+                    except OSError:
+                        pass
+                save_settings(data)
+                return data
+        except (OSError, ValueError):
+            pass
+    return {}
 
 
 def save_settings(s):
@@ -2377,8 +2401,8 @@ class App(QObject):
             self.tell('Actualización v1.2 obligatoria', 'Mario Kart 7 con Online Pretendo requiere adjuntar su Actualización v1.2 antes de compilar.', 'warn')
             return
         if not self._s['rootOk']:
-            self.tell('Falta el motor de compilación', 'La carpeta engine, junto a 3Dii U Builder.exe, contiene el recompilador y su cadena de herramientas. Vuelve a copiar '
-                                                     'toda la carpeta 3Dii U Builder, incluida la carpeta engine.', 'error')
+            self.tell('Falta el motor de compilación', 'La carpeta engine, junto a 3Dii-U Builder MOD.exe, contiene el recompilador y su cadena de herramientas. Vuelve a copiar '
+                                                     'toda la carpeta 3Dii-U Builder MOD, incluida la carpeta engine.', 'error')
             return
         out_fmt = self._s.get('outputFormat') or 'wup'
         if out_fmt != 'homebrew' and not otp_ok(self.st.get('otp', '')):

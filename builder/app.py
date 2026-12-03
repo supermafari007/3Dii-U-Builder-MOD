@@ -44,15 +44,23 @@ def short_path(engine, work):
     if os.name != 'nt' or 'THREEDII_ROOT' in os.environ:  # a build the app started inherits the window's choice
         return engine
     link = os.path.join(work, 'engine')
+    marker = os.path.join('tools', 'win', 'build3ds.py')
     try:
         if os.path.lexists(link):
-            if os.path.isdir(link) and os.path.normcase(os.path.realpath(link)) == os.path.normcase(os.path.realpath(engine)):
+            if (os.path.isdir(link)
+                    and os.path.normcase(os.path.realpath(link)) == os.path.normcase(os.path.realpath(engine))
+                    and os.path.isfile(os.path.join(link, marker))):
                 return link
-            os.rmdir(link)  # a junction to where the app was before, or to nothing now: rmdir takes the link, never what it pointed to
+            try:
+                os.rmdir(link)  # a junction to where the app was before, or to nothing now: rmdir takes the link, never what it pointed to
+            except OSError:
+                return engine  # real folder or locked junction: fall back to the real engine path
         os.makedirs(work, exist_ok=True)
         import subprocess
         made = subprocess.run(['cmd', '/c', 'mklink', '/J', link, engine], capture_output=True, creationflags=0x08000000).returncode == 0
-        return link if made else engine
+        if made and os.path.isfile(os.path.join(link, marker)):
+            return link
+        return engine
     except OSError:
         return engine
 
@@ -83,13 +91,25 @@ def use_engine(root):
     if root and os.path.basename(root) == 'engine':
         if sys.platform == 'darwin':
             base = os.path.join(os.path.expanduser('~'), 'Library', 'Application Support')
-            default_work = os.path.realpath(os.path.join(base, '3Dii U Builder'))
+            default_work = os.path.realpath(os.path.join(base, '3Dii-U Builder MOD'))
+            legacy_work = os.path.join(base, '3Dii U Builder')
         else:
             app_parent = os.path.dirname(os.path.dirname(os.path.abspath(sys.executable))) if FROZEN else os.path.dirname(os.path.dirname(HERE))
             local_datos = os.path.join(app_parent, 'Builder_Datos')
             base = os.environ.get('LOCALAPPDATA') or os.path.join(os.path.expanduser('~'), '.local', 'share')
-            default_work = local_datos if os.path.isdir(local_datos) else os.path.realpath(os.path.join(base, '3Dii U Builder'))
+            default_work = local_datos if os.path.isdir(local_datos) else os.path.realpath(os.path.join(base, '3Dii-U Builder MOD'))
+            legacy_work = os.path.join(base, '3Dii U Builder')
         work = os.path.realpath(os.environ.get('THREEDII_WORK') or default_work)
+        # One-time migration of 3DS system_archives from legacy shared folder so MOD stays isolated from official 3Dii U Builder
+        try:
+            new_sa = os.path.join(work, 'system_archives')
+            old_sa = os.path.join(legacy_work, 'system_archives')
+            if not os.path.isdir(new_sa) and os.path.isdir(old_sa) and os.path.normcase(work) != os.path.normcase(os.path.realpath(legacy_work)):
+                import shutil
+                os.makedirs(work, exist_ok=True)
+                shutil.copytree(old_sa, new_sa)
+        except OSError:
+            pass
         os.environ['THREEDII_WORK'] = work
         if 'THREEDII_ROOT' not in os.environ:  # once, in the window: the builds it starts inherit the cache as it left it
             fresh_cache(root, work)

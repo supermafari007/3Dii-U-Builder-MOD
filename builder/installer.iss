@@ -1,6 +1,6 @@
 ; 3Dii-U Builder MOD - Windows Installer Script (Inno Setup 6)
 #define MyAppName "3Dii-U Builder MOD"
-#define MyAppVersion "2.1.0"
+#define MyAppVersion "2.1.1"
 #define MyAppPublisher "3Dii-U Builder MOD"
 #define MyAppURL "https://github.com/supermafari007/3Dii-U-Builder-MOD"
 #define MyAppExeName "3Dii-U Builder MOD.exe"
@@ -22,7 +22,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=D:\Downloads\Proyectos Wii U\3dii-u-main\builder\dist
-OutputBaseFilename=3Dii-U Builder MOD 2.1.0 Setup
+OutputBaseFilename=3Dii-U Builder MOD {#MyAppVersion} Setup
 SetupIconFile=D:\Downloads\Proyectos Wii U\3dii-u-main\builder\installer_icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/fast

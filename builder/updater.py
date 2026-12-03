@@ -335,9 +335,9 @@ def home():
     """Where downloaded versions live: in the app's data folder, beside the work folder app.py's use_engine() names, so updating never
     touches the folder the person unzipped the app into"""
     if sys.platform == 'darwin':
-        return os.path.join(os.path.expanduser('~'), 'Library', 'Application Support', '3Dii U Builder', 'app')
+        return os.path.join(os.path.expanduser('~'), 'Library', 'Application Support', '3Dii-U Builder MOD', 'app')
     base = os.environ.get('LOCALAPPDATA') or os.path.join(os.path.expanduser('~'), '.local', 'share')
-    return os.path.join(base, '3Dii U Builder', 'app')
+    return os.path.join(base, '3Dii-U Builder MOD', 'app')
 
 
 def running_from():
