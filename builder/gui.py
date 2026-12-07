@@ -44,7 +44,7 @@ import transfer_tools
 import updater
 import user_files
 
-APP, VERSION = '3Dii-U Builder MOD', '2.2.0 MOD'
+APP, VERSION = '3Dii-U Builder MOD', '2.2.1 MOD'
 SETTINGS_DIR = '3Dii-U Builder MOD'
 LEGACY_SETTINGS_DIR = '3Dii U Builder'
 _HERE_RAW = os.path.dirname(os.path.abspath(__file__))
@@ -754,16 +754,22 @@ class App(QObject):
         # Verified 4-letter GameTDB codes + exact cover regions from 3dstdb.zip
         pid_codes = {
             '0004000000030100': ('AKDE', 'US'), '0004000000030800': ('AMKE', 'US'), '0004000000032D00': ('ASSE', 'US'),
-            '0004000000033500': ('AQEE', 'US'), '0004000000033600': ('AQEP', 'EN'), '0004000000054000': ('AREE', 'US'),
-            '0004000000055F00': ('AGGE', 'US'), '0004000000076500': ('AGGP', 'EN'), '000400000007AE00': ('ABEE', 'US'),
-            '0004000000086300': ('EGDE', 'US'), '000400000008C300': ('EC6E', 'US'), '00040000000A5E00': ('AG5E', 'US'),
-            '00040000000A8500': ('AKKE', 'US'), '00040000000D5A00': ('AYME', 'US'), '00040000000EC300': ('BZLE', 'US'),
-            '00040000000F2F00': ('AL6E', 'US'), '000400000010BF00': ('BALE', 'US'), '0004000000123400': ('AQQE', 'US'),
-            '0004000000125500': ('AJRE', 'US'), '0004000000132700': ('AYNE', 'US'), '0004000000138F00': ('BHDE', 'US'),
-            '0004000000148900': ('BRXP', 'EN'), '0004000000154500': ('JCPE', 'US'), '000400000018A400': ('BPJE', 'US'), '00040000001B4E00': ('ADQE', 'US'),
-            '00040000001B5000': ('A2AE', 'US'), '00040000001B5100': ('A2BE', 'US'), '00040000001B8F00': ('BRME', 'US'),
-            '00040000001BB200': ('A9AE', 'US'), '00040000001D1400': ('A3RE', 'US'), '00040000001D1C00': ('AWXE', 'US'),
-            '00040000001D6800': ('ALZE', 'US'), '00040000001D7100': ('AQ2E', 'US'),
+            '0004000000033500': ('AQEE', 'US'), '0004000000033600': ('AQEP', 'EN'), '0004000000048500': ('AMJE', 'US'),
+            '0004000000054000': ('AREE', 'US'), '0004000000055F00': ('AGGE', 'US'), '0004000000062300': ('ASNE', 'US'),
+            '0004000000076500': ('AGGP', 'EN'), '000400000007AE00': ('ABEE', 'US'), '0004000000086300': ('EGDE', 'US'),
+            '0004000000086400': ('EGDP', 'EN'), '000400000008C300': ('EC6E', 'US'), '00040000000A5E00': ('AG5E', 'US'),
+            '00040000000A8500': ('AKKE', 'US'), '00040000000C8C00': ('ARVE', 'US'), '00040000000D5A00': ('AYME', 'US'),
+            '00040000000EC300': ('BZLE', 'US'), '00040000000F2F00': ('AL6E', 'US'), '00040000000F8100': ('ATSE', 'US'),
+            '000400000010BF00': ('BALE', 'US'), '0004000000123400': ('AQQE', 'US'), '0004000000125500': ('AJRE', 'US'),
+            '0004000000132700': ('AYNE', 'US'), '0004000000137E00': ('ABEE', 'US'), '0004000000138F00': ('BHDE', 'US'),
+            '0004000000148900': ('BRXP', 'EN'), '0004000000154500': ('JCPE', 'US'), '0004000000183600': ('AT3A', 'US'),
+            '0004000000186700': ('JHXA', 'US'), '000400000018A400': ('BPJE', 'US'), '000400000018F200': ('BQ8E', 'US'),
+            '0004000000191600': ('KCAE', 'US'), '000400000019BD00': ('BAAE', 'US'), '00040000001AFA00': ('KCKE', 'US'),
+            '00040000001B4E00': ('ADQE', 'US'), '00040000001B5000': ('A2AE', 'US'), '00040000001B5100': ('A2BE', 'US'),
+            '00040000001B8F00': ('BRME', 'US'), '00040000001BB200': ('A9AE', 'US'), '00040000001C2000': ('AJ8E', 'US'),
+            '00040000001C4E00': ('BHRE', 'US'), '00040000001CB100': ('BZPE', 'US'), '00040000001D1400': ('A3RE', 'US'),
+            '00040000001D1C00': ('AWXE', 'US'), '00040000001D1E00': ('BE4E', 'US'), '00040000001D6800': ('ALZE', 'US'),
+            '00040000001D7100': ('AQ2E', 'US'), '000400000F700200': ('CAFE', 'US'),
         }
         name_to_code = {covers.plain(c['name']): (c['code'], c.get('creg', 'US')) for c in catalog if c.get('name') and c.get('code')}
 
@@ -784,31 +790,34 @@ class App(QObject):
         cemu_raw = compat.get('_cemu', {})
 
         used_fams = set()
+        used_names = set()
+        wiiu_pids = set()
         wiiu_list = []
+
+        def add_wiiu(pid, g):
+            if pid in wiiu_pids:
+                return
+            wiiu_pids.add(pid)
+            nm = g.get('name', '')
+            code, creg = resolve_code(pid, nm)
+            if code:
+                used_fams.add(code[:3])
+            if nm:
+                used_names.add(covers.plain(nm))
+            wiiu_list.append(make_item(
+                pid, code, creg, nm,
+                i18n.localize_edition(g.get('edition', ''), lang),
+                g.get('status', 'Plays'),
+                i18n.localize_compat_note('wiiu', pid, g.get('note', ''), lang),
+                'wiiu',
+            ))
+
         for pid, g in top_profiles.items():
             if g.get('status') in ('Plays', 'Complete'):
-                code, creg = resolve_code(pid, g.get('name', ''))
-                if code:
-                    used_fams.add(code[:3])
-                wiiu_list.append(make_item(
-                    pid, code, creg, g.get('name', ''),
-                    i18n.localize_edition(g.get('edition', ''), lang),
-                    g.get('status', 'Plays'),
-                    i18n.localize_compat_note('wiiu', pid, g.get('note', ''), lang),
-                    'wiiu',
-                ))
+                add_wiiu(pid, g)
         for pid, g in wiiu_extra.items():
             if isinstance(g, dict) and g.get('status', 'Plays') in ('Plays', 'Complete'):
-                code, creg = resolve_code(pid, g.get('name', ''))
-                if code:
-                    used_fams.add(code[:3])
-                wiiu_list.append(make_item(
-                    pid, code, creg, g.get('name', ''),
-                    i18n.localize_edition(g.get('edition', ''), lang),
-                    g.get('status', 'Plays'),
-                    i18n.localize_compat_note('wiiu', pid, g.get('note', ''), lang),
-                    'wiiu',
-                ))
+                add_wiiu(pid, g)
         wiiu_list.sort(key=lambda x: (x['name'].lower(), x['edition'].lower()))
 
         cemu_list = []
@@ -821,6 +830,8 @@ class App(QObject):
                 code, creg = resolve_code(pid, nm)
                 if code:
                     used_fams.add(code[:3])
+                if nm:
+                    used_names.add(covers.plain(nm))
                 cemu_list.append(make_item(
                     pid, code, creg, nm,
                     i18n.localize_edition(g.get('edition') or base.get('edition', ''), lang),
@@ -831,19 +842,27 @@ class App(QObject):
             cemu_list.sort(key=lambda x: (x['name'].lower(), x['edition'].lower()))
 
         cat_note = i18n.STRINGS[lang]['compat_catalog_note']
-        limited_list = [g for g in cemu_list if g['status'] == 'Limited']
+        # Never duplicate games already verified on Wii U inside Unverified/Limited
+        limited_list = [g for g in cemu_list if g['status'] == 'Limited' and g['id'] not in wiiu_pids]
+        seen_cat = set()
         for item in catalog:
             code = item.get('code', '')
-            if code and code[:3] in used_fams:
+            nm = item.get('name', '')
+            pnm = covers.plain(nm)
+            if (code and code[:3] in used_fams) or (pnm and pnm in used_names):
                 continue
+            dedup_key = (code[:3] if code else pnm)
+            if dedup_key in seen_cat:
+                continue
+            seen_cat.add(dedup_key)
             yr = item.get('year', '')
             ed = i18n.localize_edition(item.get('edition', ''), lang)
             ed_txt = f'{ed} · {yr}' if ed and yr else (ed or yr)
             limited_list.append(make_item(
-                code, code, item.get('creg', 'US'), item.get('name', ''),
+                code, code, item.get('creg', 'US'), nm,
                 ed_txt, 'Limited', cat_note, 'catalog',
             ))
-        all_list = wiiu_list + cemu_list + [g for g in limited_list if g['platform'] == 'catalog']
+        all_list = wiiu_list + [g for g in cemu_list if g['id'] not in wiiu_pids] + [g for g in limited_list if g['platform'] == 'catalog']
         return wiiu_list, cemu_list, limited_list, all_list
 
     def _slice_compat(self):

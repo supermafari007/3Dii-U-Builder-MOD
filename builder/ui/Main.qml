@@ -2800,12 +2800,17 @@ ApplicationWindow {
                                             radius: 8; color: win.bgColor; border.width: 1; border.color: win.borderLight; clip: true
                                             Image {
                                                 id: cThumb
-                                                anchors.fill: parent
+                                                x: 0; y: 0
+                                                height: parent.height
+                                                width: (source !== app.newLogoUrl && implicitWidth > implicitHeight * 1.05 && implicitWidth < implicitHeight * 1.32)
+                                                    ? Math.round(parent.width * 1.135) : parent.width
                                                 property bool triedFallback: false
                                                 source: modelData.thumb || app.newLogoUrl
                                                 asynchronous: true; cache: true
-                                                sourceSize.width: 64; sourceSize.height: 64
-                                                fillMode: Image.PreserveAspectCrop; smooth: true
+                                                sourceSize.width: 96; sourceSize.height: 96
+                                                fillMode: Image.PreserveAspectCrop
+                                                horizontalAlignment: Image.AlignLeft
+                                                smooth: true
                                                 onStatusChanged: {
                                                     if (status === Image.Error) {
                                                         if (!triedFallback && modelData.thumbFallback && source !== modelData.thumbFallback) {

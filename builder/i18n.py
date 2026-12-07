@@ -2105,6 +2105,36 @@ COMPAT_NOTES_ES = {
     ('cemu', '00040000001D7100'): 'Ciudad explorada, primer combate ganado, entrada al portal y guardado confirmados.',
 }
 
+COMPAT_NOTES_ES.update({
+    ('wiiu', '0004000000030100'): 'Verificado en Wii U real. Jugable en torno a 30 fps con caídas puntuales en escenas intensas y cinemáticas.',
+    ('wiiu', '0004000000033500'): 'Verificado en Wii U real. Funciona fluido e incluye cámara libre nativa con el stick derecho (L + R + Cruceta ajusta sensibilidad y ejes).',
+    ('wiiu', '0004000000033600'): 'Verificado en Wii U real (edición europea). Incluye cámara libre nativa con el stick derecho (L + R + Cruceta ajusta sensibilidad y ejes).',
+    ('wiiu', '0004000000048500'): 'Verificado en Wii U real. Es jugable, pero los videos de momento permanecen no visibles aunque sí audibles.',
+    ('wiiu', '0004000000055F00'): 'Verificado en Wii U real. Arranca y se juega bien con pequeños detalles gráficos y leves caídas en transiciones.',
+    ('wiiu', '0004000000062300'): 'Verificado en Wii U real. Jugable en torno a 30 fps con leves bajones en fases exigentes.',
+    ('wiiu', '0004000000086400'): 'Verificado en Wii U real con actualización Welcome Amiibo. Se juega y guarda correctamente.',
+    ('wiiu', '00040000000C8C00'): 'Verificado en Wii U real. Totalmente jugable de principio a fin con rendimiento fluido.',
+    ('wiiu', '00040000000F8100'): 'Verificado en Wii U real con shaders preaprendidos. Tableros, audio y cinemáticas funcionan; persisten detalles gráficos en algunos minijuegos.',
+    ('wiiu', '000400000010BF00'): 'Verificado en Wii U real con shaders preaprendidos. Funciona fluido con cinemáticas y jugabilidad completa.',
+    ('wiiu', '0004000000137E00'): 'Verificado en Wii U real. Funciona fluido a 60 fps.',
+    ('wiiu', '0004000000154500'): 'Verificado en Wii U real. Funciona fluido a velocidad completa.',
+    ('wiiu', '0004000000183600'): 'Verificado en Wii U real con shaders preaprendidos. Jugable con leves bajones al cargar mundos por primera vez.',
+    ('wiiu', '0004000000186700'): 'Verificado en Wii U real. Tutorial y rompecabezas funcionan sin problemas.',
+    ('wiiu', '000400000018A400'): 'Verificado en Wii U real. Funciona a 60 fps; puede haber ligero desfase de audio en algunos minijuegos rítmicos.',
+    ('wiiu', '000400000018F200'): 'Verificado en Wii U real. Jugable a 30 fps con guardado y controles completos.',
+    ('wiiu', '0004000000191600'): 'Verificado en Wii U real. Funciona fluido a velocidad completa.',
+    ('wiiu', '000400000019BD00'): 'Verificado en Wii U real. Arranca y es jugable con algunos fallos gráficos pendientes.',
+    ('wiiu', '00040000001AFA00'): 'Verificado en Wii U real. Funciona fluido a velocidad completa.',
+    ('wiiu', '00040000001BB200'): 'Verificado en Wii U real. Jugable y con soporte nativo de Amiibos mediante el lector NFC del GamePad.',
+    ('wiiu', '00040000001C2000'): 'Verificado en Wii U real con shaders preaprendidos. Funciona fluido.',
+    ('wiiu', '00040000001C4E00'): 'Verificado en Wii U real con shaders preaprendidos. Jugable en consola.',
+    ('wiiu', '00040000001CB100'): 'Verificado en Wii U real con shaders preaprendidos. Funciona fluido.',
+    ('wiiu', '00040000001D1E00'): 'Verificado en Wii U real con shaders preaprendidos. Funciona fluido.',
+    ('wiiu', '000400000F700200'): 'Verificado en Wii U real. Arranca y es jugable, aunque el rendimiento ronda los 15 fps.',
+    ('cemu', '0004000000033500'): 'Jugable en Cemu con cámara libre nativa en el stick derecho (L + R + Cruceta ajusta sensibilidad y ejes).',
+    ('cemu', '0004000000033600'): 'Edición europea jugable en Cemu con cámara libre nativa en el stick derecho.',
+})
+
 
 def localize_edition(edition: str, lang: str) -> str:
     s = STRINGS.get(lang, STRINGS['en'])
