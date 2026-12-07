@@ -62,18 +62,20 @@
 
 ---
 
-## Aportes propios de 3Dii-U Builder MOD (v2.1.0)
+## Aportes propios de 3Dii-U Builder MOD (v2.2.0)
 
-Partiendo de la base creada por el proyecto original **3Dii U Builder**, esta edición (`supermafari007`) incorpora desarrollo multiplataforma, optimizaciones de compilación, pruebas en consola real y herramientas integradas de transferencia:
+Partiendo de la base creada por el proyecto original **3Dii U Builder (`v2.1.0`)**, esta edición (`supermafari007`) incorpora desarrollo multiplataforma, optimizaciones de compilación, mejoras nativas en consola real y herramientas integradas de transferencia y reportes:
 
-- **Suite 100% nativa multiplataforma:** Compilaciones nativas para **Windows**, **macOS (Intel y Apple Silicon)** con instalador `.dmg` Retina con flecha hacia `Applications`, y **Linux (`x86_64`)** en formato `.deb`/`.zip` sin depender de Wine ni Proton. Detección automática del idioma del sistema (8 idiomas, respetando el cambio manual del usuario), inicio maximizado y actualizador automático multiplataforma.
-- **Motor de compilación acelerado:** Preprocesado GCC en una sola pasada (`objcache`), ordenamiento LPT (archivos grandes primero), lotes de 32 shaders, caché persistente de shaders de 512 MB (`shadercache`) y selector de **Rendimiento del Compilador** (*Conservador / Balanceado / Máximo*) en Ajustes.
+- **Cámara libre nativa en *The Legend of Zelda: Ocarina of Time 3D* (`v2.2.0`):** Port nativo en C++ basado en *Roberto-Nessy/OoT3D_Standalone_Free_Cam* (USA, EUR, JP y TW) con colisiones reales de cámara (`Camera_BGCheckInfo`), distorsión de agua/calor, temblores, desactivación automática en cinemáticas/Z-Target/primera persona/tiendas/Epona y ajustes en vivo (`L + R + Cruceta`), además del servicio nativo `ir:rst` de New 3DS.
+- **Sistema integrado de Reportes en la app (`v2.2.0`):** Permite enviar reportes de compatibilidad, fallos de compilación, crashes o sugerencias directamente desde el compilador (sin cuenta de GitHub), con extracto sanitizado de logs, contraste blanco en modo oscuro y traducción completa a los 8 idiomas.
+- **Suite 100 % nativa multiplataforma:** Compilaciones nativas para **Windows (`v2.2.0`)**, **macOS (Intel y Apple Silicon)** con instalador `.dmg` Retina con flecha hacia `Applications`, y **Linux (`x86_64`)** en formato `.deb`/`.zip` sin depender de Wine ni Proton. Detección automática del idioma del sistema (8 idiomas, respetando el cambio manual del usuario), inicio maximizado y actualizador automático multiplataforma.
+- **Motor de compilación acelerado:** Preprocesado GCC en una sola pasada (`objcache`), caché persistente de recompilación (`gencache`), ordenamiento LPT (archivos grandes primero), lotes de 32 shaders, caché persistente de shaders de 512 MB (`shadercache`) y selector de **Rendimiento del Compilador** (*Conservador / Balanceado / Máximo*) en Ajustes.
 - **Wii U Transfer Tools integrado:** Envía tus juegos WUP compilados directamente a tu Wii U mediante **Modo Red (servidor Wi-Fi NFSA)**, **Memoria USB**, **Tarjeta SD** (con instalador de `WiiU_Transfer.wuhb` para Aroma) y **Android USB MTP** (Windows MTP Shell y Linux GVfs MTP nativo).
-- **Menús In-Game, Presentación y Controles en Wii U:**
-  - **Menú In-Game MOD mejorado (`L3` — Click del stick izquierdo):** Interfaz vectorial mejorada estilo MOD (dark-slate + cian), sincronizada automáticamente con el idioma del Builder en los 8 idiomas, con el nuevo diseño de GamePad **Inferior 16:9** (táctil borde a borde), **Menú de Red / Multijugador** y **Selector de Mii**.
-  - **Selector de Mandos integrado (`R3` — Click del stick derecho):** Presiona el stick derecho durante la partida para abrir el nuevo **Menú de Mandos** y alternar al instante entre Wii U GamePad, Wii U Pro Controller y Classic Controller.
-  - Plantilla Virtual Console MOD con recorte automático del lomo de carátula 3DS, sonido de arranque personalizado (`bootSound.btsnd`), **Circle Pad Pro (`ir:USER`)**, apuntado con giroscopio por stick derecho en Pro Controller y salida limpia `ProcUI`.
-- **Estabilidad y compatibilidad:** Módulos `.cro.p` comprimidos (`NDCF + zlib`), bloqueo limpio de StreetPass, mejoras de audio/DSP anti-bucle y rampa suave, mejoras de video (`y2r`), `+444` nuevos shaders de hardware y límite seguro de registros GPU (`48/200`).
+- **Menús In-Game, Save States y Controles en Wii U:**
+  - **Menú In-Game MOD mejorado (`L3` — Click del stick izquierdo):** Interfaz vectorial estilo MOD (dark-slate + cian), sincronizada automáticamente con el idioma del Builder en los 8 idiomas, con **Save States persistentes en disco**, diseño de GamePad **Inferior 16:9** (táctil borde a borde), **Menú de Red / Multijugador** y **Selector de Mii**.
+  - **Selector de Mandos integrado (`R3` — Click del stick derecho):** Presiona el stick derecho durante la partida para abrir el **Menú de Mandos** y alternar al instante entre Wii U GamePad, Wii U Pro Controller y Classic Controller.
+  - Plantilla Virtual Console MOD con encuadre exacto de carátulas (solo recorta la aleta lateral `Nintendo 3DS`, igual a la vista previa), sonido de arranque personalizado (`bootSound.btsnd`), **Circle Pad Pro (`ir:USER`)**, **New 3DS `ir:rst`**, apuntado con giroscopio por stick derecho en Pro Controller y salida limpia `ProcUI`.
+- **Estabilidad y compatibilidad:** Módulos `.cro.p` comprimidos (`NDCF + zlib`), respaldos automáticos de partidas y crecimiento seguro de cuota, límite seguro de observaciones de shaders (corrige *Luigi's Mansion 2* `#1`), validación de `seeddb.bin` con padding, bloqueo limpio de StreetPass, mejoras de audio/DSP anti-bucle y rampa suave, mejoras de video (`y2r`), `+444` nuevos shaders de hardware y límite seguro de registros GPU (`48/200`).
 
 ---
 
@@ -114,6 +116,7 @@ Todo el reconocimiento al proyecto original **[3Dii U Builder](https://github.co
 - **[makerom](https://github.com/3DSGuy/Project_CTR)** (Project_CTR, MIT) y **[pyctr](https://github.com/ihaveamac/pyctr)** (Ian Burgwin, MIT).
 - **[Qt / PySide6](https://www.qt.io/)** (LGPL-3.0), **[Python](https://www.python.org/)**, **[PyCryptodome](https://www.pycryptodome.org/)**, **[cryptography](https://cryptography.io/)** y **[PyInstaller](https://pyinstaller.org/)**.
 - **[woomïnstaller](https://github.com/shinyquagsire23/woominstaller)** (shinyquagsire23, LGPL-2.1): referencia de secuencia de arranque.
+- **[OoT3D_Standalone_Free_Cam](https://github.com/Roberto-Nessy/OoT3D_Standalone_Free_Cam)** (Roberto-Nessy): referencia de lógica de cámara para el port nativo de cámara libre en *Ocarina of Time 3D*.
 
 Documentación de referencia: [3dbrew](https://www.3dbrew.org/), [WiiUBrew](https://wiiubrew.org/) y el estudio de formato WUP basado en [NUSPacker](https://github.com/Maschell/NUSPacker) (sin reutilizar su código).
 

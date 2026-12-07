@@ -62,18 +62,20 @@
 
 ---
 
-## Key Features of 3Dii-U Builder MOD (v2.1.0)
+## Key Features of 3Dii-U Builder MOD (v2.2.0)
 
-Building on top of the upstream **3Dii U Builder** foundation, this edition (`supermafari007`) adds cross-platform support, compiler optimizations, real-hardware refinements, and integrated transfer tools:
+Building on top of the upstream **3Dii U Builder (`v2.1.0`)** foundation, this edition (`supermafari007`) adds cross-platform support, compiler optimizations, real-hardware refinements, native game enhancements, and integrated transfer & reporting tools:
 
-- **True Cross-Platform Native Suite:** Native builds for **Windows**, **macOS (Intel & Apple Silicon)** with a Retina drag-to-Applications `.dmg`, and **Linux (`x86_64`)** `.deb`/`.zip` with zero Wine/Proton overhead. Automatic OS language detection (8 languages, with manual user override), maximized startup, and cross-platform auto-updater.
-- **Faster Compilation Engine:** Single-pass GCC preprocessing (`objcache`), LPT largest-first scheduling, 32-shader batching, persistent 512 MB LRU shader cache (`shadercache`), and a dedicated **Compiler Performance** CPU selector (*Conservative / Balanced / Maximum*) in Settings.
+- **Native Right-Stick Free Camera for *The Legend of Zelda: Ocarina of Time 3D* (`v2.2.0`):** Built-in native C++ port of *Roberto-Nessy/OoT3D_Standalone_Free_Cam* (USA, EUR, JP, TW) with full camera collision checks (`Camera_BGCheckInfo`), water/heat distortion, quake offsets, automatic disable during cutscenes/Z-Target/first-person/shops/Epona, and live sensitivity/axis controls (`L + R + D-Pad`), plus New 3DS `ir:rst` C-Stick service support.
+- **Integrated In-App Report System (`v2.2.0`):** Submit compatibility reports, build issues, crashes, or suggestions directly from the Builder (no GitHub account required) with optional sanitized log excerpts, high-contrast dark mode, and full 8-language localization.
+- **True Cross-Platform Native Suite:** Native builds for **Windows (`v2.2.0`)**, **macOS (Intel & Apple Silicon)** with a Retina drag-to-Applications `.dmg`, and **Linux (`x86_64`)** `.deb`/`.zip` with zero Wine/Proton overhead. Automatic OS language detection (8 languages, with manual user override), maximized startup, and cross-platform auto-updater.
+- **Faster Compilation Engine:** Single-pass GCC preprocessing (`objcache`), persistent code-generation cache (`gencache`), LPT largest-first scheduling, 32-shader batching, persistent 512 MB LRU shader cache (`shadercache`), and a dedicated **Compiler Performance** CPU selector (*Conservative / Balanced / Maximum*) in Settings.
 - **Integrated Wii U Transfer Tools:** Send compiled WUP packages directly to your Wii U via **Network (NFSA Wi-Fi Server)**, **USB Drive**, **SD Card** (including one-click Aroma `WiiU_Transfer.wuhb` installation), and **Android USB MTP** (Windows MTP Shell & native Linux GVfs MTP).
-- **In-Game Wii U Menus, Presentation & Controls:**
-  - **Improved In-Game MOD Menu (`L3` — Left Stick Click):** Redesigned, cleaner dark-slate/cyan vector interface synchronized with the Builder's UI language across all 8 languages, including **GamePad Bottom 16:9** full-screen touch layout, **Network / Multiplayer Menu**, and **Mii Selector**.
+- **In-Game Wii U Menus, Save States & Controls:**
+  - **Improved In-Game MOD Menu (`L3` — Left Stick Click):** Redesigned dark-slate/cyan vector interface synchronized with the Builder's UI language across all 8 languages, including **Persistent Save States**, **GamePad Bottom 16:9** full-screen touch layout, **Network / Multiplayer Menu**, and **Mii Selector**.
   - **Integrated Controller Selector (`R3` — Right Stick Click):** Press the right stick in-game to open the dedicated **Controller Menu** and switch seamlessly between Wii U GamePad, Wii U Pro Controller, and Classic Controller on the fly.
-  - Virtual Console MOD banner template with automatic 3DS box-spine cropping, custom boot jingle/sound (`bootSound.btsnd`), Circle Pad Pro (`ir:USER`), right-stick gyro aiming on Pro Controller, and clean `ProcUI` exit handling.
-- **Stability & Compatibility:** Compressed `.cro.p` modules (`NDCF + zlib`), clean StreetPass stubbing, DSP/audio anti-loop & soft-ramp fixes, `y2r` video improvements, `+444` additional hardware shaders, and safe GPU register partitioning (`48/200`).
+  - Virtual Console MOD banner template with exact box-art framing (crops only the right `Nintendo 3DS` spine to match the Builder preview), custom boot jingle/sound (`bootSound.btsnd`), Circle Pad Pro (`ir:USER`), New 3DS `ir:rst`, right-stick gyro aiming on Pro Controller, and clean `ProcUI` exit handling.
+- **Stability & Compatibility:** Compressed `.cro.p` modules (`NDCF + zlib`), automatic save backups & safe quota growth, capped fragment observation budgets (fixes *Luigi's Mansion 2* `#1`), padded `seeddb.bin` validation, clean StreetPass stubbing, DSP/audio anti-loop & soft-ramp fixes, `y2r` video improvements, `+444` additional hardware shaders, and safe GPU register partitioning (`48/200`).
 
 ---
 
@@ -114,6 +116,7 @@ Full credit goes to the original **[3Dii U Builder](https://github.com/J-Glitch2
 - **[makerom](https://github.com/3DSGuy/Project_CTR)** (Project_CTR, MIT) & **[pyctr](https://github.com/ihaveamac/pyctr)** (Ian Burgwin, MIT).
 - **[Qt / PySide6](https://www.qt.io/)** (LGPL-3.0), **[Python](https://www.python.org/)**, **[PyCryptodome](https://www.pycryptodome.org/)**, **[cryptography](https://cryptography.io/)**, and **[PyInstaller](https://pyinstaller.org/)**.
 - **[woomïnstaller](https://github.com/shinyquagsire23/woominstaller)** (shinyquagsire23, LGPL-2.1): boot sequence reference.
+- **[OoT3D_Standalone_Free_Cam](https://github.com/Roberto-Nessy/OoT3D_Standalone_Free_Cam)** (Roberto-Nessy): camera logic reference for the native *Ocarina of Time 3D* Free Camera port.
 
 Reference documentation: [3dbrew](https://www.3dbrew.org/), [WiiUBrew](https://wiiubrew.org/), and WUP format study based on [NUSPacker](https://github.com/Maschell/NUSPacker) (no code reused).
 
