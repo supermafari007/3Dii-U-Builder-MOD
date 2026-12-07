@@ -1,409 +1,97 @@
 {
-  "_about": "Compatibility is keyed by 3DS program ID. Top-level profiles preserve Wii U build settings. _wiiu and _cemu add display-only results from v2.0.2 playtests. Cemu entries default to Plays and can be marked Limited for setup or short smoke checks. Complete is reserved for finished Wii U verification. mixed selects the safe video decoder for the tested base edition.",
+  "_about": "Compatibility is keyed by 3DS program ID. Top-level profiles preserve Wii U build settings. _wiiu and _cemu add display-only results. Cemu entries default to Plays and can be marked Limited for setup or short smoke checks. Complete is reserved for finished Wii U verification. mixed selects the safe video decoder for the tested base edition.",
   "_wiiu": {
-    "0004000000032D00": {
-      "name": "Super Street Fighter IV 3D Edition",
-      "status": "Plays",
-      "note": "Project playtest confirmed gameplay. The next opponent can show the wrong portrait, and minor texture issues remain."
-    },
-    "0004000000076500": {
-      "name": "Luigi's Mansion 2",
-      "edition": "Europe",
-      "status": "Plays",
-      "note": "Project playtest, European edition. Gameplay and cutscenes often fell below 30 fps, and the GamePad map could turn black while the HUD remained visible."
-    },
-    "0004000000148900": {
-      "name": "Hatsune Miku: Project Mirai DX",
-      "edition": "Europe",
-      "status": "Plays",
-      "note": "Project playtest reported that the European edition played well."
-    },
-    "00040000001D1C00": {
-      "name": "WarioWare Gold",
-      "status": "Plays",
-      "note": "Project playtest with the v1.2.0 update reported good gyro controls and an incorrectly rendered imported Mii. A separate report describes graphics corruption in a different test (issue #51)."
-    },
-    "00040000001BB200": {
-      "name": "Metroid: Samus Returns",
-      "status": "Plays",
-      "note": "Tested on real Wii U hardware. Playable after the rendering fixes for disappearing visuals."
-    }
+    "0004000000030100": {"name": "Kid Icarus: Uprising", "status": "Plays", "note": "Playtest report #169: played with issues. While the game technically runs, it runs very poorly. The game targets 30 FPS, but very rarely reaches it. As detailed in previous tests from other users, the cutscenes slow down, but other reports say that it \"plays great,\" only having FPS issues when \"lot…"},
+    "0004000000030200": {"name": "Kid Icarus: Uprising", "status": "Plays", "note": "Playtest report #156: played well. Only FPS issues with lots of projectiles on screen"},
+    "0004000000032D00": {"name": "Super Street Fighter IV 3D Edition", "status": "Plays", "note": "Project playtest confirmed gameplay. The next opponent can show the wrong portrait, and minor texture issues remain."},
+    "0004000000055F00": {"status": "Plays", "note": "Playtest report #166: played with issues. it boots and runs well, the freeze when E. Gadd shows the DS seems to be fixed and has little graphical issues and has some FPS drops in the cutscenes transitions while the cutscenes itself seems runs well with some little FPS drops and has little low perfo…"},
+    "0004000000061300": {"name": "TALES OF THE ABYSS", "status": "Limited", "note": "Playtest report #173: didn't work."},
+    "0004000000062300": {"name": "SONIC GENERATIONS", "status": "Plays", "note": "Playtest report #157: played well. Plays at around 30 fps, plays fine so far. Although, it is a little laggy at some spots though"},
+    "0004000000076500": {"name": "Luigi's Mansion 2", "status": "Plays", "note": "Project playtest, European edition. Gameplay and cutscenes often fell below 30 fps, and the GamePad map could turn black while the HUD remained visible."},
+    "0004000000086400": {"name": "Animal Crossing: New Leaf", "status": "Plays", "note": "Playtest report #176: played well. Only played through the opening scene (creating character) until saving is enabled. Original game with Welcome Amiibo Update applied, so take this with a grain of salt, as there may be problems later and this is a big game."},
+    "00040000000C8C00": {"name": "SONIC LOST WORLD", "status": "Plays", "note": "Playtest report #164: played well. i finished this game on older builds it had a game crash that was fixed, but now, it should be totally playable with no FPS drops (not that i could notice at least)"},
+    "00040000000F8100": {"name": "Mario Party: Island Tour", "status": "Plays", "note": "Playtest report #163: played with issues. it Boots and Runs, but same as Star Rush, has Many Graphical issues, but is less than Star Rush, the graphical issues is more around the demo (if you let the game stopped at title screen), the minigames, menu and the dices, the boards, Cutscenes and audio i…"},
+    "000400000010BF00": {"name": "Kirby: Triple Deluxe", "status": "Plays", "note": "Playtest report #167: played well. it boots and runs Almost perfectly well, it had just little FPS drops while jumping and pausing the game, but is probally only in the first play, otherwise, is perfectly playable from what i played so far and the cutscenes runs well too"},
+    "0004000000127500": {"name": "Sonic Boom: Shattered Crystal", "status": "Limited", "note": "Playtest report #160: didn't work. it doesn´t work and gives the same error as the other builds of No Recompiled Code"},
+    "0004000000137E00": {"name": "New Super Mario Bros. 2: Gold Edition", "status": "Plays", "note": "Playtest report #159: played well. 60 FPS on console"},
+    "0004000000148900": {"name": "Hatsune Miku: Project Mirai DX", "status": "Plays", "note": "Project playtest reported that the European edition played well."},
+    "0004000000161300": {"name": "Sonic Boom: Fire & Ice", "status": "Limited", "note": "Playtest report #161: didn't work. Same thing as Shattered Crystal, same error as the other builds of No Recompiled Code"},
+    "000400000017A400": {"name": "Fire Emblem Fates", "status": "Limited", "note": "Playtest report #154: didn't work. Character creation screen missing face, all cutscenes paint screen white(not sure which effect but it has to be common to paint 95% of the screen white), most squares on map black Succeeds #145 #150"},
+    "0004000000183600": {"name": "Kirby: Planet Robobot", "status": "Plays", "note": "Playtest report #168: played well. it Boots and Runs Perfectly well as Triple Deluxe, but slightly worser, it has some FPS drops more notable when entering a world in the first play and some little while playing"},
+    "0004000000186700": {"name": "My Nintendo PICROSS", "status": "Plays", "note": "Playtest report #175: played well. Played through the tutorial and finished one regular puzzle, noticed no problems whatsoever"},
+    "0004000000187E00": {"name": "Picross 3D: Round 2", "status": "Limited", "note": "Playtest report #174: didn't work. Will crash with error message (white text on black), WiiU hard reboot required"},
+    "000400000018A400": {"name": "Rhythm Heaven Megamix", "status": "Plays", "note": "Playtest report #179: played with issues. 60fps in menus and most games music desyncs from the gameplay also entering the menu desyncs it further"},
+    "000400000018F200": {"name": "Dragon Quest VIII", "status": "Plays", "note": "Playtest report #180: played well. Plays great so far (still in Prologue), early figting, entering and leaving houses, adjusting controls, quick save, and reloading quick saves, everything works as expected. Resolution is bumped up to 720p for the entire game, 29 to 30 FPS all of the time, except p…"},
+    "000400000019BD00": {"name": "Mario Party: Star Rush", "status": "Plays", "note": "Playtest report #162: played with issues. it Boots and Runs but has many Graphical issues, but i noticed that was little less than the previous build"},
+    "00040000001D1C00": {"name": "WarioWare Gold", "status": "Plays", "note": "Project playtest with the v1.2.0 update reported good gyro controls and an incorrectly rendered imported Mii. A separate report describes graphics corruption in a different test (issue #51)."},
+    "000400000F700200": {"name": "Xenoblade Chronicles 3D", "status": "Plays", "note": "Playtest report #177: played with issues. Low framerates on WiiU (hovering around 15FPS, also lowering the resolution to 480p doesn't change it)."}
   },
   "_cemu": {
-    "0004000000030100": {
-      "name": "Kid Icarus: Uprising",
-      "note": "About 30 fps in the recorded run. Cutscene videos played slowly."
-    },
-    "0004000000030800": {
-      "note": "Drove a 50cc Toad Circuit race and picked up items."
-    },
-    "0004000000032D00": {
-      "note": "Played Arcade matches in a diagnostic build. Some visual corruption was still visible."
-    },
-    "0004000000033500": {
-      "note": "Played in Kokiri Forest. Music returned to normal after the audio timing fix."
-    },
-    "0004000000033600": {
-      "note": "European edition. A contributor reported gameplay in PR #42."
-    },
-    "0004000000054000": {
-      "note": "Reached the opening world map in Cemu; full gameplay verified on real Wii U."
-    },
-    "0004000000076500": {
-      "note": "Played Gloomy Manor A-1 through the front gate, up the stairs, and to the first E. Gadd call."
-    },
-    "000400000007AE00": {
-      "note": "Played World 1-1 on a build with DLC."
-    },
-    "000400000008C300": {
-      "note": "Visited a resident's apartment and confirmed Save and Continue."
-    },
-    "0004000000086300": {
-      "note": "Played in town and used the clothing design tool."
-    },
-    "00040000000A5E00": {
-      "note": "Played the opening plaza through the early Toad rescues at about 30 fps. The battle and town-unfolding reports still need verification."
-    },
-    "00040000000D5A00": {
-      "note": "Reached the opening Antasma tutorial battle."
-    },
-    "00040000000EC300": {
-      "name": "The Legend of Zelda: A Link Between Worlds",
-      "note": "Explored Hyrule. Longer Cemu runs tested fixes for earlier reports of GamePad flashing and shader stutter on Wii U."
-    },
-    "000400000010BF00": {
-      "name": "Kirby: Triple Deluxe",
-      "note": "About 59 fps in the recorded run."
-    },
-    "0004000000123400": {
-      "name": "Persona Q: Shadow of the Labyrinth",
-      "note": "Explored the first labyrinth, reloaded a save, and played a battle."
-    },
-    "0004000000125500": {
-      "note": "A contributor reported 30 fps during gameplay and about 20 fps in the intro (PR #44)."
-    },
-    "0004000000138F00": {
-      "name": "Phoenix Wright: Ace Attorney Trilogy",
-      "note": "About 54 fps in the recorded run after the script stack-switch fix."
-    },
-    "0004000000148900": {
-      "status": "Limited",
-      "note": "Checked the room and Records menus. Rhythm gameplay is unverified in Cemu."
-    },
-    "000400000018A400": {
-      "name": "Rhythm Heaven Megamix",
-      "note": "About 60 fps in the recorded run."
-    },
-    "00040000001B4E00": {
-      "name": "Miitopia",
-      "status": "Limited",
-      "note": "Checked Mii setup and naming. Gameplay past setup is unverified. The game needs Mii files from your 3DS system dump."
-    },
-    "00040000001B5000": {
-      "note": "Explored and fought wild Pokémon."
-    },
-    "00040000001B5100": {
-      "note": "Explored and fought wild Pokémon."
-    },
-    "00040000001BB200": {
-      "name": "Metroid: Samus Returns",
-      "note": "Reached the SR388 landing and map in Cemu; gameplay verified on real Wii U."
-    },
-    "00040000001D1C00": {
-      "note": "Played early Mash League microgames in Story mode."
-    },
-    "00040000001D6800": {
-      "name": "Yo-kai Watch 3",
-      "note": "Explored the kitchen, won the early Cornfused battle, and returned to Mom."
-    },
-    "00040000001D7100": {
-      "name": "Persona Q2: New Cinema Labyrinth",
-      "note": "Explored the city, won the first battle, entered the portal, and saved."
-    }
+    "0004000000030100": {"name": "Kid Icarus: Uprising", "note": "About 30 fps in the recorded run. Cutscene videos played slowly."},
+    "0004000000030800": {"note": "Drove a 50cc Toad Circuit race and picked up items."},
+    "0004000000032D00": {"note": "Played Arcade matches in a diagnostic build. Some visual corruption was still visible."},
+    "0004000000033500": {"note": "Played in Kokiri Forest. Music returned to normal after the audio timing fix."},
+    "0004000000033600": {"note": "European edition. A contributor reported gameplay in PR #42."},
+    "0004000000054000": {"status": "Limited", "note": "Reached the opening world map. Level gameplay is unverified."},
+    "0004000000076500": {"note": "Played Gloomy Manor A-1 through the front gate, up the stairs, and to the first E. Gadd call."},
+    "000400000007AE00": {"note": "Played World 1-1 on a build with DLC."},
+    "0004000000086300": {"note": "Played in town and used the clothing design tool."},
+    "000400000008C300": {"note": "Visited a resident's apartment and confirmed Save and Continue."},
+    "00040000000A5E00": {"note": "Played the opening plaza through the early Toad rescues at about 30 fps. The battle and town-unfolding reports still need verification."},
+    "00040000000D5A00": {"note": "Reached the opening Antasma tutorial battle."},
+    "00040000000EC300": {"name": "The Legend of Zelda: A Link Between Worlds", "note": "Explored Hyrule. Longer Cemu runs tested fixes for earlier reports of GamePad flashing and shader stutter on Wii U."},
+    "000400000010BF00": {"name": "Kirby: Triple Deluxe", "note": "About 59 fps in the recorded run."},
+    "0004000000123400": {"name": "Persona Q: Shadow of the Labyrinth", "note": "Explored the first labyrinth, reloaded a save, and played a battle."},
+    "0004000000125500": {"note": "A contributor reported 30 fps during gameplay and about 20 fps in the intro (PR #44)."},
+    "0004000000138F00": {"name": "Phoenix Wright: Ace Attorney Trilogy", "note": "About 54 fps in the recorded run after the script stack-switch fix."},
+    "0004000000148900": {"status": "Limited", "note": "Checked the room and Records menus. Rhythm gameplay is unverified in Cemu."},
+    "000400000018A400": {"name": "Rhythm Heaven Megamix", "note": "About 60 fps in the recorded run."},
+    "00040000001B4E00": {"name": "Miitopia", "status": "Limited", "note": "Checked Mii setup and naming. Gameplay past setup is unverified. The game needs Mii files from your 3DS system dump."},
+    "00040000001B5000": {"note": "Explored and fought wild Pokémon."},
+    "00040000001B5100": {"note": "Explored and fought wild Pokémon."},
+    "00040000001BB200": {"name": "Metroid: Samus Returns", "status": "Limited", "note": "Reached the SR388 landing and map. The fix for earlier disappearing visuals still needs a Wii U retest."},
+    "00040000001D1C00": {"note": "Played early Mash League microgames in Story mode."},
+    "00040000001D6800": {"name": "Yo-kai Watch 3", "note": "Explored the kitchen, won the early Cornfused battle, and returned to Mom."},
+    "00040000001D7100": {"name": "Persona Q2: New Cinema Labyrinth", "note": "Explored the city, won the first battle, entered the portal, and saved."},
+    "000400000F700200": {"name": "Xenoblade Chronicles 3D", "note": "Playtest report #153: played with issues. low framrates textures not loading correctly on cemu"}
   },
-  "000400000008C300": {
-    "slug": "tomodachi",
-    "title_id": "0005000010334467",
-    "name": "Tomodachi Life",
-    "product": "WUP-N-TMDF",
-    "folder": "Tomodachi_Life",
-    "status": "Plays",
-    "note": "About 30 fps in console testing. User reports stutter while saving."
-  },
-  "000400000007AE00": {
-    "slug": "nsmb2",
-    "title_id": "0005000010334478",
-    "name": "New Super Mario Bros. 2",
-    "product": "WUP-N-MNS2",
-    "folder": "New_Super_Mario_Bros_2",
-    "status": "Plays",
-    "note": "Confirmed on Wii U in November 2026. A later US report describes crashes and a cropped GamePad screen (issue #38)."
-  },
-  "000400000007AF00": {
-    "slug": "nsmb2",
-    "title_id": "000500003D0007AF",
-    "name": "New Super Mario Bros. 2",
-    "product": "WUP-N-ABEP",
-    "folder": "New_Super_Mario_Bros_2",
-    "edition": "Europe",
-    "status": "Untested",
-    "note": ""
-  },
-  "000400000007AD00": {
-    "slug": "nsmb2",
-    "title_id": "000500003D0007AD",
-    "name": "New Super Mario Bros. 2",
-    "product": "WUP-N-ABEJ",
-    "folder": "New_Super_Mario_Bros_2",
-    "edition": "Japan",
-    "status": "Untested",
-    "note": ""
-  },
-  "00040000000A5E00": {
-    "slug": "sticker_star",
-    "title_id": "0005000010334477",
-    "name": "Paper Mario: Sticker Star",
-    "product": "WUP-N-MPSS",
-    "folder": "Paper_Mario_Sticker_Star",
-    "status": "Plays",
-    "note": "About 30 fps in the opening plaza. User reports Mario disappearing during battles and corrupted town-unfolding graphics."
-  },
-  "00040000000D5A00": {
-    "slug": "dream_team",
-    "title_id": "0005000010334479",
-    "name": "Mario & Luigi: Dream Team",
-    "product": "WUP-N-MLDT",
-    "folder": "Mario_Luigi_Dream_Team",
-    "status": "Plays",
-    "note": "About 30 fps in a Wii U playtest. A later test reported a title-screen freeze (issue #58)."
-  },
-  "0004000000132700": {
-    "slug": "paper_jam",
-    "title_id": "0005000010334480",
-    "name": "Mario & Luigi: Paper Jam",
-    "product": "WUP-N-MLPJ",
-    "folder": "Mario_Luigi_Paper_Jam",
-    "status": "Plays",
-    "note": "About 30 fps in a Wii U playtest. A later report describes disappearing characters, striped shadows, and corruption during transitions and Papercraft battles (issue #93)."
-  },
-  "00040000001B8F00": {
-    "slug": "superstar_saga",
-    "title_id": "0005000010334483",
-    "name": "Mario & Luigi: Superstar Saga + Bowser's Minions",
-    "product": "WUP-N-MLSS",
-    "folder": "Mario_Luigi_Superstar_Saga",
-    "status": "Plays",
-    "note": "60 fps on a console."
-  },
-  "00040000001D1400": {
-    "slug": "bowsers_inside",
-    "title_id": "0005000010334484",
-    "name": "Mario & Luigi: Bowser's Inside Story + Bowser Jr.'s Journey",
-    "product": "WUP-N-MLBI",
-    "folder": "Mario_Luigi_Bowsers_Inside_Story",
-    "status": "Plays",
-    "note": "30 fps on a console. Blowing into the GamePad's mic works, or click the right stick."
-  },
-  "00040000000F2F00": {
-    "slug": "layton_azran",
-    "title_id": "0005000010334485",
-    "name": "Professor Layton and the Azran Legacy",
-    "product": "WUP-N-LTAL",
-    "folder": "Layton_Azran_Legacy",
-    "status": "Plays",
-    "note": "About 58 fps on a console."
-  },
-  "00040000000A8500": {
-    "slug": "layton_mask",
-    "title_id": "0005000010334486",
-    "name": "Professor Layton and the Miracle Mask",
-    "product": "WUP-N-LTMM",
-    "folder": "Layton_Miracle_Mask",
-    "status": "Plays",
-    "note": "About 57 fps on a console."
-  },
-  "0004000000055F00": {
-    "slug": "darkmoon",
-    "title_id": "000500003D00055F",
-    "name": "Luigi's Mansion: Dark Moon",
-    "product": "WUP-N-AGGE",
-    "folder": "Luigis_Mansion_Dark_Moon",
-    "status": "Untested",
-    "note": "The North American edition reached Gloomy Manor in the native PC trial."
-  },
-  "0004000000030800": {
-    "slug": "g_amke",
-    "title_id": "000500003D000308",
-    "name": "MARIO KART 7",
-    "product": "WUP-N-AMKE",
-    "folder": "MARIO_KART_7",
-    "status": "Plays",
-    "note": "Project Wii U playtest with the update. A separate report describes a menu crash with an imported save on v1.2 (issue #53)."
-  },
-  "0004000000030700": {
-    "slug": "g_amke",
-    "title_id": "000500003D000307",
-    "name": "MARIO KART 7",
-    "product": "WUP-N-AMKP",
-    "folder": "MARIO_KART_7",
-    "edition": "Europe",
-    "status": "Untested",
-    "note": ""
-  },
-  "0004000000030600": {
-    "slug": "g_amke",
-    "title_id": "000500003D000306",
-    "name": "MARIO KART 7",
-    "product": "WUP-N-AMKJ",
-    "folder": "MARIO_KART_7",
-    "edition": "Japan",
-    "status": "Untested",
-    "note": ""
-  },
-  "00040000001B5000": {
-    "slug": "g_a2aa",
-    "title_id": "000500003D001B50",
-    "name": "Pokémon Ultra Sun",
-    "product": "WUP-N-A2AA",
-    "folder": "Pok_mon_Ultra_Sun",
-    "status": "Plays",
-    "note": "Project Wii U playtest with the update. Totem battles can drop frames (issue #47)."
-  },
-  "00040000001B5100": {
-    "slug": "g_a2ba",
-    "title_id": "000500003D001B51",
-    "name": "Pokémon Ultra Moon",
-    "product": "WUP-N-A2BA",
-    "folder": "Pok_mon_Ultra_Moon",
-    "status": "Plays",
-    "note": "Project Wii U playtest with the update."
-  },
-  "0004000000054000": {
-    "slug": "g_aree",
-    "title_id": "000500003D000540",
-    "name": "SUPER MARIO 3D LAND",
-    "product": "WUP-N-AREE",
-    "folder": "SUPER_MARIO_3D_LAND",
-    "status": "Plays",
-    "note": "Project Wii U playtest confirmed gameplay."
-  },
-  "0004000000086300": {
-    "slug": "g_egde",
-    "title_id": "000500003D000863",
-    "name": "Animal Crossing: New Leaf",
-    "product": "WUP-N-EGDE",
-    "folder": "Animal_Crossing_New_Leaf",
-    "status": "Plays",
-    "note": "Project Wii U playtest with the update. The tent could disappear visually after returning from town. Shampoodle Mii makeovers have also been reported to lose face and hair."
-  },
-  "0004000000033500": {
-    "slug": "g_aqee",
-    "title_id": "000500003D000335",
-    "name": "The Legend of Zelda Ocarina of Time 3D",
-    "product": "WUP-N-AQEE",
-    "folder": "The_Legend_of_Zelda_Ocarina_of_Time_3D",
-    "mixed": true,
-    "edition": "North America",
-    "status": "Plays",
-    "note": "Project Wii U playtest reported that the game played and looked good after the audio and graphics fixes. PR #42 also reports hardware play."
-  },
-  "0004000000033600": {
-    "slug": "g_aqep",
-    "title_id": "000500003D000336",
-    "name": "The Legend of Zelda Ocarina of Time 3D",
-    "product": "WUP-N-AQEP",
-    "folder": "The_Legend_of_Zelda_Ocarina_of_Time_3D",
-    "mixed": true,
-    "edition": "Europe",
-    "status": "Untested",
-    "note": ""
-  },
-  "0004000000125500": {
-    "slug": "g_ajre",
-    "title_id": "000500003D001255",
-    "name": "The Legend of Zelda Majora's Mask 3D",
-    "product": "WUP-N-AJRE",
-    "folder": "The_Legend_of_Zelda_Majora_s_Mask_3D",
-    "mixed": true,
-    "status": "Plays",
-    "note": "Project Wii U playtest confirmed gameplay with minor shadow, rendering, and shader issues. The right stick and ZL/ZR provide Circle Pad Pro input."
-  },
-  "0004000000125600": {
-    "slug": "g_ajrp",
-    "title_id": "000500003D001256",
-    "name": "The Legend of Zelda Majora's Mask 3D",
-    "product": "WUP-N-AJRP",
-    "folder": "The_Legend_of_Zelda_Majora_s_Mask_3D",
-    "mixed": true,
-    "edition": "Europe",
-    "status": "Untested",
-    "note": ""
-  },
-  "00040000000EC300": {
-    "slug": "g_bzle",
-    "title_id": "000500003D000EC3",
-    "name": "The Legend of Zelda: A Link Between Worlds",
-    "product": "WUP-N-BZLE",
-    "folder": "The_Legend_of_Zelda_A_Link_Between_Worlds",
-    "status": "Untested",
-    "note": ""
-  },
-  "00040000000EC400": {
-    "slug": "g_bzle",
-    "title_id": "000500003D000EC4",
-    "name": "The Legend of Zelda: A Link Between Worlds",
-    "product": "WUP-N-BZLP",
-    "folder": "The_Legend_of_Zelda_A_Link_Between_Worlds",
-    "edition": "Europe",
-    "status": "Untested",
-    "note": ""
-  },
-  "00040000000EC200": {
-    "slug": "g_bzle",
-    "title_id": "000500003D000EC2",
-    "name": "The Legend of Zelda: A Link Between Worlds",
-    "product": "WUP-N-BZLJ",
-    "folder": "The_Legend_of_Zelda_A_Link_Between_Worlds",
-    "edition": "Japan",
-    "status": "Untested",
-    "note": ""
-  },
-  "0004000000049000": {
-    "slug": "g_anre",
-    "title_id": "000500003D000490",
-    "name": "Star Fox 64 3D",
-    "product": "WUP-N-ANRE",
-    "folder": "Star_Fox_64_3D",
-    "status": "Untested",
-    "note": ""
-  },
-  "0004000000049100": {
-    "slug": "g_anre",
-    "title_id": "000500003D000491",
-    "name": "Star Fox 64 3D",
-    "product": "WUP-N-ANRP",
-    "folder": "Star_Fox_64_3D",
-    "edition": "Europe",
-    "status": "Untested",
-    "note": ""
-  },
-  "0004000000033200": {
-    "slug": "g_anre",
-    "title_id": "000500003D000332",
-    "name": "Star Fox 64 3D",
-    "product": "WUP-N-ANRJ",
-    "folder": "Star_Fox_64_3D",
-    "edition": "Japan",
-    "status": "Untested",
-    "note": ""
-  },
-  "0004000000154500": {
-    "slug": "g_jcpe",
-    "title_id": "000500003D001545",
-    "name": "BOXBOY!",
-    "product": "WUP-N-JCPE",
-    "folder": "BOXBOY",
-    "status": "Plays",
-    "note": "Tested on real Wii U hardware. Confirmed playable."
-  }
+  "000400000008C300": {"slug": "tomodachi", "title_id": "0005000010334467", "name": "Tomodachi Life", "product": "WUP-N-TMDF", "folder": "Tomodachi_Life",
+                       "status": "Plays", "note": "About 30 fps in console testing. User reports stutter while saving."},
+  "000400000007AE00": {"slug": "nsmb2", "title_id": "0005000010334478", "name": "New Super Mario Bros. 2", "product": "WUP-N-MNS2", "folder": "New_Super_Mario_Bros_2",
+                       "status": "Plays", "note": "Confirmed on Wii U in November 2026. A later US report describes crashes and a cropped GamePad screen (issue #38)."},
+  "00040000000A5E00": {"slug": "sticker_star", "title_id": "0005000010334477", "name": "Paper Mario: Sticker Star", "product": "WUP-N-MPSS", "folder": "Paper_Mario_Sticker_Star",
+                       "status": "Plays", "note": "About 30 fps in the opening plaza. User reports Mario disappearing during battles and corrupted town-unfolding graphics."},
+  "00040000000D5A00": {"slug": "dream_team", "title_id": "0005000010334479", "name": "Mario & Luigi: Dream Team", "product": "WUP-N-MLDT", "folder": "Mario_Luigi_Dream_Team",
+                       "status": "Plays", "note": "About 30 fps in a Wii U playtest. A later test reported a title-screen freeze (issue #58)."},
+  "0004000000132700": {"slug": "paper_jam", "title_id": "0005000010334480", "name": "Mario & Luigi: Paper Jam", "product": "WUP-N-MLPJ", "folder": "Mario_Luigi_Paper_Jam",
+                       "status": "Plays", "note": "About 30 fps in a Wii U playtest. A later report describes disappearing characters, striped shadows, and corruption during transitions and Papercraft battles (issue #93)."},
+  "00040000001B8F00": {"slug": "superstar_saga", "title_id": "0005000010334483", "name": "Mario & Luigi: Superstar Saga + Bowser's Minions", "product": "WUP-N-MLSS",
+                       "folder": "Mario_Luigi_Superstar_Saga", "status": "Plays", "note": "60 fps on a console."},
+  "00040000001D1400": {"slug": "bowsers_inside", "title_id": "0005000010334484", "name": "Mario & Luigi: Bowser's Inside Story + Bowser Jr.'s Journey", "product": "WUP-N-MLBI",
+                       "folder": "Mario_Luigi_Bowsers_Inside_Story", "status": "Plays", "note": "30 fps on a console. Blowing into the GamePad's mic works, or click the right stick."},
+  "00040000000F2F00": {"slug": "layton_azran", "title_id": "0005000010334485", "name": "Professor Layton and the Azran Legacy", "product": "WUP-N-LTAL", "folder": "Layton_Azran_Legacy",
+                       "status": "Plays", "note": "About 58 fps on a console."},
+  "00040000000A8500": {"slug": "layton_mask", "title_id": "0005000010334486", "name": "Professor Layton and the Miracle Mask", "product": "WUP-N-LTMM", "folder": "Layton_Miracle_Mask",
+                       "status": "Plays", "note": "About 57 fps on a console."},
+  "0004000000055F00": {"slug": "darkmoon", "title_id": "000500003D00055F", "name": "Luigi's Mansion: Dark Moon", "product": "WUP-N-AGGE", "folder": "Luigis_Mansion_Dark_Moon",
+                       "status": "Untested", "note": "The North American edition reached Gloomy Manor in the native PC trial."},
+  "0004000000030800": {"slug": "g_amke", "title_id": "000500003D000308", "name": "MARIO KART 7", "product": "WUP-N-AMKE", "folder": "MARIO_KART_7",
+                       "status": "Plays", "note": "Project Wii U playtest with the update. A separate report describes a menu crash with an imported save on v1.2 (issue #53)."},
+  "00040000001B5000": {"slug": "g_a2aa", "title_id": "000500003D001B50", "name": "Pokémon Ultra Sun", "product": "WUP-N-A2AA", "folder": "Pok_mon_Ultra_Sun",
+                       "status": "Plays", "note": "Project Wii U playtest with the update. Totem battles can drop frames (issue #47)."},
+  "00040000001B5100": {"slug": "g_a2ba", "title_id": "000500003D001B51", "name": "Pokémon Ultra Moon", "product": "WUP-N-A2BA", "folder": "Pok_mon_Ultra_Moon",
+                       "status": "Plays", "note": "Project Wii U playtest with the update."},
+  "0004000000054000": {"slug": "g_aree", "title_id": "000500003D000540", "name": "SUPER MARIO 3D LAND", "product": "WUP-N-AREE", "folder": "SUPER_MARIO_3D_LAND",
+                       "status": "Plays", "note": "Project Wii U playtest confirmed gameplay."},
+  "0004000000086300": {"slug": "g_egde", "title_id": "000500003D000863", "name": "Animal Crossing: New Leaf", "product": "WUP-N-EGDE", "folder": "Animal_Crossing_New_Leaf",
+                       "status": "Plays", "note": "Project Wii U playtest with the update. The tent could disappear visually after returning from town. Shampoodle Mii makeovers have also been reported to lose face and hair."},
+  "0004000000033500": {"slug": "g_aqee", "title_id": "000500003D000335", "name": "The Legend of Zelda Ocarina of Time 3D", "product": "WUP-N-AQEE",
+                       "folder": "The_Legend_of_Zelda_Ocarina_of_Time_3D", "mixed": true, "edition": "North America",
+                       "status": "Plays", "note": "Project Wii U playtest reported that the game played and looked good after the audio and graphics fixes. PR #42 also reports hardware play."},
+  "0004000000033600": {"slug": "g_aqep", "title_id": "000500003D000336", "name": "The Legend of Zelda Ocarina of Time 3D", "product": "WUP-N-AQEP",
+                       "folder": "The_Legend_of_Zelda_Ocarina_of_Time_3D", "mixed": true, "edition": "Europe",
+                       "status": "Untested", "note": ""},
+  "0004000000125500": {"slug": "g_ajre", "title_id": "000500003D001255", "name": "The Legend of Zelda Majora's Mask 3D", "product": "WUP-N-AJRE",
+                       "folder": "The_Legend_of_Zelda_Majora_s_Mask_3D", "mixed": true,
+                       "status": "Plays", "note": "Project Wii U playtest confirmed gameplay with minor shadow, rendering, and shader issues. The right stick and ZL/ZR provide Circle Pad Pro input."}
 }

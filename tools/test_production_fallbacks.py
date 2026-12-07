@@ -31,6 +31,31 @@ class ProductionFallbackTests(unittest.TestCase):
                 self.assertEqual(production.prefix_packet('input',output,20),(0,2))
                 self.assertEqual(production.prefix_packet('input',output,10000,1),(1,1))
 
+    def test_family_cache_returns_the_same_pack(self):
+        import sys
+        sys.path.insert(0,str(production.ROOT/'tools/win'))
+        calls=[]
+        def fake_build(generator,compiler,output,jobs,**options):
+            calls.append(options)
+            output.mkdir(parents=True,exist_ok=True)
+            (output/'fallback-shaders.bin').write_bytes(b'pack'+bytes(range(64)))
+            (output/'fallback-build-report.json').write_text('{"uncompiled_families": 3}\n')
+            return output/'fallback-shaders.bin'
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            inputs=root/'fragment-states.bin';inputs.write_bytes(b'states')
+            key=production.family_key('identity',inputs,'material',False,('--fallback',),1024)
+            self.assertNotEqual(key,production.family_key('identity',inputs,'lighting',True,('--fallback',),1024))
+            self.assertNotEqual(key,production.family_key('other',inputs,'material',False,('--fallback',),1024))
+            with patch.object(production,'build',fake_build):
+                first=production.cached_build(root/'cache',key,'gen','glslc',root/'a',2,materials=inputs)
+                second=production.cached_build(root/'cache',key,'gen','glslc',root/'b',2,materials=inputs)
+            self.assertEqual(len(calls),1)
+            self.assertEqual(first.read_bytes(),second.read_bytes())
+            self.assertEqual((root/'a/fallback-build-report.json').read_text(),(root/'b/fallback-build-report.json').read_text())
+            inputs.write_bytes(b'other states')
+            self.assertNotEqual(key,production.family_key('identity',inputs,'material',False,('--fallback',),1024))
+
     def test_regular_shader_build_requires_integration(self):
         # This boundary was absent in the faulty build: exercise build_shaders
         # with its compilation mocked, while requiring real integration dispatch.

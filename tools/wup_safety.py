@@ -17,7 +17,7 @@ NAND_DIRS = {'nand', 'slc', 'slccmpt', 'mlc', 'mlc01', 'storage_slc', 'storage_s
 
 def check_title_id(title_id):
     low = title_id & 0xffffffff
-    if title_id >> 32 not in (0x00050000, 0x0005000e) or (low >> 24 not in (0x1d, 0x3d) and low not in LEGACY_IDS):
+    if title_id >> 32 not in (0x00050000, 0x0005000e) or (low >> 24 not in (0x1d, 0x1e, 0x3d) and low not in LEGACY_IDS):
         raise ValueError('Refusing a title ID outside 3Dii U: existing console tickets must not be replaced.')
 
 

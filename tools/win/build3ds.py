@@ -470,8 +470,9 @@ def game_env(g):
     return dict(os.environ, RECOMP_CRO_BASE=CRO_BASE)
 
 
-def do_gen(g, args, gen_dir=None, abi=None):
-    argv = [sys.executable, ROOT + '/tools/win/gen_lf.py', g.dir, gen_dir or g.gen_dir, '--extra', functions_list(g)]
+def gen_argv(g, gen_dir=None, abi=None):
+    """gen.py's command line after the interpreter (do_gen's, and part of the gen cache's key)"""
+    argv = [ROOT + '/tools/win/gen_lf.py', g.dir, gen_dir or g.gen_dir, '--extra', functions_list(g)]
     if g.mode == 'resumable':
         if abi:
             raise ValueError('resumable code cannot be generated with ABI mode')
@@ -479,12 +480,144 @@ def do_gen(g, args, gen_dir=None, abi=None):
     elif g.mode == 'abi' if abi is None else abi:
         argv.append('--abi')
         argv += [f'--safe-range={lo:x}-{hi:x}' for lo, hi in getattr(g, 'safe_ranges', [])]
+    return argv
+
+
+def do_gen(g, args, gen_dir=None, abi=None):
+    argv = [sys.executable] + gen_argv(g, gen_dir, abi)
     r = run(argv, cwd=ROOT + '/third_party/3dsrecomp', env=game_env(g), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
     for line in r.stdout.splitlines():
         if re.search(r'instructions:|^functions|undefined instructions|Error|Traceback', line):
             print(line[:140])
     if r.returncode:
         sys.exit(r.stdout[-2000:])
+
+
+# The C gen.py wrote, kept by what went into it. The builder app extracts a game into a new folder at every build, so need_gen's dates always
+# said to regenerate, and gen.py (single-threaded Python) ran whole even with nothing changed. One copy per game and mode, beside the work
+# folder as objcache and shadercache are; THREEDII_NO_GENCACHE=1 turns it off. Trouble with it never fails a build: gen.py then just runs.
+GEN_CACHE_MAX_BYTES = 1 << 30
+
+
+def gen_cache_dir():
+    return os.environ.get('THREEDII_GENCACHE') or os.path.join(os.path.dirname(WORK), 'gencache')
+
+
+def _file_digest(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.digest()
+
+
+def gen_key(g):
+    """Everything gen.py reads, by content: need_gen's inputs (the recompiler, this script, gen_lf.py, the entry lists, code.bin, info.json and
+    the RomFS images its CROs come from), its command line and the RECOMP_ settings. Missing one would hand back C made from other inputs,
+    so when in doubt an input is in: a needless miss only costs a gen.py run."""
+    h = hashlib.sha256(b'3diiu gen cache 1\0')
+
+    def part(label, data=b''):
+        h.update(f'{label}\0{len(data)}\0'.encode())
+        h.update(data)
+
+    part('python', sys.version.encode())
+    part('argv', '\0'.join(os.path.abspath(a) if os.path.isabs(a) else a for a in gen_argv(g)).encode())
+    part('env', '\0'.join(f'{k}={v}' for k, v in sorted(game_env(g).items()) if k.startswith('RECOMP_')).encode())
+    files = sorted((os.path.relpath(p, ROOT).replace('\\', '/'), p) for p in recompiler_sources() + [__file__, ROOT + '/tools/win/gen_lf.py'])
+    files.append(('functions', functions_list(g)))
+    files += [(name, f'{g.dir}/{name}') for name in ('info.json', 'code.bin', 'romfs.bin', 'update_romfs.bin')]
+    for label, path in files:
+        if os.path.isfile(path):
+            part(label, _file_digest(path))
+        else:
+            part(label + ' (absent)')
+    return h.hexdigest()
+
+
+def _gen_slot(g):
+    return os.path.join(gen_cache_dir(), hashlib.sha256(f'{g.name}\0{g.gen}'.encode()).hexdigest()[:24])
+
+
+def gen_fetch(g, key):
+    """Puts the C cached for key in g.gen_dir. False when there's none or it couldn't be copied whole: gen.py then runs."""
+    slot = _gen_slot(g)
+    touched = False
+    try:
+        with objcache.file_locks(slot + '.lock'):
+            objcache._checked(slot, directory=True)
+            with open(os.path.join(slot, 'key'), encoding='ascii') as f:
+                if f.read() != key:
+                    return False
+            touched = True
+            shutil.rmtree(g.gen_dir, ignore_errors=True)
+            # copy, not copy2: new dates, so stale() sends every object back through objcache, which compares the preprocessed C itself
+            shutil.copytree(os.path.join(slot, 'files'), g.gen_dir, copy_function=shutil.copy)
+            os.utime(os.path.join(slot, 'key'))  # recently used
+        return True
+    except (OSError, ValueError):
+        if touched:
+            shutil.rmtree(g.gen_dir, ignore_errors=True)  # never half a generation: gen.py writes it all again
+        return False
+
+
+def gen_store(g, key):
+    """Keeps what gen.py just wrote in g.gen_dir under key. Its key file is written last, so an interrupted copy is never taken for whole."""
+    slot = _gen_slot(g)
+    try:
+        with objcache.file_locks(slot + '.lock'):
+            objcache._checked(slot, directory=True)
+            shutil.rmtree(slot, ignore_errors=True)
+            shutil.copytree(g.gen_dir, os.path.join(slot, 'files'))
+            with open(os.path.join(slot, 'key'), 'w', encoding='ascii') as f:
+                f.write(key)
+    except (OSError, ValueError):
+        shutil.rmtree(slot, ignore_errors=True)
+        return
+    _trim_gen_cache(slot)
+
+
+def _trim_gen_cache(keep, max_bytes=GEN_CACHE_MAX_BYTES):
+    """drops the least recently used games' C until the cache is under max_bytes; never the one just kept"""
+    try:
+        slots = []
+        for entry in os.scandir(gen_cache_dir()):
+            if not entry.is_dir(follow_symlinks=False) or not re.fullmatch(r'[0-9a-f]{24}', entry.name):
+                continue
+            size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(entry.path) for f in fs)
+            key = os.path.join(entry.path, 'key')
+            slots.append((os.path.getmtime(key) if os.path.isfile(key) else 0, size, entry.path))
+    except OSError:
+        return
+    total = sum(size for _, size, _ in slots)
+    for _, size, path in sorted(slots):
+        if total <= max_bytes:
+            break
+        if os.path.normcase(path) == os.path.normcase(keep):
+            continue
+        try:
+            with objcache.file_locks(path + '.lock'):
+                shutil.rmtree(path)
+            total -= size
+        except (OSError, ValueError):
+            pass
+
+
+def gen_or_fetch(g, args):
+    """do_gen, or the same C from the gen cache"""
+    key = None
+    if os.environ.get('THREEDII_NO_GENCACHE', '0') == '0':
+        try:
+            key = gen_key(g)
+        except (OSError, ValueError):
+            key = None
+    if key and gen_fetch(g, key):
+        print('recompiled C unchanged: taken from the gen cache')
+        return
+    print('recompiling the game to C')
+    do_gen(g, args)
+    if key:
+        gen_store(g, key)
 
 
 # ---------------------------------------------------------------- the Wii U build
@@ -663,8 +796,7 @@ def build_game_code(g, args):
 
 def build_code(g, args):
     if need_gen(g):
-        print('recompiling the game to C')
-        do_gen(g, args)
+        gen_or_fetch(g, args)
     link_setup()
     rt = build_runtime(g, args)
     code = build_game_code(g, args)

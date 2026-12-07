@@ -20,10 +20,11 @@ namespace wiiu { bool av_timing_enabled(); }
 #include <set>
 
 #include "loader.h"
+#include "oot3d_freecam.h"
 #include "service.h"
 #include "services/services.h"
 
-extern u64 rt_lookups, rt_lookup_misses;
+extern u32 rt_lookups, rt_lookup_misses;
 
 namespace kernel {
 
@@ -838,7 +839,8 @@ static void resumable_runner() {
 #ifdef __WIIU__
         const bool sampled = sample_runner && detailed_diagnostics(t);
         const u64 batch_begin = sampled ? real_ns() : 0;
-        const u64 svc_begin = runner_svc_ns, lookups_begin = rt_lookups, misses_begin = rt_lookup_misses;
+        const u64 svc_begin = runner_svc_ns;
+        const u32 lookups_begin = rt_lookups, misses_begin = rt_lookup_misses;
 #endif
         unsigned steps = 0;
         for (; steps < 256;) {
@@ -1494,10 +1496,14 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
             LOG("[svc] stack %08x: %08x %08x %08x %08x\n", a, r32(a), r32(a + 4), r32(a + 8), r32(a + 12));
         // Said first, as the screen shows only the start: the last thing the game asked for was a system archive its build lacks, and it has
         // opened nothing since. Three testers' Tomodachi Life stopped here with only the numbers below (2026-11-10 to 12): the bad-word list.
+        char recent_ipc[220];
+        format_recent_service_errors(recent_ipc, sizeof recent_ipc);
         if (const u64 tid = g_missing_system_archive)
             FATAL("This game asked for %s from your 3DS (system archive %016llx), which its build doesn't have, and stopped. Build it again with "
-                  "your 3DS system files.\n[svc] Break(%u) from thread %u, lr=%08x\n", system_archive_name(tid), (unsigned long long)tid, c->r[0], t->id, c->r[14]);
-        FATAL("[svc] Break(%u) from thread %u, lr=%08x\n", c->r[0], t->id, c->r[14]);
+                  "your 3DS system files.\n[svc] Break(%u) from thread %u, lr=%08x r0=%08x r1=%08x%s\n",
+                  system_archive_name(tid), (unsigned long long)tid, c->r[0], t->id, c->r[14], c->r[0], c->r[1], recent_ipc);
+        FATAL("[svc] Break(%u) from thread %u, lr=%08x r0=%08x r1=%08x r2=%08x r3=%08x%s\n",
+              c->r[0], t->id, c->r[14], c->r[0], c->r[1], c->r[2], c->r[3], recent_ipc);
     }
     case 0x3D: {
         std::string s((const char *)gptr(c->r[0]), (size_t)(s32)c->r[1]);
@@ -1521,7 +1527,7 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
 
 KStats kstats;
 }  // namespace kernel
-extern u64 rt_lookups, rt_lookup_misses;
+extern u32 rt_lookups, rt_lookup_misses;
 namespace kernel {
 
 std::string kstats_report(u64 frames) {
@@ -1546,8 +1552,8 @@ std::string kstats_report(u64 frames) {
         snprintf(b, sizeof b, "%s %s %.1f", i ? "," : " | requests:", r[i].second.c_str(), (double)r[i].first / frames);
         out += b;
     }
-    static u64 previous_lookups, previous_misses;
-    const u64 lookups = rt_lookups, misses = rt_lookup_misses;
+    static u32 previous_lookups, previous_misses;
+    const u32 lookups = rt_lookups, misses = rt_lookup_misses;
     snprintf(b, sizeof b, " | indirect jumps %.1f, %.1f not in the cache", (double)(lookups - previous_lookups) / frames, (double)(misses - previous_misses) / frames);
     out += b;
     previous_lookups = lookups; previous_misses = misses;
@@ -1804,7 +1810,13 @@ bool checkpoint::kernel_capture(Image &im) {
 }
 #endif
 
-extern "C" void rt_svc(CPU *c, u32 imm) { kernel::svc_dispatch(c, imm); }
+extern "C" void rt_svc(CPU *c, u32 imm) {
+    if (imm == 0x7Eu) {
+        oot3d_freecam::svc_dispatch(c);
+        return;
+    }
+    kernel::svc_dispatch(c, imm);
+}
 
 volatile u32 rt_preempt_flag;
 

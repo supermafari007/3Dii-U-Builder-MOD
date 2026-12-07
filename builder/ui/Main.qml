@@ -675,13 +675,13 @@ ApplicationWindow {
                         NavIcon { width: 15; height: 15; kind: "issue"; strokeColor: topIssueMa.containsMouse ? win.cyanBright : win.cyan }
                         Text {
                             text: app.tr.btn_issues_short
-                            color: topIssueMa.containsMouse ? win.cyanBright : win.textPrimary
+                            color: topIssueMa.containsMouse ? win.cyanBright : (win.isDark ? "#FFFFFF" : win.textPrimary)
                             font.family: win.fontBody; font.pixelSize: 11; font.weight: Font.DemiBold
                         }
                     }
                     MouseArea {
                         id: topIssueMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: Qt.openUrlExternally("https://github.com/supermafari007/3Dii-U-Builder-MOD/issues/new")
+                        onClicked: app.openReportModal()
                     }
                     ToolTip {
                         visible: topIssueMa.containsMouse
@@ -1442,7 +1442,7 @@ ApplicationWindow {
                         // ---- CARD 3: BOTTOM ACTION BAR (EXACT MOCKUP 1) ----
                         Rectangle {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: app.building || app.view === "done" || app.view === "failed" ? 110 : 66
+                            Layout.preferredHeight: (app.building || app.view === "done" || app.view === "failed" ? 110 : 66) + (app.isMarioKart7 ? 52 : 0)
                             radius: 14
                             color: win.cardColor
                             border.width: 1
@@ -1453,6 +1453,48 @@ ApplicationWindow {
                                 anchors.leftMargin: 16; anchors.rightMargin: 16
                                 anchors.topMargin: 10; anchors.bottomMargin: 10
                                 spacing: 8
+
+                                // CTGP-7 Wii U Edition strip (paused — visible but disabled until full support is ready)
+                                Rectangle {
+                                    visible: app.isMarioKart7
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 42
+                                    radius: 9
+                                    color: win.inputBg
+                                    border.width: 1
+                                    border.color: win.borderLight
+                                    opacity: 0.62
+                                    enabled: false
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 12; anchors.rightMargin: 10
+                                        spacing: 10
+
+                                        RedSwitch {
+                                            checked: false
+                                            enabled: false
+                                        }
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 0
+                                            Text {
+                                                text: app.tr.ctgp7_title || "Integrar CTGP-7 (Edición Wii U)"
+                                                color: win.textMuted
+                                                font.pixelSize: 12
+                                                font.weight: Font.DemiBold
+                                            }
+                                            Text {
+                                                text: app.tr.ctgp7_disabled_msg || "Modo Experimental - Desactivado temporalmente"
+                                                color: win.textMuted
+                                                font.pixelSize: 10
+                                                elide: Text.ElideRight
+                                                Layout.fillWidth: true
+                                            }
+                                        }
+                                    }
+                                }
 
                                 // Live build progress strip when compiling directly
                                 ColumnLayout {
@@ -2930,14 +2972,14 @@ ApplicationWindow {
                                     NavIcon { width: 16; height: 16; kind: "issue"; strokeColor: helpIssueMa.containsMouse ? win.cyanBright : win.cyan }
                                     Text {
                                         text: app.tr.btn_report_issue
-                                        color: helpIssueMa.containsMouse ? win.cyanBright : win.textPrimary
+                                        color: helpIssueMa.containsMouse ? win.cyanBright : (win.isDark ? "#FFFFFF" : win.textPrimary)
                                         font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold
                                     }
                                     Text { text: "↗"; color: helpIssueMa.containsMouse ? win.cyanBright : win.textMuted; font.pixelSize: 12; font.weight: Font.Bold }
                                 }
                                 MouseArea {
                                     id: helpIssueMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                    onClicked: Qt.openUrlExternally("https://github.com/supermafari007/3Dii-U-Builder-MOD/issues/new")
+                                    onClicked: app.openReportModal()
                                 }
                             }
                         }
@@ -3742,7 +3784,7 @@ ApplicationWindow {
                                                     color: win.inputBg; border.width: 1; border.color: win.borderColor
                                                     Text {
                                                         anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; verticalAlignment: Text.AlignVCenter
-                                                        text: app.ttSelectedSd ? (app.ttSelectedSd.replace(/[\\\/]+$/, "") + "\\install") : app.tr.tt_no_drive
+                                                        text: app.ttSelectedSd ? (app.ttSelectedSd.replace(/[\\\/]+$/, "").toLowerCase().endsWith("\\install") || app.ttSelectedSd.replace(/[\\\/]+$/, "").toLowerCase().endsWith("/install") ? app.ttSelectedSd.replace(/[\\\/]+$/, "") : (app.ttSelectedSd.replace(/[\\\/]+$/, "") + "\\install")) : app.tr.tt_no_drive
                                                         color: app.ttSelectedSd ? win.textPrimary : win.textMuted; font.family: win.fontMono; font.pixelSize: 11; elide: Text.ElideMiddle
                                                     }
                                                 }
@@ -3751,7 +3793,7 @@ ApplicationWindow {
                                             Item { Layout.fillHeight: true }
                                             ActionPill {
                                                 Layout.fillWidth: true; implicitHeight: 40; primary: true
-                                                enabled: !app.ttBusy && (app.ttPackages || []).length > 0
+                                                enabled: !app.ttBusy && app.ttSelectedSd !== "" && (app.ttPackages || []).length > 0
                                                 opacity: enabled ? 1.0 : 0.45
                                                 label: app.tr.tt_btn_send_sd + (win.ttSelectedCount > 0 ? (" (" + win.ttSelectedCount + ")") : "")
                                                 onClicked: app.sendToSd(win.ttSelectedPaths())
@@ -4311,6 +4353,195 @@ ApplicationWindow {
                 anchors.fill: parent
                 kind: win.zoomKind || "tv"
                 enlarged: true
+            }
+        }
+    }
+
+    // ==================== REPORT MODAL (GOOGLE SHEETS) ====================
+    Rectangle {
+        id: reportModal
+        visible: app.reportOpen
+        anchors.fill: parent; color: Qt.rgba(0, 0, 0, 0.72); z: 98
+        property int selectedCatIdx: 1
+        readonly property var catList: [
+            app.tr.rep_cat_build || "Build failed",
+            app.tr.rep_cat_crash || "Wii U Crash",
+            app.tr.rep_cat_gfx   || "Graphics bug",
+            app.tr.rep_cat_ok    || "Works great",
+            app.tr.rep_cat_sug   || "Suggestion"
+        ]
+        property bool includeLog: true
+        onVisibleChanged: {
+            if (visible) {
+                repGameField.text = ""
+                repRegionField.text = ""
+                repDescField.text = ""
+                repContactField.text = ""
+                reportModal.includeLog = true
+                reportModal.selectedCatIdx = 1
+            }
+        }
+        MouseArea { anchors.fill: parent; onClicked: app.closeReportModal() }
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(win.width - 60, 560)
+            implicitHeight: repCol.implicitHeight + 40
+            radius: 16; color: win.cardColor; border.width: 1.5; border.color: win.cyan
+            MouseArea { anchors.fill: parent } // swallow backdrop clicks
+            ColumnLayout {
+                id: repCol
+                anchors.fill: parent; anchors.margins: 20; spacing: 11
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Text {
+                        text: app.tr.rep_title || "Submit Game / Bug Report"
+                        color: win.textPrimary; font.family: win.fontHeading; font.pixelSize: 17; font.weight: Font.Bold
+                    }
+                    Item { Layout.fillWidth: true }
+                    SoftButton { label: "✕"; onClicked: app.closeReportModal() }
+                }
+
+                Text {
+                    Layout.fillWidth: true; wrapMode: Text.WordWrap
+                    text: app.tr.rep_subtitle || ""
+                    color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12
+                }
+
+                // Game Title (manual entry ONLY, never auto-filled)
+                Text {
+                    text: app.tr.rep_game_lbl || "Game title *"
+                    color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold
+                }
+                TextField {
+                    id: repGameField
+                    Layout.fillWidth: true; implicitHeight: 36
+                    placeholderText: app.tr.rep_game_ph || "e.g. Asphalt 3D, Star Fox 64 3D, Mario Kart 7..."
+                    color: win.textPrimary; placeholderTextColor: win.textDim
+                    font.family: win.fontBody; font.pixelSize: 13
+                    background: Rectangle { radius: 8; color: win.inputBg; border.width: 1; border.color: repGameField.activeFocus ? win.cyan : win.borderLight }
+                }
+
+                // Region / Format + Contact row
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 10
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: 4
+                        Text { text: app.tr.rep_region_lbl || "Region / Format (optional)"; color: win.textMuted; font.pixelSize: 11 }
+                        TextField {
+                            id: repRegionField
+                            Layout.fillWidth: true; implicitHeight: 34
+                            placeholderText: "USA · .3ds / .cia"
+                            color: win.textPrimary; placeholderTextColor: win.textDim; font.pixelSize: 12
+                            background: Rectangle { radius: 8; color: win.inputBg; border.width: 1; border.color: repRegionField.activeFocus ? win.cyan : win.borderLight }
+                        }
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: 4
+                        Text { text: app.tr.rep_contact_lbl || "Contact / Handle (optional)"; color: win.textMuted; font.pixelSize: 11 }
+                        TextField {
+                            id: repContactField
+                            Layout.fillWidth: true; implicitHeight: 34
+                            placeholderText: app.tr.rep_contact_ph || "Discord / Email"
+                            color: win.textPrimary; placeholderTextColor: win.textDim; font.pixelSize: 12
+                            background: Rectangle { radius: 8; color: win.inputBg; border.width: 1; border.color: repContactField.activeFocus ? win.cyan : win.borderLight }
+                        }
+                    }
+                }
+
+                // Category selector pills
+                Text {
+                    text: app.tr.rep_type_lbl || "Report type"
+                    color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold
+                }
+                Flow {
+                    Layout.fillWidth: true; spacing: 6
+                    Repeater {
+                        model: reportModal.catList
+                        delegate: Rectangle {
+                            readonly property bool active: reportModal.selectedCatIdx === index
+                            implicitHeight: 28; implicitWidth: catLbl.implicitWidth + 20; radius: 14
+                            color: active ? (win.isDark ? "#0088B0" : win.cyan) : win.inputBg
+                            border.width: 1; border.color: active ? win.cyanBright : win.borderLight
+                            Text {
+                                id: catLbl; anchors.centerIn: parent; text: modelData
+                                color: active ? (win.isDark ? "#FFFFFF" : "#061220") : (win.isDark ? "#FFFFFF" : win.textPrimary)
+                                font.family: win.fontBody; font.pixelSize: 11; font.weight: active ? Font.Bold : Font.Medium
+                            }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: reportModal.selectedCatIdx = index }
+                        }
+                    }
+                }
+
+                // Description
+                Text {
+                    text: app.tr.rep_desc_lbl || "Description *"
+                    color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold
+                }
+                Rectangle {
+                    Layout.fillWidth: true; implicitHeight: 92; radius: 8
+                    color: win.inputBg; border.width: 1; border.color: repDescField.activeFocus ? win.cyan : win.borderLight
+                    ScrollView {
+                        anchors.fill: parent; anchors.margins: 6; clip: true
+                        TextArea {
+                            id: repDescField
+                            wrapMode: TextArea.Wrap
+                            placeholderText: app.tr.rep_desc_ph || ""
+                            color: win.textPrimary; placeholderTextColor: win.textDim
+                            font.family: win.fontBody; font.pixelSize: 12
+                            background: null
+                        }
+                    }
+                }
+
+                // Include sanitized build log toggle
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 8
+                    Rectangle {
+                        width: 18; height: 18; radius: 5
+                        color: reportModal.includeLog ? win.cyan : win.inputBg
+                        border.width: 1.5; border.color: reportModal.includeLog ? win.cyanBright : win.borderLight
+                        Text { anchors.centerIn: parent; text: reportModal.includeLog ? "✓" : ""; color: win.isDark ? "#FFFFFF" : "#061220"; font.pixelSize: 12; font.weight: Font.Bold }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: reportModal.includeLog = !reportModal.includeLog }
+                    }
+                    Text {
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap
+                        text: app.tr.rep_attach_log || ""
+                        color: win.textMuted; font.pixelSize: 11
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: reportModal.includeLog = !reportModal.includeLog }
+                    }
+                }
+
+                // Live status message
+                Text {
+                    visible: app.reportStatus !== ""
+                    Layout.fillWidth: true; wrapMode: Text.WordWrap
+                    text: app.reportStatus
+                    color: app.reportOk ? "#34D399" : win.redBright
+                    font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.DemiBold
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 8
+                    Item { Layout.fillWidth: true }
+                    SoftButton { label: app.tr.rep_cancel || "Cancel"; enabledBtn: !app.reportBusy; onClicked: app.closeReportModal() }
+                    Rectangle {
+                        id: sendRepBtn
+                        implicitHeight: 36; implicitWidth: sendRepTxt.implicitWidth + 28; radius: 10
+                        opacity: !app.reportBusy ? 1.0 : 0.45
+                        color: win.isDark ? (sendRepMa.containsMouse ? "#00A3D4" : "#0088B0") : (sendRepMa.containsMouse ? "#22D3FF" : win.cyan)
+                        Text {
+                            id: sendRepTxt; anchors.centerIn: parent
+                            text: app.reportBusy ? (app.tr.rep_sending || "Sending...") : (app.tr.rep_send || "Send report")
+                            color: win.isDark ? "#FFFFFF" : "#07131A"
+                            font.family: win.fontBody; font.pixelSize: 14; font.weight: Font.Bold
+                        }
+                        MouseArea {
+                            id: sendRepMa; anchors.fill: parent; hoverEnabled: true; enabled: !app.reportBusy; cursorShape: Qt.PointingHandCursor
+                            onClicked: app.submitReport(repGameField.text, repRegionField.text, reportModal.catList[reportModal.selectedCatIdx] || "", repDescField.text, repContactField.text, reportModal.includeLog)
+                        }
+                    }
+                }
             }
         }
     }

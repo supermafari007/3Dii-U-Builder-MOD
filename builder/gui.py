@@ -14,6 +14,15 @@ import sys
 import tempfile
 import threading
 
+import PySide6
+if os.name == 'nt':
+    _pyside_dir = os.path.dirname(PySide6.__file__)
+    if os.path.isdir(_pyside_dir):
+        try:
+            os.add_dll_directory(_pyside_dir)
+        except Exception:
+            pass
+        os.environ['PATH'] = _pyside_dir + os.pathsep + os.environ.get('PATH', '')
 import shiboken6
 from PySide6.QtCore import QBuffer, QFileSystemWatcher, QIODevice, QObject, Property, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QIcon, QImage, QPixmap
@@ -23,17 +32,19 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog
 
 import covers
 import credits
+import ctgp7
 import decrypt
 import dumps
 import i18n
 import mods
 import pipeline
+import reports
 import saves
 import transfer_tools
 import updater
 import user_files
 
-APP, VERSION = '3Dii-U Builder MOD', '2.1.1 MOD'
+APP, VERSION = '3Dii-U Builder MOD', '2.2.0 MOD'
 SETTINGS_DIR = '3Dii-U Builder MOD'
 LEGACY_SETTINGS_DIR = '3Dii U Builder'
 _HERE_RAW = os.path.dirname(os.path.abspath(__file__))
@@ -52,7 +63,7 @@ NO_SAVE = 'Ninguna (crear partida nueva)'  # no 3DS save packed in
 NO_GAME_SOUND = 'Sonido general'  # a game without a start-up sound of its own: the one for every game, if there is one
 BOOT_SOUND = os.path.join(os.path.dirname(pipeline.ARCHIVES), 'boot_sound.btsnd')  # where every build picks it up (tools/make_game_title.py)
 GAME_SOUNDS = os.path.join(os.path.dirname(BOOT_SOUND), 'boot_sounds')  # a game's own, <title id>.btsnd
-LIBRARY_MAX = 40  # games the Games page remembers
+LIBRARY_MAX = 200  # games the Games page remembers
 # What each of "Your Files" is and how to get it from your own consoles: the Info buttons, and the message when one is missing.
 # Testers asked what the system files were and how to get seeddb.bin (Nov 9 and 10).
 HELP = {
@@ -133,7 +144,6 @@ def load_settings():
             return json.load(open(sf, encoding='utf-8'))
         except (OSError, ValueError):
             return {}
-    # One-time migration from legacy '3Dii U Builder' settings folder (isolates MOD from official v2.0.2)
     base = os.environ.get('APPDATA') if WIN else os.path.join(os.path.expanduser('~'), '.config')
     old_dir = os.path.join(base or HERE, LEGACY_SETTINGS_DIR)
     old_sf = os.path.join(old_dir, 'settings.json')
@@ -499,6 +509,7 @@ class App(QObject):
     queueChanged = Signal()  # dedicated signal for queue list so ListView never resets on unrelated UI updates
     queueCoverReady = Signal(str, str, str)  # tid_hex, cover_path, release_text for queued games
     gamesDirCoverReady = Signal(str, str)  # path, cover_url for Games Directory items
+    reportDone = Signal(bool, str)  # Google Sheets report submission callback
 
     def _p(kind, name, notify=changed):
         return Property(kind, lambda self: self._s[name], notify=notify)
@@ -508,6 +519,7 @@ class App(QObject):
     releaseText = _p(str, 'releaseText')
     updateText, hasUpdate, dlcText, hasDlc = _p(str, 'updateText'), _p(bool, 'hasUpdate'), _p(str, 'dlcText'), _p(bool, 'hasDlc')
     modText, hasMod = _p(str, 'modText'), _p(bool, 'hasMod')
+    reportOpen, reportBusy, reportStatus, reportOk = _p(bool, 'reportOpen'), _p(bool, 'reportBusy'), _p(str, 'reportStatus'), _p(bool, 'reportOk')
     artText, hasArt, artUrl = _p(str, 'artText'), _p(bool, 'hasArt'), _p(str, 'artUrl')
     iconText, hasIconArt, iconArtUrl, tileUrl = _p(str, 'iconText'), _p(bool, 'hasIconArt'), _p(str, 'iconArtUrl'), _p(str, 'tileUrl')
     bezelText, hasBezel = _p(str, 'bezelText'), _p(bool, 'hasBezel')
@@ -516,6 +528,8 @@ class App(QObject):
     saveText, hasSave = _p(str, 'saveText'), _p(bool, 'hasSave')
     ONLINE_PLAY_AVAILABLE = False
     isMk7, mk7Online, mk7NeedUpdate, onlinePlayAvailable = _p(bool, 'isMk7'), _p(bool, 'mk7Online'), _p(bool, 'mk7NeedUpdate'), _p(bool, 'onlinePlayAvailable')
+    isMarioKart7, ctgp7Enabled, ctgp7Valid = _p(bool, 'isMarioKart7'), _p(bool, 'ctgp7Enabled'), _p(bool, 'ctgp7Valid')
+    ctgp7Summary, ctgp7Path = _p(str, 'ctgp7Summary'), _p(str, 'ctgp7Path')
     artKeySet, soundSet, soundCustom, artStyle, perfMode, perfJobs, perfMaxJobs, isMac = _p(bool, 'artKeySet'), _p(bool, 'soundSet'), _p(bool, 'soundCustom'), _p(str, 'artStyle'), _p(str, 'perfMode'), _p(int, 'perfJobs'), _p(int, 'perfMaxJobs'), _p(bool, 'isMac')
     library = _p('QVariantList', 'library')
     templateUrl = _p(str, 'templateUrl')
@@ -587,12 +601,6 @@ class App(QObject):
                 self._catalog_raw = json.load(f)
         except (OSError, ValueError):
             self._catalog_raw = []
-        try:  # the Help page's questions and answers: without them the app still runs
-            with open(os.path.join(HERE, 'faq.json'), encoding='utf-8') as f:
-                faq = json.load(f)
-        except (OSError, ValueError):
-            faq = []
-        faq = [e for e in faq if isinstance(e, dict) and isinstance(e.get('q'), str) and isinstance(e.get('a'), str) and e['q'] and e['a']]             if isinstance(faq, list) else []
         theme_mode = self.st.get('theme') or 'system'
         ui_lang_pref = self.st.get('ui_lang', 'auto')
         ui_lang = i18n.resolve_language(ui_lang_pref)
@@ -600,8 +608,9 @@ class App(QObject):
         self._compat_tab = 'wiiu'
         self._compat_query = ''
         self._compat_limit = 60
-        self._compat_wiiu, self._compat_cemu, self._compat_limited, self._compat_all = self._build_compat_data(ui_lang)
-        init_items, init_match, init_more = self._slice_compat()
+        # Defer heavy compat.json / catalog_3ds.json parsing until right after first frame
+        self._compat_wiiu, self._compat_cemu, self._compat_limited, self._compat_all = [], [], [], []
+        init_items, init_match, init_more = [], 0, False
         games_dir = self.st.get('games_dir', '')
         if games_dir and not os.path.isdir(games_dir):
             games_dir = ''
@@ -617,7 +626,7 @@ class App(QObject):
         self._dir_cache = {}
         self._s = dict(hasGame=False, gameName='', maker='', badge='', known=False, icon='', meta='',
                        note='Selecciona un juego de 3DS para comenzar. El programa leerá su título e icono y te permitirá agregar actualizaciones, DLC o mods.', releaseText='',
-                       updateText='Ninguno', hasUpdate=False, dlcText='Ninguno', hasDlc=False, modText='Ninguno', hasMod=False, artText=NO_ART, hasArt=False, artUrl='', iconText=NO_ART, hasIconArt=False, iconArtUrl='', tileUrl='', bezelText=NO_BEZEL, hasBezel=False, padArtText=NO_PAD_ART, hasPadArt=False, padArtUrl='', templateUrl=QUrl.fromLocalFile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'nintendo_3ds_template.png')).toString(), gameSoundText=NO_GAME_SOUND, hasGameSound=False, bootSoundMode=self.st.get('boot_sound_mode', 'jingle'), outputFormat=self.st.get('output_format', 'wup'), saveText=NO_SAVE, hasSave=False, isMk7=False, mk7Online=bool(self.ONLINE_PLAY_AVAILABLE and self.st.get('mk7_pretendo_online', False)), mk7NeedUpdate=False, onlinePlayAvailable=self.ONLINE_PLAY_AVAILABLE, artKeySet=bool(self.st.get('sgdb_key')), soundSet=os.path.isfile(BOOT_SOUND) or os.path.isfile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'bootSound.btsnd')), soundCustom=os.path.isfile(BOOT_SOUND), artStyle=self.st.get('art_style', 'console'), perfMode=self.st.get('perf_mode', 'balanced'), perfJobs=max(2, (os.cpu_count() or 4) - 2), perfMaxJobs=(os.cpu_count() or 4), isMac=(sys.platform == 'darwin'), library=[], keysOk=False, keysNeeded=False, keysText='', otpOk=False,
+                       updateText='Ninguno', hasUpdate=False, dlcText='Ninguno', hasDlc=False, modText='Ninguno', hasMod=False, artText=NO_ART, hasArt=False, artUrl='', iconText=NO_ART, hasIconArt=False, iconArtUrl='', tileUrl='', bezelText=NO_BEZEL, hasBezel=False, padArtText=NO_PAD_ART, hasPadArt=False, padArtUrl='', templateUrl=QUrl.fromLocalFile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'nintendo_3ds_template.png')).toString(), gameSoundText=NO_GAME_SOUND, hasGameSound=False, bootSoundMode=self.st.get('boot_sound_mode', 'jingle'), outputFormat=self.st.get('output_format', 'wup'), saveText=NO_SAVE, hasSave=False, isMk7=False, isMarioKart7=False, ctgp7Enabled=False, ctgp7Valid=False, ctgp7Summary='', ctgp7Path='', mk7Online=bool(self.ONLINE_PLAY_AVAILABLE and self.st.get('mk7_pretendo_online', False)), mk7NeedUpdate=False, onlinePlayAvailable=self.ONLINE_PLAY_AVAILABLE, artKeySet=bool(self.st.get('sgdb_key')), soundSet=os.path.isfile(BOOT_SOUND) or os.path.isfile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'bootSound.btsnd')), soundCustom=os.path.isfile(BOOT_SOUND), artStyle=self.st.get('art_style', 'console'), perfMode=self.st.get('perf_mode', 'balanced'), perfJobs=max(2, (os.cpu_count() or 4) - 2), perfMaxJobs=(os.cpu_count() or 4), isMac=(sys.platform == 'darwin'), library=[], keysOk=False, keysNeeded=False, keysText='', otpOk=False,
                        otpText='', sysOk=False, sysText='', target=self.st.get('target', 'card'), destText='', cards=[], building=False, view='form', stages=[],
                        stage=-1, failed=False, progress=0.0, detail='', log='', resultText='', where='', dialog=None, version=VERSION,
                        rootOk=bool(pipeline.ROOT) and os.path.isfile(os.path.join(pipeline.ROOT, 'tools', 'win', 'build3ds.py')),
@@ -635,7 +644,7 @@ class App(QObject):
                        ttLatestVersion=transfer_tools.DEFAULT_TT_VERSION,
                        ttSourceDir=self.st.get('folder') or default_builds_dir(),
                        ttPackages=[], ttUsingTempDir=False,
-                       ttServerRunning=False, ttLocalIp=transfer_tools.get_local_ip(), ttServerPort=transfer_tools.TCP_PORT,
+                       ttServerRunning=False, ttLocalIp='...', ttServerPort=transfer_tools.TCP_PORT,
                        ttClients=0, ttSpeedText='0 MB/s', ttCurrentPkg='',
                        ttDrives=[], ttSelectedUsb='', ttSelectedSd='',
                        ttAndroidDevices=[], ttSelectedAndroidId='', ttManualAndroidDir='',
@@ -650,7 +659,8 @@ class App(QObject):
                        queueItems=[], queueRunning=False, queueCount=0, hasWaitingQueue=False, editingQueueIndex=-1, editingQueueName='', hasRomIcon=False, iconFromRom=False, cacheSizeText='...',
                        newLogoUrl=QUrl.fromLocalFile(os.path.join(HERE, 'logo_emblem.png')).toString(),
                        sourceUrl=credits.SOURCE, originalUrl=credits.ORIGINAL,
-                       boot9Ok=False, seeddbOk=False, gameTitleId='', gameRegion='')
+                       boot9Ok=False, seeddbOk=False, gameTitleId='', gameRegion='',
+                       reportOpen=False, reportBusy=False, reportStatus='', reportOk=False)
         self._s['templateUrl'] = QUrl.fromLocalFile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'nintendo_3ds_template_clean.png')).toString()
         self._s['logoUrl'] = QUrl.fromLocalFile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'nintendo_3ds_logo.png')).toString()
         self._s['perfJobs'] = self._perf_jobs()
@@ -671,6 +681,7 @@ class App(QObject):
         self.ttEvent.connect(self._on_tt_event)
         self.queueCoverReady.connect(self._on_queue_cover_ready)
         self.gamesDirCoverReady.connect(self._on_games_dir_cover_ready)
+        self.reportDone.connect(self._on_report_done)
         self._tt_server = None
         self._tt_android_http = None
         self._tt_temp_dir = ''
@@ -693,12 +704,29 @@ class App(QObject):
         if self._s['gamesDir']:
             self._setup_games_dir_watcher(self._s['gamesDir'])
             self._scan_games_dir_async()
+        # Load compatibility catalog & local IP right after window is visible
+        QTimer.singleShot(60, self._deferred_compat_and_net)
         threading.Thread(target=self._scan_cache_size, daemon=True).start()
+
+    def _deferred_compat_and_net(self):
+        ui_lang = self._s.get('uiLang', 'es')
+        self._compat_wiiu, self._compat_cemu, self._compat_limited, self._compat_all = self._build_compat_data(ui_lang)
+        items, match, more = self._slice_compat()
+        self.set(
+            compatItems=items,
+            compatWiiuCount=len(self._compat_wiiu),
+            compatCemuCount=len(self._compat_cemu),
+            compatLimitedCount=len(self._compat_limited),
+            compatTotalCount=len(self._compat_all),
+            compatMatchCount=match,
+            compatHasMore=more,
+            ttLocalIp=transfer_tools.get_local_ip(),
+        )
 
     def _scan_cache_size(self):
         work = os.environ.get('THREEDII_WORK') or pipeline.WORK
         total = 0
-        for sub in ('build_win_builder', 'objcache'):
+        for sub in ('build_win_builder', 'objcache', 'gencache'):
             p = os.path.join(work, sub)
             if os.path.isdir(p):
                 for r, _, fs in os.walk(p):
@@ -1264,7 +1292,7 @@ class App(QObject):
         if self._s['building']:
             return
         work = os.environ.get('THREEDII_WORK') or pipeline.WORK
-        for sub in ('build_win_builder', 'objcache'):
+        for sub in ('build_win_builder', 'objcache', 'gencache'):
             shutil.rmtree(os.path.join(work, sub), ignore_errors=True)
         self.set(cacheSizeText='0 MB')
 
@@ -1309,6 +1337,7 @@ class App(QObject):
             target=self._s['target'],
             dest=dest,
             mk7_online=bool(self.ONLINE_PLAY_AVAILABLE and self._s['isMk7'] and self._s['mk7Online']),
+            ctgp7_path=(self._s['ctgp7Path'] if (self._s['isMarioKart7'] and self._s['ctgp7Enabled'] and self._s['ctgp7Valid']) else None),
             extras=extras,
             status='waiting',
             progress=0.0,
@@ -1487,6 +1516,8 @@ class App(QObject):
             argv += ['--dlc', job['dlc_path']]
         if job['mod']:
             argv += ['--mod', job['mod']]
+        if job.get('ctgp7_path'):
+            argv += ['--ctgp7', job['ctgp7_path']]
         argv += ['--art-style', job['art_style'], '--ui-lang', self._s['uiLang']]
         if job['art']:
             argv += ['--art', job['art']]
@@ -1598,6 +1629,45 @@ class App(QObject):
         self.set(mk7Online=bool(enabled))
         self.set(mk7NeedUpdate=self._mk7_missing_update())
 
+    def _apply_ctgp7_path(self, path):
+        if not path:
+            return False
+        chk = ctgp7.inspect_ctgp7(path)
+        if not chk.get('ok'):
+            self.tell('Archivo CTGP-7 no válido', chk.get('error', 'No se pudo leer el paquete CTGP-7.'), 'warn')
+            return False
+        self.st['ctgp7_path'] = path
+        save_settings(self.st)
+        self.set(ctgp7Path=path, ctgp7Valid=True, ctgp7Summary=chk.get('summary', ''))
+        return True
+
+    @Slot(bool)
+    def setCtgp7Enabled(self, enabled):
+        # Paused temporarily (Experimental Mode disabled in UI)
+        self.set(ctgp7Enabled=False)
+        return
+
+    @Slot()
+    def pickCtgp7(self):
+        cur = self.st.get('ctgp7_path', '')
+        start_dir = (os.path.dirname(cur) if os.path.isfile(cur) else cur) or self.st.get('last_dir', '')
+        path, _ = QFileDialog.getOpenFileName(
+            None,
+            'Seleccionar instalador offline de CTGP-7',
+            start_dir,
+            'CTGP-7 (*.zip *.3dsx);;Todos los archivos (*)',
+        )
+        if path:
+            self._apply_ctgp7_path(path)
+
+    @Slot()
+    def pickCtgp7Folder(self):
+        cur = self.st.get('ctgp7_path', '')
+        start_dir = (os.path.dirname(cur) if os.path.isfile(cur) else cur) or self.st.get('last_dir', '')
+        path = QFileDialog.getExistingDirectory(None, 'Seleccionar carpeta extraída de CTGP-7', start_dir)
+        if path:
+            self._apply_ctgp7_path(path)
+
     @Slot(str)
     def setThemeMode(self, mode):
         if mode not in ('system', 'light', 'dark'):
@@ -1664,7 +1734,18 @@ class App(QObject):
         shown_publisher = overrides.get('publisher', d.publisher or '')
         info['name'] = shown_name
         info['publisher'] = shown_publisher
-        self.set(hasGame=True, hasRomIcon=bool(self.rom_hq_icon), isMk7=(d.title_id in pipeline.ONLINE_PLAY_TITLE_IDS), gameName=shown_name, maker=shown_publisher, releaseText='', known=known, badge=('Completo en Wii U' if info['status'] == 'Complete' else 'Jugable en Wii U') if known else 'Sin probar',
+        is_mk7_exact = (d.title_id in pipeline.MK7_TITLE_IDS)
+        self._orig_mk7_name = shown_name
+        self._orig_mk7_maker = shown_publisher
+        saved_ctgp7 = self.st.get('ctgp7_path', '') if is_mk7_exact else ''
+        ctgp7_ok, ctgp7_sum = False, ''
+        if saved_ctgp7 and os.path.exists(saved_ctgp7):
+            chk = ctgp7.inspect_ctgp7(saved_ctgp7)
+            ctgp7_ok = bool(chk.get('ok'))
+            ctgp7_sum = chk.get('summary', '') if ctgp7_ok else ''
+        self.set(hasGame=True, hasRomIcon=bool(self.rom_hq_icon), isMk7=(d.title_id in pipeline.ONLINE_PLAY_TITLE_IDS),
+                 isMarioKart7=is_mk7_exact, ctgp7Enabled=False, ctgp7Valid=ctgp7_ok, ctgp7Summary=ctgp7_sum,
+                 ctgp7Path=(saved_ctgp7 if ctgp7_ok else ''), gameName=shown_name, maker=shown_publisher, releaseText='', known=known, badge=('Completo en Wii U' if info['status'] == 'Complete' else 'Jugable en Wii U') if known else 'Sin probar',
                  icon=icon_url(d.icon) if d.icon else '', meta=f'{d.product}  ·  {d.title_id:016X}  ·  {describe(d)}', view='form')
         self.set_extra('update', None)
         self.set_extra('dlc', None)
@@ -2401,8 +2482,8 @@ class App(QObject):
             self.tell('Actualización v1.2 obligatoria', 'Mario Kart 7 con Online Pretendo requiere adjuntar su Actualización v1.2 antes de compilar.', 'warn')
             return
         if not self._s['rootOk']:
-            self.tell('Falta el motor de compilación', 'La carpeta engine, junto a 3Dii-U Builder MOD.exe, contiene el recompilador y su cadena de herramientas. Vuelve a copiar '
-                                                     'toda la carpeta 3Dii-U Builder MOD, incluida la carpeta engine.', 'error')
+            self.tell('Falta el motor de compilación', 'La carpeta engine, junto a 3Dii U Builder.exe, contiene el recompilador y su cadena de herramientas. Vuelve a copiar '
+                                                     'toda la carpeta 3Dii U Builder, incluida la carpeta engine.', 'error')
             return
         out_fmt = self._s.get('outputFormat') or 'wup'
         if out_fmt != 'homebrew' and not otp_ok(self.st.get('otp', '')):
@@ -2426,6 +2507,11 @@ class App(QObject):
                 argv += [f'--{kind}', getattr(self, kind).path]
         if self.mod:
             argv += ['--mod', self.mod]
+        if self._s.get('isMarioKart7') and self._s.get('ctgp7Enabled'):
+            if not (self._s.get('ctgp7Valid') and self._s.get('ctgp7Path') and os.path.exists(self._s['ctgp7Path'])):
+                self.tell('Falta el archivo de CTGP-7', 'Selecciona ctgp-7_cia_offline_installer.zip, CTGP-7_Downloader.3dsx o la carpeta de CTGP-7 antes de compilar.', 'warn')
+                return
+            argv += ['--ctgp7', self._s['ctgp7Path']]
         argv += ['--art-style', self._s['artStyle'], '--ui-lang', self._s['uiLang']]
         if self.art:
             argv += ['--art', self.art]
@@ -2560,7 +2646,7 @@ class App(QObject):
             padArtText=NO_PAD_ART, hasPadArt=False, padArtUrl='',
             gameSoundText=NO_GAME_SOUND, hasGameSound=False,
             saveText=NO_SAVE, hasSave=False,
-            isMk7=False, mk7NeedUpdate=False, iconFromRom=False,
+            isMk7=False, isMarioKart7=False, ctgp7Enabled=False, ctgp7Valid=False, ctgp7Summary='', ctgp7Path='', mk7NeedUpdate=False, iconFromRom=False,
             view='form', building=False, progress=0.0, detail='',
         )
 
@@ -2840,8 +2926,18 @@ class App(QObject):
 
         def worker():
             try:
+                import time as _time
+                last_emit = [0.0]
+                last_name = ['']
+
                 def prog(frac, name):
-                    self.ttEvent.emit('progress', (frac, name))
+                    now = _time.monotonic()
+                    # Throttle UI updates (~8/s max) so Qt event loop never freezes during fast USB/SD copies
+                    if frac >= 1.0 or name != last_name[0] or (now - last_emit[0]) >= 0.12:
+                        last_emit[0] = now
+                        last_name[0] = name
+                        self.ttEvent.emit('progress', (frac, name))
+
                 if mode == 'android':
                     transfer_tools.copy_packages_to_android(paths, dest_info, prog, self._tt_cancel)
                 else:
@@ -2933,7 +3029,8 @@ class App(QObject):
         if self._s['ttSdInstalling']:
             return
         drives = transfer_tools.detect_removable_drives()
-        wiiu_sd = next((d['path'] for d in drives if d.get('is_wiiu_sd')), '') or self._s.get('ttSelectedSd', '')
+        sel_sd = self._s.get('ttSelectedSd', '')
+        wiiu_sd = (sel_sd if sel_sd and os.path.isdir(sel_sd) else '') or next((d['path'] for d in drives if d.get('is_wiiu_sd')), '')
         if not wiiu_sd or not os.path.isdir(wiiu_sd):
             wiiu_sd = QFileDialog.getExistingDirectory(None, self._s['tr'].get('tt_pick_sd_title', 'Select your Wii U SD card'), '')
         if not wiiu_sd or not os.path.isdir(wiiu_sd):
@@ -2994,6 +3091,48 @@ class App(QObject):
         elif kind == 'android_qr':
             self.set(ttAndroidWifiQrUrl=str(val))
 
+    @Slot()
+    def openReportModal(self):
+        self.set(reportOpen=True, reportBusy=False, reportStatus='', reportOk=False)
+
+    @Slot()
+    def closeReportModal(self):
+        if not self._s.get('reportBusy'):
+            self.set(reportOpen=False, reportStatus='', reportOk=False)
+
+    @Slot(str, str, str, str, str, bool)
+    def submitReport(self, game_title, region_format, category, description, contact, include_log):
+        if self._s.get('reportBusy'):
+            return
+        tr = i18n.STRINGS.get(self._s.get('uiLang', 'es'), i18n.STRINGS['en'])
+        if not (game_title or '').strip():
+            self.set(reportOk=False, reportStatus=tr.get('rep_err_game', 'Please enter the game title.'))
+            return
+        if not (description or '').strip():
+            self.set(reportOk=False, reportStatus=tr.get('rep_err_desc', 'Please add a short description.'))
+            return
+        self.set(reportBusy=True, reportOk=False, reportStatus=tr.get('rep_sending', 'Sending...'))
+        log_text = self._s.get('log', '') if include_log else ''
+
+        def worker():
+            ok, msg = reports.send_report(VERSION, game_title, region_format, category, description, contact, log_text)
+            self.reportDone.emit(ok, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(bool, str)
+    def _on_report_done(self, ok, msg):
+        tr = i18n.STRINGS.get(self._s.get('uiLang', 'es'), i18n.STRINGS['en'])
+        if ok:
+            self.set(reportBusy=False, reportOk=True,
+                     reportStatus=tr.get('rep_ok_sent', 'Report sent!'))
+        elif msg == 'not_configured':
+            self.set(reportBusy=False, reportOk=False,
+                     reportStatus=tr.get('rep_err_cfg', 'REPORT_ENDPOINT_URL is not configured.'))
+        else:
+            self.set(reportBusy=False, reportOk=False,
+                     reportStatus=tr.get('rep_err_send', 'Could not send: ') + str(msg))
+
 
 def window_qml(layout):
     """the window the settings' layout asks for: the simple one, or the modern one"""
@@ -3015,7 +3154,7 @@ def place(win):
 
 def _build_app_icon():
     ico = QIcon()
-    for sz in (16, 24, 32, 48, 64, 128, 256):
+    for sz in (16, 32, 64, 256):
         ico.addPixmap(QPixmap.fromImage(draw_icon(sz)))
     return ico
 

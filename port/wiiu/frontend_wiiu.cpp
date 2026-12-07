@@ -42,6 +42,7 @@
 
 #include "audio/host.h"
 #include "audio_iface.h"
+#include "ctgp7_native.h"
 #include "frontend.h"
 #include "gpu_iface.h"
 #include "kernel.h"
@@ -736,6 +737,30 @@ static int hid_thread(int, void *) {
             wiiu::keyboard_input(presses, tap, px, py);
             wiiu::mii_selector_input(presses, tap, px, py);
         }
+        if (!menu_took_input && wiiu::ctgp7_native::available()) {
+            using Scr = wiiu::ctgp7_native::Screen;
+            const Scr scr = wiiu::ctgp7_native::active_screen();
+            if (scr == Scr::ClassSelect) {
+                const bool hit_200 = (presses & VPAD_BUTTON_X) ||
+                                     (tap && py >= 412 && py <= 474 && px >= 200 && px <= 654);
+                if (hit_200) wiiu::ctgp7_native::toggle_200cc();
+            } else if (scr == Scr::CupSelect) {
+                const bool prev = (presses & VPAD_BUTTON_L) || (tap && py <= 58 && px <= 190);
+                const bool next = (presses & VPAD_BUTTON_R) || (tap && py <= 58 && px >= 664);
+                if (prev) wiiu::ctgp7_native::cycle_cup_page(-1);
+                else if (next) wiiu::ctgp7_native::cycle_cup_page(1);
+            } else if (scr == Scr::CharaSelect) {
+                const bool prev = (presses & VPAD_BUTTON_L) || (tap && py <= 58 && px <= 190);
+                const bool next = (presses & VPAD_BUTTON_R) || (tap && py <= 58 && px >= 664);
+                if (prev) wiiu::ctgp7_native::cycle_chara_page(-1);
+                else if (next) wiiu::ctgp7_native::cycle_chara_page(1);
+            } else if (scr == Scr::KartSelect) {
+                const bool prev = (presses & VPAD_BUTTON_L) || (tap && py <= 58 && px <= 190);
+                const bool next = (presses & VPAD_BUTTON_R) || (tap && py <= 58 && px >= 664);
+                if (prev) wiiu::ctgp7_native::cycle_kart_page(-1);
+                else if (next) wiiu::ctgp7_native::cycle_kart_page(1);
+            }
+        }
         if (!leaving && wiiu::menu_wants_quit()) {
             leaving = true;
             SYSLaunchMenu();
@@ -930,6 +955,9 @@ static void report_stuck(const char *what) {
         p = put_hex(p, t->context.lr);
         p = put_text(p, ++shown % 2 ? " " : "\n");
     }
+    char recent_ipc[220];
+    kernel::format_recent_service_errors(recent_ipc, sizeof recent_ipc);
+    if (recent_ipc[0]) p = put_text(p, recent_ipc);
     *p = 0;
     // the screen is about to be all there is, and this thread may hold anything: only a word to the PC if it's listening
     if (wiiu::net_connected()) {
@@ -1516,6 +1544,7 @@ int main(int argc, char **argv) {
     else {
         load_overlay_combo();
         if (wiiu::wup_update::has_base_marker(CONTENT_DIR)) wiiu::menu_enable_restart();
+        wiiu::ctgp7_native::init(CONTENT_DIR);
     }
     rt_log_open(log_path());
     perf_trace = wiiu::debug_flag("perftrace");

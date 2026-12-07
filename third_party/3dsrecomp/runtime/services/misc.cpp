@@ -396,8 +396,31 @@ struct Boss : Service {
             ipc.ok(2);
             ipc.set(2, 0);
             break;
-        case 0x000D: {  // GetTaskIdList
+        case 0x000D: {  // ReconfigureTask
             ipc.ok();
+            break;
+        }
+        case 0x000E:  // GetTaskIdList: no tasks are registered in this local session
+            ipc.ok();
+            break;
+        case 0x0016: {  // ReceiveProperty
+            const u32 property = ipc[1] & 0xffff;
+            const u32 requested = ipc[2];
+            const u32 desc = ipc[3], address = ipc[4];
+            u32 actual = 0, result = 0;
+            switch (property) {
+            case 0x35: actual = std::min<u32>(requested, 2); break;       // TotalTasks
+            case 0x36: actual = std::min<u32>(requested, 0x400); break;  // TaskIdList
+            default: result = 0xD900182F; break;                         // Unimplemented property
+            }
+            if (const u32 error = ipc.mapped_output_error(3, requested)) result = error;
+            if (!result && actual) memset(gptr(address), 0, actual);
+            ipc.result(result, 2, 2);
+            ipc.set(2, result ? 0 : actual);
+            ipc.set(3, desc);
+            ipc.set(4, address);
+            if (g_verbose >= 2)
+                LOG("[boss:U] ReceiveProperty %04x requested %u bytes, returned %u (%08x)\n", property, requested, result ? 0 : actual, result);
             break;
         }
         default:
@@ -569,6 +592,10 @@ void hid_extra_pad(float x, float y, bool zl, bool zr, bool r) {
     extra_x = std::isfinite(x) ? (int)(std::clamp(x, -1.0f, 1.0f) * 0x7FF) : 0;
     extra_y = std::isfinite(y) ? (int)(std::clamp(y, -1.0f, 1.0f) * 0x7FF) : 0;
     extra_buttons = (zl ? 1u : 0u) | (zr ? 2u : 0u) | (r ? 4u : 0u);
+}
+void hid_cstick_read(int &dx, int &dy) {
+    dx = std::clamp((extra_x.load(std::memory_order_relaxed) * 156) / 0x7FF, -156, 156);
+    dy = std::clamp((extra_y.load(std::memory_order_relaxed) * 156) / 0x7FF, -156, 156);
 }
 bool extra_pad_connected() { return extra_connections != 0; }
 void hid_extra_pad_live(u32 buttons) {
@@ -828,6 +855,112 @@ struct Ir : Service {
 };
 
 // ir:u is the raw infrared protocol, not the Circle Pad Pro service. Retain its idle event stub separately.
+// New 3DS C-Stick & ZL/ZR over ir:rst (used by New 3DS games and OoT3D Free Cam patch).
+struct IrRst : Service {
+    using Service::Service;
+    std::shared_ptr<SharedMem> shmem;
+    std::shared_ptr<Event> event = make_event(ONESHOT, "ir:rst event");
+    u32 period_ms = 0, generation = 0, idx = 0, prev_buttons = 0;
+    u64 prev_tick = 0;
+
+    void ensure_shm() {
+        if (shmem) return;
+        shmem = std::make_shared<SharedMem>();
+        shmem->name = "IRRST";
+        shmem->size = 0x1000;
+        shmem->backing = mem::hle_alloc(0x1000);
+    }
+
+#ifdef RECOMP_RESUMABLE
+    bool persistent_supported() const override { return true; }
+    bool capture(checkpoint::Image &im) override {
+        im.take(shmem); im.take(event);
+        im.take(period_ms); im.take(generation); im.take(idx); im.take(prev_buttons); im.take(prev_tick);
+        return true;
+    }
+    void persistent_timeout(u64 g, u32) override { poll(static_cast<u32>(g)); }
+#endif
+
+    void write_sample() {
+        if (!shmem || !shmem->backing || !guest_writable(shmem->backing, 0xA0)) return;
+        const u32 base = shmem->backing;
+        const int sx = std::clamp((extra_x.load(std::memory_order_relaxed) * 156) / 0x7FF, -156, 156);
+        const int sy = std::clamp((extra_y.load(std::memory_order_relaxed) * 156) / 0x7FF, -156, 156);
+        const u32 eb = extra_buttons.load(std::memory_order_relaxed) | extra_live_buttons.load(std::memory_order_relaxed);
+        u32 btns = 0;
+        if (eb & 1u) btns |= (1u << 14);  // KEY_ZL
+        if (eb & 2u) btns |= (1u << 15);  // KEY_ZR
+        if (sx > 41)  btns |= (1u << 24); // KEY_CSTICK_RIGHT
+        if (sx < -41) btns |= (1u << 25); // KEY_CSTICK_LEFT
+        if (sy > 41)  btns |= (1u << 26); // KEY_CSTICK_UP
+        if (sy < -41) btns |= (1u << 27); // KEY_CSTICK_DOWN
+        const u32 pressed = btns & ~prev_buttons;
+        const u32 released = prev_buttons & ~btns;
+        prev_buttons = btns;
+
+        const u64 now = now_ns() / 4;  // ~268 MHz tick approximation
+        const u32 next_idx = (idx + 1u) & 7u;
+        const u32 entry = base + 0x18u + next_idx * 16u;
+        w32(entry + 0, btns);
+        w32(entry + 4, pressed);
+        w32(entry + 8, released);
+        w16(entry + 12, (u16)(s16)sx);
+        w16(entry + 14, (u16)(s16)sy);
+
+        w64(base + 0x00u, now);
+        w64(base + 0x08u, prev_tick ? prev_tick : now);
+        w32(base + 0x10u, next_idx);
+        w32(base + 0x14u, 0);
+        prev_tick = now;
+        idx = next_idx;
+        if (event) event->signal();
+    }
+
+    void schedule() {
+        if (!period_ms) return;
+        std::weak_ptr<Service> weak = shared_from_this();
+        const u32 g = generation;
+        add_timeout(now_ns() + (u64)period_ms * 1000000ull, [weak, g] {
+            if (auto service = weak.lock()) static_cast<IrRst *>(service.get())->poll(g);
+        } STATE_TIMEOUT(TimeoutKind::Service, nullptr, shared_from_this(), g));
+    }
+
+    void poll(u32 g) {
+        if (g != generation || !period_ms) return;
+        write_sample();
+        schedule();
+    }
+
+    void handle(IPC &ipc) override {
+        switch (ipc.cmd()) {
+        case 0x0001:  // GetHandles -> (shmem, event)
+            ensure_shm();
+            ipc.ok(1, 3);
+            ipc.set(2, 0x00040000u);  // copy 2 handles
+            ipc.set(3, add_handle(shmem));
+            ipc.set(4, add_handle(event));
+            break;
+        case 0x0002:  // Initialize(period_ms, raw_cstick)
+            ensure_shm();
+            period_ms = std::clamp<u32>(ipc[1] ? ipc[1] : 8u, 4u, 50u);
+            ++generation;
+            write_sample();
+            schedule();
+            LOG("[ir:rst] C-Stick initialized (period=%u ms)\n", period_ms);
+            ipc.ok();
+            break;
+        case 0x0003:  // Shutdown
+            period_ms = 0;
+            ++generation;
+            ipc.ok();
+            break;
+        default:
+            ipc.ok();
+            break;
+        }
+    }
+};
+
 struct Iru : Service {
     using Service::Service;
     std::shared_ptr<Event> conn = make_event(ONESHOT, "ir:u conn");
@@ -1145,6 +1278,7 @@ void register_misc() {
     register_service(std::make_shared<Boss>("boss:U"));
     register_service(std::make_shared<Mic>("mic:u"));
     register_service(std::make_shared<Ir>("ir:USER"));
+    register_service(std::make_shared<IrRst>("ir:rst"));
     register_service(std::make_shared<Iru>("ir:u"));
 #ifdef __WIIU__
     if (!register_room_uds())

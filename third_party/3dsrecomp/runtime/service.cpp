@@ -16,6 +16,34 @@ static std::map<std::string, std::shared_ptr<Service>> ports;
 static std::map<Service *, u64> checkpoint_calls;
 #endif
 
+struct RecentSvcEntry {
+    char text[44];
+};
+static RecentSvcEntry g_recent_svc[4] = {};
+static u32 g_recent_svc_pos = 0;
+
+static void record_recent_svc(const char *svc, u32 cmd, u32 res, bool unimpl) {
+    auto &slot = g_recent_svc[g_recent_svc_pos++ & 3];
+    if (unimpl)
+        snprintf(slot.text, sizeof slot.text, "%s:%04x(unimpl)", svc ? svc : "?", cmd >> 16);
+    else
+        snprintf(slot.text, sizeof slot.text, "%s:%04x=%08x", svc ? svc : "?", cmd >> 16, res);
+}
+
+void format_recent_service_errors(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    u32 count = g_recent_svc_pos < 4 ? g_recent_svc_pos : 4;
+    if (count == 0) return;
+    size_t pos = (size_t)snprintf(out, cap, "\nlast ipc: ");
+    u32 start = g_recent_svc_pos - count;
+    for (u32 i = 0; i < count && pos + 2 < cap; ++i) {
+        const auto &e = g_recent_svc[(start + i) & 3];
+        if (!e.text[0]) continue;
+        pos += (size_t)snprintf(out + pos, cap - pos, "%s%s", i ? ", " : "", e.text);
+    }
+}
+
 int IPC::handles(int pos, std::initializer_list<ObjPtr> objs, bool move) {
     set(pos++, (((u32)objs.size() - 1) << 26) | (move ? 0x10 : 0));
     for (auto &o : objs) set(pos++, o ? add_handle(o) : 0);
@@ -34,6 +62,7 @@ void IPC::static_desc(int pos, int index, u32 size) {
 }
 
 void Service::unimplemented(IPC &ipc, bool succeed) {
+    record_recent_svc(name.c_str(), ipc.word(0), succeed ? 0u : 0xD900182Fu, true);
     static std::set<std::pair<std::string, u32>> seen;
     if (seen.insert({name, ipc.word(0)}).second)
         LOG("[%s] unimplemented command 0x%08x (%s)\n", name.c_str(), ipc.word(0), succeed ? "returning success" : "failing");
@@ -101,8 +130,11 @@ u32 service_request(std::shared_ptr<Session> s, Thread *t, Lock &lk) {
             service_name.c_str(), r32(ipc.buf), r32(ipc.buf + 4), r32(ipc.buf + 8), room_wireless_available());
 #endif
     const u32 reply_result = r32(ipc.buf + 4);
-    if (g_verbose && (reply_result & 0x80000000))
-        LOG("[ipc] %s cmd %08x -> error %08x\n", s->service->name.c_str(), cmd, reply_result);
+    if (reply_result & 0x80000000) {
+        record_recent_svc(s->service->name.c_str(), cmd, reply_result, false);
+        if (g_verbose)
+            LOG("[ipc] %s cmd %08x -> error %08x\n", s->service->name.c_str(), cmd, reply_result);
+    }
     return RES_OK;
 }
 

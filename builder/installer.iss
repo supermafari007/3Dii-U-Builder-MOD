@@ -1,6 +1,6 @@
 ; 3Dii-U Builder MOD - Windows Installer Script (Inno Setup 6)
 #define MyAppName "3Dii-U Builder MOD"
-#define MyAppVersion "2.1.1"
+#define MyAppVersion "2.2.0"
 #define MyAppPublisher "3Dii-U Builder MOD"
 #define MyAppURL "https://github.com/supermafari007/3Dii-U-Builder-MOD"
 #define MyAppExeName "3Dii-U Builder MOD.exe"
@@ -21,9 +21,9 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-OutputDir=D:\Downloads\Proyectos Wii U\3dii-u-main\builder\dist
+OutputDir=dist
 OutputBaseFilename=3Dii-U Builder MOD {#MyAppVersion} Setup
-SetupIconFile=D:\Downloads\Proyectos Wii U\3dii-u-main\builder\installer_icon.ico
+SetupIconFile=installer_icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/fast
 SolidCompression=yes
@@ -46,7 +46,7 @@ Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "D:\Downloads\Proyectos Wii U\3dii-u-main\builder\dist\3Dii-U Builder MOD\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\3Dii-U Builder MOD\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

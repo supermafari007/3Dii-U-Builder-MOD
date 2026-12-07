@@ -560,7 +560,7 @@ def main():
             '--add-data', f'{os.path.join(HERE, "HOMEBREW_GUIDE.txt")}{os.pathsep}.',
             '--add-data', f'{os.path.join(HERE, "multiplayer-defaults.json")}{os.pathsep}.',
             '--add-data', f'{MAKEROM}{os.pathsep}bin',
-            '--collect-submodules', 'pyctr', '--hidden-import', 'gui', '--hidden-import', 'i18n', '--hidden-import', 'compat_i18n', '--hidden-import', 'covers', '--hidden-import', 'mk7_online_id', '--hidden-import', 'cia_to_decrypted_3ds', '--hidden-import', 'transfer_tools', '--hidden-import', 'jingle', '--hidden-import', 'homebrew', '--hidden-import', 'wup_update', '--hidden-import', 'multiplayer', '--hidden-import', 'aroma_support']
+            '--collect-submodules', 'pyctr', '--hidden-import', 'gui', '--hidden-import', 'i18n', '--hidden-import', 'compat_i18n', '--hidden-import', 'covers', '--hidden-import', 'mk7_online_id', '--hidden-import', 'cia_to_decrypted_3ds', '--hidden-import', 'transfer_tools', '--hidden-import', 'jingle', '--hidden-import', 'homebrew', '--hidden-import', 'wup_update', '--hidden-import', 'multiplayer', '--hidden-import', 'aroma_support', '--hidden-import', 'ctgp7', '--hidden-import', 'romfs_builder', '--hidden-import', 'oot3d_freecam_patch']
     if MAC:
         args += ['--target-architecture', 'x86_64']
     for m in SCRIPT_MODULES:

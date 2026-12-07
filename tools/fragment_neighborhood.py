@@ -16,7 +16,8 @@ MAX_CANDIDATES = 50000
 def variants(keys, limit=3000):
     keys = sorted(set(keys))
     if len(keys) > MAX_INPUT_STATES:
-        raise ValueError('fragment observation budget exceeded')
+        print(f'Fragment observation budget capped: {len(keys)} -> {MAX_INPUT_STATES} states', flush=True)
+        keys = keys[:MAX_INPUT_STATES]
     if limit < 0:
         raise ValueError('negative fragment candidate limit')
     states = [decode(k) for k in keys if decode(k)['head'] & 1]

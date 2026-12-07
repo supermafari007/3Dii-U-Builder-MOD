@@ -35,10 +35,12 @@ def native_base_id(title_id, program_id=None):
         if program_id >> 32 != 0x00040000 or program_id & 0xff:
             raise ValueError('Expected a 3DS base game ID with a zero variation byte')
         unique = (program_id & 0xffffffff) >> 8
-        if unique > 0xffff:
-            raise ValueError('3DS unique number exceeds the reserved WUP ID range; refusing to truncate it')
-        return 0x000500001d000000 | (unique << 8)
-    if title_id & 0xff or (title_id & 0xff000000) != 0x1d000000:
+        if unique <= 0xffff:
+            return 0x000500001d000000 | (unique << 8)
+        if unique >> 16 == 0xf:
+            return 0x000500001e000000 | ((unique & 0xffff) << 8)
+        raise ValueError('3DS unique number exceeds the reserved WUP ID range; refusing to truncate it')
+    if title_id & 0xff or (title_id & 0xff000000) not in (0x1d000000, 0x1e000000):
         raise ValueError('This legacy WUP ID cannot group software and saves correctly. Rebuild the base from the original 3DS game; existing saves need migration to its corrected ID.')
     return title_id
 

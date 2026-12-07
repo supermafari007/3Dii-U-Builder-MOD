@@ -305,6 +305,140 @@ static std::vector<RomfsPatch> romfs_patches;
 struct RomfsExtra { u64 off, size; int fd; };
 static std::vector<RomfsExtra> romfs_extra;
 
+#ifdef __WIIU__
+// Exact-size extended RomFS (CTGP-7 Native):
+//   [0, ctgp7_new_data_off) -> served from ctgp7/romfs_meta.bin (exact Level-3 metadata)
+//   [ctgp7_new_data_off, ctgp7_new_data_off + ctgp7_vanilla_data_len) -> untouched vanilla romfs.bin
+//   [ctgp7_new_data_off + ctgp7_vanilla_data_len, ...) -> exact-size files from ctgp7/ext_files.txt
+struct Ctgp7ExtFile {
+    u64 abs_off;
+    u64 exact_size;
+    std::string host_path;
+};
+struct Ctgp7ExtFd {
+    int idx = -1;
+    int fd = -1;
+    u64 stamp = 0;
+};
+static bool ctgp7_ext_active = false;
+static u64 ctgp7_new_data_off = 0;
+static u64 ctgp7_vanilla_data_off = 0;
+static u64 ctgp7_vanilla_data_len = 0;
+static std::vector<u8> ctgp7_meta;
+static std::vector<Ctgp7ExtFile> ctgp7_ext;
+static std::array<Ctgp7ExtFd, 4> ctgp7_ext_fds;
+static u64 ctgp7_ext_clock = 0;
+
+static void ctgp7_init_extended_romfs() {
+    if (ctgp7_ext_active || g_game.dir.empty()) return;
+    const std::string root = g_game.dir + "/ctgp7";
+    const std::string meta_path = root + "/romfs_meta.bin";
+    const std::string ext_path = root + "/ext_files.txt";
+    FILE *fm = std::fopen(meta_path.c_str(), "rb");
+    if (!fm) return;
+    std::fseek(fm, 0, SEEK_END);
+    long msz = std::ftell(fm);
+    std::fseek(fm, 0, SEEK_SET);
+    if (msz < 0x28 || msz > 16 * 1024 * 1024) { std::fclose(fm); return; }
+    std::vector<u8> meta((size_t)msz);
+    if (std::fread(meta.data(), 1, (size_t)msz, fm) != (size_t)msz) { std::fclose(fm); return; }
+    std::fclose(fm);
+
+    FILE *fe = std::fopen(ext_path.c_str(), "rb");
+    if (!fe) return;
+    char line[512];
+    u64 total_sz = 0;
+    if (!std::fgets(line, sizeof line, fe) ||
+        std::sscanf(line, "META %llu %llu %llu %llu",
+                    (unsigned long long *)&ctgp7_new_data_off,
+                    (unsigned long long *)&ctgp7_vanilla_data_off,
+                    (unsigned long long *)&ctgp7_vanilla_data_len,
+                    (unsigned long long *)&total_sz) != 4) {
+        std::fclose(fe);
+        return;
+    }
+    ctgp7_ext.clear();
+    while (std::fgets(line, sizeof line, fe)) {
+        size_t l = std::strlen(line);
+        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+        if (l == 0) continue;
+        unsigned long long ao = 0, sz = 0;
+        char rel[384] = {};
+        if (std::sscanf(line, "%llu %llu %383[^\r\n]", &ao, &sz, rel) == 3 && sz > 0) {
+            ctgp7_ext.push_back({(u64)ao, (u64)sz, root + "/" + std::string(rel)});
+        }
+    }
+    std::fclose(fe);
+    if (ctgp7_new_data_off > meta.size()) return;
+    ctgp7_meta = std::move(meta);
+    ctgp7_ext_active = true;
+    if (total_sz > romfs_size) romfs_size = total_sz;
+    LOG("[ctgp7] exact-size extended RomFS active: meta=%u ext_files=%u total=%llu\n",
+        (unsigned)ctgp7_meta.size(), (unsigned)ctgp7_ext.size(), (unsigned long long)romfs_size);
+}
+
+static s64 ctgp7_read_romfs(u8 *dst, u64 abs_off, size_t len, bool *cached_out) {
+    size_t done = 0;
+    const u64 vanilla_end = ctgp7_new_data_off + ctgp7_vanilla_data_len;
+    while (done < len) {
+        const u64 pos = abs_off + done;
+        const size_t rem = len - done;
+        if (pos < ctgp7_new_data_off) {
+            const size_t n = (size_t)std::min<u64>(rem, ctgp7_new_data_off - pos);
+            std::memcpy(dst + done, ctgp7_meta.data() + pos, n);
+            done += n;
+            if (cached_out) *cached_out = true;
+        } else if (pos < vanilla_end) {
+            const size_t n = (size_t)std::min<u64>(rem, vanilla_end - pos);
+            const u64 phys = ctgp7_vanilla_data_off + (pos - ctgp7_new_data_off);
+            bool c = false;
+            if (n <= UINT32_MAX && wiiu::direct_read(dst + done, (u32)n, phys, &c)) {
+                if (cached_out && c) *cached_out = true;
+                done += n;
+            } else {
+                ssize_t r = pread(romfs_fd, dst + done, n, (off_t)phys);
+                if (r <= 0) break;
+                done += (size_t)r;
+            }
+        } else {
+            auto it = std::upper_bound(ctgp7_ext.begin(), ctgp7_ext.end(), pos,
+                                       [](u64 o, const Ctgp7ExtFile &e) { return o < e.abs_off; });
+            if (it == ctgp7_ext.begin()) break;
+            --it;
+            if (pos >= it->abs_off + it->exact_size) break;
+            const int idx = (int)(it - ctgp7_ext.begin());
+            int fd = -1;
+            for (auto &slot : ctgp7_ext_fds) {
+                if (slot.idx == idx && slot.fd >= 0) {
+                    slot.stamp = ++ctgp7_ext_clock;
+                    fd = slot.fd;
+                    break;
+                }
+            }
+            if (fd < 0) {
+                fd = open(it->host_path.c_str(), O_RDONLY);
+                if (fd < 0) break;
+                Ctgp7ExtFd *victim = &ctgp7_ext_fds[0];
+                for (auto &slot : ctgp7_ext_fds) {
+                    if (slot.fd < 0) { victim = &slot; break; }
+                    if (slot.stamp < victim->stamp) victim = &slot;
+                }
+                if (victim->fd >= 0) close(victim->fd);
+                victim->idx = idx;
+                victim->fd = fd;
+                victim->stamp = ++ctgp7_ext_clock;
+            }
+            const u64 rel = pos - it->abs_off;
+            const size_t n = (size_t)std::min<u64>(rem, it->exact_size - rel);
+            ssize_t r = pread(fd, dst + done, n, (off_t)rel);
+            if (r <= 0) break;
+            done += (size_t)r;
+        }
+    }
+    return (s64)done;
+}
+#endif
+
 static ssize_t romfs_read_at(void *dst, size_t len, u64 off) {
 #ifdef __WIIU__
     if (len <= UINT32_MAX && wiiu::direct_read(dst, (u32)len, off)) return (ssize_t)len;
@@ -380,6 +514,9 @@ static void build_romfs_index() {
         }
         romfs_size = end;
     }
+#ifdef __WIIU__
+    ctgp7_init_extended_romfs();
+#endif
     if (const char *sw = getenv("RECOMP_ROMFS_SWAP")) {
         std::map<std::string, u32> entry;  // path -> offset of its file metadata entry
         std::function<void(u32, std::string)> walk2 = [&](u32 d, std::string path) {
@@ -1089,10 +1226,13 @@ struct FileSession : Service {
                 io_began = acquired;
                 log_romfs_read(base + off);
 #ifdef ROMFS_WIIU_WORKERS
-                if (off < size && len) warm_course_music(base + off);
+                if (!ctgp7_ext_active && off < size && len) warm_course_music(base + off);
 #endif
                 if (off >= size) n = 0;
 #ifdef __WIIU__
+                else if (ctgp7_ext_active) {
+                    n = ctgp7_read_romfs(gptr(dst), base + off, (size_t)std::min<u64>(len, size - off), &cached);
+                }
                 else if (
 #ifdef ROMFS_WIIU_WORKERS
                          read_course_music(gptr(dst), base + off, (u32)std::min<u64>(len, size - off)) ||

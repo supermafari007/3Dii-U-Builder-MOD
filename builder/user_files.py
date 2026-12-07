@@ -48,8 +48,9 @@ def check_seeddb(path):
     with open(path, 'rb') as f:
         head = f.read(4)
     count = struct.unpack('<I', head)[0] if len(head) == 4 else -1
-    if count < 0 or size != 0x10 + count * 0x20:
-        return 'Ese archivo seeddb.bin no es una base de datos de semillas (seed) válida: su tamaño no coincide con las entradas declaradas.'
+    # pyctr reads the count, then that many entries from 0x10, and nothing after them: padded seeddb.bin files are valid.
+    if count < 0 or size < 0x10 + count * 0x20:
+        return 'Ese archivo seeddb.bin no es una base de datos de semillas (seed) válida: es más corto que las entradas declaradas.'
     return None
 
 

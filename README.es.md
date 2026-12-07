@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/latest">
-    <img src="https://img.shields.io/badge/Lanzamiento-v2.1.1%20(Win)%20%7C%20v2.1.0%20(Mac%2FLinux)-00BCEB?style=for-the-badge" alt="Release v2.1.1 / v2.1.0" />
+    <img src="https://img.shields.io/badge/Lanzamiento-v2.2.0%20(Win)%20%7C%20v2.1.0%20(Mac%2FLinux)-00BCEB?style=for-the-badge" alt="Release v2.2.0 / v2.1.0" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/Licencia-EUPL--1.2-10B981?style=for-the-badge" alt="Licencia EUPL-1.2" />
@@ -29,11 +29,11 @@
 
 | Plataforma | Versión | Arquitectura | Instalador | Portable / Auto-Updater |
 |---|---|---|---|---|
-| **Windows 10 / 11** | **`v2.1.1`** *(Hotfix)* | `x86_64` | [Setup.exe](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.1.1/3Dii-U.Builder.MOD.2.1.1.Setup.exe) | [Windows .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.1.1/3Dii-U.Builder.MOD.2.1.1.zip) |
+| **Windows 10 / 11** | **`v2.2.0`** | `x86_64` | [Setup.exe](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.0/3Dii-U.Builder.MOD.2.2.0.Setup.exe) | [Windows .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.0/3Dii-U.Builder.MOD.2.2.0.zip) |
 | **macOS 14 Sonoma+** | **`v2.1.0`** | **Intel (`x86_64`) y Apple Silicon** *(vía Rosetta 2)* | [macOS .dmg](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.1.0/3Dii-U.Builder.MOD.2.1.0.macOS.dmg) | [macOS .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.1.0/3Dii-U-Builder-MOD-2.1.0-macOS.zip) |
 | **Linux** *(Ubuntu / Zorin / Debian y derivados)* | **`v2.1.0`** | `x86_64` (`amd64`) | [Linux .deb](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.1.0/3Dii-U-Builder-MOD-2.1.0-amd64.deb) | [Linux .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.1.0/3Dii-U-Builder-MOD-2.1.0-Linux.zip) |
 
-> **Hotfix Windows `v2.1.1`:** Aísla por completo las carpetas de datos de MOD (`%LOCALAPPDATA%\3Dii-U Builder MOD` y `%APPDATA%\3Dii-U Builder MOD`) respecto a la versión oficial `3Dii U Builder v2.0.2` y blinda la verificación del enlace `engine`. Los usuarios de macOS y Linux siguen en `v2.1.0`. Todos los instaladores incluyen `devkitPPC`, `wut`, `CafeGLSL` (`v0.2.0` + `v1.0.0-rc1`), `makerom` y `shadergen` listos para usar — sin configuración manual ni Wine/Proton.
+> **Windows `v2.2.0`:** Añade cámara libre nativa con el stick derecho en *The Legend of Zelda: Ocarina of Time 3D* (USA/EUR/JP/TW, basada en el Free Cam de Roberto-Nessy), servicio `ir:rst` de New 3DS, encuadre exacto de carátulas en la plantilla Virtual Console idéntico a la vista previa, modal de Reporte traducido a los 8 idiomas con texto blanco en modo oscuro, Save States persistentes y las últimas mejoras del motor `3Dii-U`. Los usuarios de macOS y Linux siguen temporalmente en `v2.1.0`. Todos los instaladores incluyen `devkitPPC`, `wut`, `CafeGLSL` (`v0.2.0` + `v1.0.0-rc1`), `makerom` y `shadergen` listos para usar — sin configuración manual ni Wine/Proton.
 
 ---
 

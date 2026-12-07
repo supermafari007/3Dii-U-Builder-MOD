@@ -31,7 +31,10 @@ struct HidState {
     u32 tick = 0;
 };
 HidState hid;
+std::atomic<u32> g_hid_buttons{0};
 }  // namespace
+
+u32 hid_current_buttons() { return g_hid_buttons.load(std::memory_order_relaxed); }
 
 static void ensure_shm() {
     if (hid.shm) return;
@@ -272,6 +275,7 @@ void hid_update(u32 buttons, s16 cx, s16 cy, bool touch, u16 tx, u16 ty) {
     w16(e + 12, (u16)cx);
     w16(e + 14, (u16)cy);
     hid.last_buttons = buttons;
+    g_hid_buttons.store(buttons, std::memory_order_relaxed);
     // touch
     u32 tidx = (r32(b + 0xB8) + 1) % 8;
     if (tidx == 0) {

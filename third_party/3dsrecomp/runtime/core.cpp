@@ -296,7 +296,7 @@ static thread_local struct { u32 addr; const GuestEntry *e; } dcache[DCACHE];
 
 static const GuestEntry *lazy_lookup(u32 addr);
 
-u64 rt_lookups, rt_lookup_misses;  // for kstats_report
+u32 rt_lookups, rt_lookup_misses;  // for kstats_report: 32 bits, one add on the console; readers take differences, which wrap right
 
 static const GuestEntry *lookup_cached(u32 addr) {
     rt_lookups++;
@@ -422,7 +422,7 @@ static void trace(CPU *c, const char *why) {
     }
 }
 
-constexpr int kHooks = 4;
+constexpr int kHooks = 32;
 static struct {
     u32 addr;
     void (*fn)(CPU *);
@@ -454,9 +454,13 @@ u32 rt_guest_call(CPU *c, u32 fn, u32 a0, u32 a1, u32 a2, u32 a3) {
 
 extern "C" void rt_dispatch(CPU *c, u32) {
     trace(c, "dispatch");
-    if (const int n = hook_count.load(std::memory_order_acquire); __builtin_expect(n, 0))
+    // A relaxed load, and the acquire fence only once a hook is in: on PowerPC an acquire load is an isync at every indirect jump, and the
+    // console registers no hooks. The fence after a load that saw the count pairs with the registration's store as the acquire load did.
+    if (const int n = hook_count.load(std::memory_order_relaxed); __builtin_expect(n, 0)) {
+        std::atomic_thread_fence(std::memory_order_acquire);
         for (int i = 0; i < n; i++)
             if (c->pc == hooks[i].addr) hooks[i].fn(c);
+    }
     if (__builtin_expect(c->pc == CALL_RETURN, 0)) return;  // (an indirect return from rt_guest_call's function)
     const GuestEntry *e = lookup_cached(c->pc);
     if (__builtin_expect(!e, 0)) {

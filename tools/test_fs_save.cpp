@@ -64,7 +64,7 @@ namespace wiiu { bool ensure_save_capacity(const std::string &, u64) { return tr
 
 u8 *g_mem;
 int g_verbose;
-u64 g_frame,rt_lookups,rt_lookup_misses;
+u64 g_frame;u32 rt_lookups,rt_lookup_misses;
 GameInfo g_game;
 std::string g_save_base;
 void rt_log(const char *,...) {}

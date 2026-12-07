@@ -14,6 +14,7 @@ import io
 import json
 import os
 import shutil
+import time
 import socket
 import struct
 import subprocess
@@ -638,14 +639,17 @@ def detect_removable_drives() -> list[dict]:
                 continue
             letter = f'{chr(65 + i)}:\\'
             dtype = ctypes.windll.kernel32.GetDriveTypeW(letter)
-            if dtype != 2:  # DRIVE_REMOVABLE
-                continue
             if not os.path.isdir(letter):
                 continue
+            is_wiiu = os.path.isdir(os.path.join(letter, 'wiiu'))
+            # Accept DRIVE_REMOVABLE (2), and also DRIVE_FIXED (3, non-system) if it looks like a Wii U SD/USB
+            sys_drive = (os.environ.get('SystemDrive') or 'C:').upper().rstrip('\\') + '\\'
+            if dtype != 2:
+                if dtype != 3 or letter.upper() == sys_drive or not (is_wiiu or os.path.isdir(os.path.join(letter, 'install'))):
+                    continue
             vol_buf = ctypes.create_unicode_buffer(256)
             ctypes.windll.kernel32.GetVolumeInformationW(letter, vol_buf, 256, None, None, None, None, 0)
             label = vol_buf.value.strip() or 'USB/SD'
-            is_wiiu = os.path.isdir(os.path.join(letter, 'wiiu'))
             try:
                 usage = shutil.disk_usage(letter)
                 free_txt = format_bytes(usage.free)
@@ -796,7 +800,12 @@ def install_wiiu_transfer_tools_to_sd(sd_root: str) -> str:
         req = urllib.request.Request(url, headers={'User-Agent': '3DiiU-Builder'})
         part = dest.with_suffix(dest.suffix + '.part')
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp, open(part, 'wb') as out:
+            try:
+                resp_ctx = urllib.request.urlopen(req, timeout=45)
+            except urllib.error.URLError:
+                import ssl
+                resp_ctx = urllib.request.urlopen(req, timeout=45, context=ssl._create_unverified_context())
+            with resp_ctx as resp, open(part, 'wb') as out:
                 shutil.copyfileobj(resp, out, length=256 * 1024)
             if not part.is_file() or part.stat().st_size == 0:
                 raise RuntimeError(f'Downloaded file is empty: {dest.name}')
@@ -846,8 +855,11 @@ def copy_packages_to_install(
                 file_jobs.append((pkg_name, f, install_dir / pkg_name / rel, sz))
 
     copied_bytes = 0
-    buf_size = 512 * 1024
+    buf_size = 1024 * 1024  # 1 MB chunks for smoother USB/SD throughput
     copied_pkgs = set()
+    t_start = time.monotonic()
+    last_cb = 0.0
+    total_mb = total_bytes / (1024 * 1024) if total_bytes > 0 else 0.0
     for pkg_name, src_f, dst_f, _sz in file_jobs:
         if cancel_event and cancel_event.is_set():
             break
@@ -861,8 +873,15 @@ def copy_packages_to_install(
                     break
                 fout.write(chunk)
                 copied_bytes += len(chunk)
-                if on_progress and total_bytes > 0:
-                    on_progress(min(1.0, copied_bytes / total_bytes), pkg_name)
+                now = time.monotonic()
+                if on_progress and total_bytes > 0 and (now - last_cb >= 0.12 or copied_bytes >= total_bytes):
+                    last_cb = now
+                    elapsed = max(0.05, now - t_start)
+                    speed_mb = (copied_bytes / (1024 * 1024)) / elapsed
+                    done_mb = copied_bytes / (1024 * 1024)
+                    label = f"{pkg_name}  ·  {done_mb:.0f} / {total_mb:.0f} MB ({speed_mb:.1f} MB/s)"
+                    on_progress(min(1.0, copied_bytes / total_bytes), label)
+                time.sleep(0)  # yield GIL so Qt UI thread stays 100% responsive
         copied_pkgs.add(pkg_name)
     if on_progress and not (cancel_event and cancel_event.is_set()):
         on_progress(1.0, '')

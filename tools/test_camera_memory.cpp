@@ -5,7 +5,7 @@
 GameInfo g_game;
 u8 *g_mem;
 int g_verbose;
-u64 rt_lookups, rt_lookup_misses;
+u32 rt_lookups, rt_lookup_misses;
 void rt_log(const char *, ...) { abort(); }
 [[noreturn]] void rt_fatal(const char *, ...) { abort(); }
 void run_guest(CPU *) { abort(); }

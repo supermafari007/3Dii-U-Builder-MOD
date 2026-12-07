@@ -139,59 +139,49 @@ def unpacked_shared_font(archive):
     return None
 
 
-def strip_right_3ds_flap(img, case_scan=False):
+def strip_right_3ds_flap(img, case_scan=False, source_path=''):
     """Hide the white vertical 'Nintendo 3DS' strip on the right edge of 3DS retail box covers by cropping from the right side only,
-    leaving the full game illustration cleanly framed."""
+    leaving the full game illustration cleanly framed (never double-cropping images already cleaned by the Builder)."""
     from PySide6.QtGui import QImage
     if img.isNull():
         return img
+    if source_path:
+        base = os.path.basename(str(source_path))
+        if base.startswith(('clean_art_', 'rom_hq_')):
+            return img
     w, h = img.width(), img.height()
     if w < 120 or h < 120:
         return img
+    if case_scan:
+        # Standard GameTDB 3DS case scan (768x680): strip ONLY the right Nintendo 3DS flap (84/768)
+        cut_x = max(1, int(round(w * 684.0 / 768.0)))
+        return img.copy(0, 0, cut_x, h)
     ratio = w / float(h)
-    if not (0.98 <= ratio <= 1.28):
+    # Only raw 3DS retail box covers WITH the right flap are wider (~1.12-1.15); never touch square/already-cropped art
+    if not (1.08 <= ratio <= 1.28):
         return img
     rgb = img.convertToFormat(QImage.Format_RGB888)
     bpl = rgb.bytesPerLine()
     raw = bytes(rgb.constBits())
 
-    def col_whiteness(x):
-        step = max(1, h // 90)
+    def corner_whiteness(y0_frac, y1_frac):
         white = 0
         total = 0
-        for y in range(int(h * 0.06), int(h * 0.94), step):
-            idx = y * bpl + x * 3
-            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
-            if r >= 212 and g >= 212 and b >= 212 and max(r, g, b) - min(r, g, b) <= 28:
-                white += 1
-            total += 1
-        return white / float(total) if total else 0.0
+        x_probe = max(0, int(w * 0.91))
+        for y in range(int(h * y0_frac), int(h * y1_frac), max(1, h // 120)):
+            for x in range(x_probe, w - 1, max(1, (w - x_probe) // 8)):
+                idx = y * bpl + x * 3
+                r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+                total += 1
+                if r >= 220 and g >= 220 and b >= 220 and max(r, g, b) - min(r, g, b) <= 26:
+                    white += 1
+        return white / float(max(1, total))
 
-    # Check if the right strip (~8%-15% of width) is the white Nintendo 3DS case flap
-    # Sample near the top and bottom of the right 8% edge (above/below the vertical 3DS logo)
-    right_top_bot_white = 0
-    right_top_bot_total = 0
-    x_probe = max(0, int(w * 0.92))
-    for y in list(range(int(h * 0.04), int(h * 0.22), max(1, h // 120))) + list(range(int(h * 0.78), int(h * 0.96), max(1, h // 120))):
-        for x in range(x_probe, w - 1, max(1, (w - x_probe) // 8)):
-            idx = y * bpl + x * 3
-            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
-            right_top_bot_total += 1
-            if r >= 215 and g >= 215 and b >= 215 and max(r, g, b) - min(r, g, b) <= 30:
-                right_top_bot_white += 1
-    tb_ratio = right_top_bot_white / float(max(1, right_top_bot_total))
-    if not case_scan and tb_ratio < 0.55:
+    # Both top-right AND bottom-right corners of the flap must be white (avoids false positives on bright skies)
+    if corner_whiteness(0.04, 0.20) < 0.72 or corner_whiteness(0.80, 0.96) < 0.72:
         return img
 
-    # Walk left from the right edge to find where the white Nintendo 3DS strip ends (between 7% and 16% from right)
-    min_cut = int(w * 0.84)
-    max_cut = int(w * 0.93)
-    cut_x = int(round(w * 684.0 / 768.0))
-    for x in range(max_cut, min_cut - 1, -1):
-        if col_whiteness(x) < 0.45:
-            cut_x = x + 1
-            break
-    cut_x = max(min_cut, min(int(round(w * 688.0 / 768.0)), cut_x))
+    cut_x = max(1, int(round(w * 684.0 / 768.0)))
     return img.copy(0, 0, cut_x, h)
 
 
@@ -204,7 +194,7 @@ def art_pixels(path, w, h, background, strip_flap=False, fill=False):
     if src.isNull():
         return None
     if strip_flap:
-        src = strip_right_3ds_flap(src)
+        src = strip_right_3ds_flap(src, source_path=path)
     mode = Qt.KeepAspectRatioByExpanding if fill else Qt.KeepAspectRatio
     fit = src.scaled(w, h, mode, Qt.SmoothTransformation)
     canvas = QImage(w, h, QImage.Format_RGB888)
@@ -337,7 +327,7 @@ def minimal_3ds_screens(art, name, publisher='', fallback_icon=None, released=''
         cover = QImage(raw, 48, 48, 48 * 3, QImage.Format_RGB888).copy()
         fallback_cover = True
     elif not cover.isNull():
-        cover = strip_right_3ds_flap(cover, case_scan=case_scan)
+        cover = strip_right_3ds_flap(cover, case_scan=case_scan, source_path=art)
     output = {}
     for filename, width, height in (('bootTvTex.tga', 1280, 720), ('bootDrcTex.tga', 854, 480)):
         image = QImage(width, height, QImage.Format_RGB888)
@@ -347,8 +337,8 @@ def minimal_3ds_screens(art, name, publisher='', fallback_icon=None, released=''
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
         painter.drawImage(image.rect(), template)
 
-        # Left artwork frame matching Main.qml preview
-        inset = QRectF(width * 0.072, height * 0.289, width * 0.348, height * 0.505)
+        # Left artwork frame matching StartupPreview.qml pixel-for-pixel
+        inset = QRectF(width * 0.0745, height * 0.2935, width * 0.3425, height * 0.4955)
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor(242, 244, 247))
         painter.drawRoundedRect(inset, width * 0.006, width * 0.006)

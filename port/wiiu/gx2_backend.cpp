@@ -33,6 +33,7 @@
 #include <whb/gfx.h>
 
 #include "uber_family.h"
+#include "ctgp7_native.h"
 #include "network_menu.h"
 #include "chat_border.h"
 #include "azl/platform.hpp"
@@ -1362,7 +1363,17 @@ struct VtxEntry {
     u64 hash = 0;
     u32 used = 0, checked = 0;  // flips, command lists
 };
-std::unordered_map<u64, VtxEntry> vtx_cache;
+// The caches' keys keep the guest address in their high 32 bits. On the console size_t is 32 bits and std::hash<u64> keeps only the low
+// 32, so every key of one size and format shared a bucket and each lookup walked all of them. This folds both halves in; the keys and
+// entries stay the same, only the bucket order changes, and nothing iterates in an order that matters.
+struct Key64Hash {
+    size_t operator()(u64 k) const noexcept {
+        u32 x = (u32)k ^ (u32)(k >> 32);
+        x *= 0x9E3779B1u;
+        return x ^ (x >> 15);
+    }
+};
+std::unordered_map<u64, VtxEntry, Key64Hash> vtx_cache;
 std::vector<std::pair<void *, u32>> vtx_retired;  // buffers the GPU may still read, and the flip from which they can go
 u64 vtx_cache_size, st_vtx_hits, st_vtx_misses;
 u32 vtx_list;
@@ -1423,7 +1434,11 @@ const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 k
     auto [it, inserted] = vtx_cache.try_emplace(key);
     VtxEntry &e = it->second;
     const bool same_source = e.addr == addr && e.bytes == bytes;
-    if (e.buf && same_source && e.size == size && (e.checked == vtx_list || hash_bytes(src, bytes) == e.hash)) {
+    const bool reusable = e.buf && same_source && e.size == size;
+    // The bytes' hash, when this list hasn't checked them yet: kept for the new copy if they changed, instead of hashing them twice
+    const bool hashed = reusable && e.checked != vtx_list;
+    const u64 hash = hashed ? hash_bytes(src, bytes) : 0;
+    if (reusable && (e.checked == vtx_list || hash == e.hash)) {
         e.checked = vtx_list;
         e.used = now;
         if (cpu_timing_enabled()) st_vtx_hits++;
@@ -1445,7 +1460,7 @@ const void *vtx_cached(u32 addr, const u8 *src, u32 src_stride, u32 count, u32 k
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, buf, size);
     e.buf = buf;
     e.size = size;
-    e.hash = hash_bytes(src, bytes);
+    e.hash = hashed ? hash : hash_bytes(src, bytes);  // (hashed: same source address and length, so the same bytes)
     e.checked = vtx_list;
     vtx_cache_size += size;
     return buf;
@@ -1609,7 +1624,7 @@ struct Tex {
     GX2Texture stage;   // the bytes it decodes from, as they are in the game's memory
 };
 std::vector<std::unique_ptr<Tex>> textures;
-std::unordered_map<u64, Tex *> tex_index;
+std::unordered_map<u64, Tex *, Key64Hash> tex_index;
 inline u64 tex_key(u32 addr, u32 w, u32 h, u32 fmt, u32 levels) { return (u64)addr << 32 | w << 20 | h << 8 | fmt << 4 | levels; }
 u64 tex_memory;
 constexpr u64 TEX_MEMORY_LIMIT = 128ull << 20;
@@ -3105,6 +3120,12 @@ bool gx2_draw(const Gx2Draw &d, const V4 *immediate) {
     }
     const u64 key = d.gs ? gsx_key(d) : vk.key;
     gpu_fallback_key=key;
+    // Pokémon X's battle terrain disappears on hardware with this native vertex variant.
+    // Keep GX2 rasterization and pixel shading, but compute these vertices on the CPU.
+    if (!d.gs && g_game.program_id == 0x0004000000055D00ULL && key == 0x8ba29cd7cdaa610eULL) {
+        gpu_fallback_why = GPUF_FORCED;
+        return false;
+    }
     auto it = vs_table.find(key);
     if (d.gs && (it == vs_table.end() || it->second.index == MISSED)) {gpu_fallback_why=GPUF_MISSING_GS;return false;}  // (gx2_gsx_ready has logged the miss)
     if (it == vs_table.end()) {
@@ -5118,6 +5139,9 @@ bool get_display_image_for(u32, u32, u32, const u32 **, int *, int *) { return f
 
 #ifdef RECOMP_RESUMABLE
 bool gx2_checkpoint(checkpoint::Image &im);
+using StatePixelChunks = decltype(checkpoint::Archive::staged);
+using StateSurfaceChunks = std::vector<StatePixelChunks>;
+static bool gx2_capture_session(checkpoint::Image &im, const StateSurfaceChunks *staged);
 static void release_state_surface(Surface &s) {
     if (!s.shared_depth && s.image()) {
         if (!s.mem1) free(s.image()); else if (GfxHeapFreeMEM1) GfxHeapFreeMEM1(s.image());
@@ -5170,6 +5194,7 @@ static bool gx2_persist(checkpoint::Image &im) {
     u32 count = a.reading ? 0 : (u32)surfaces.size(); a.io(count);
     if (count > 256) { a.fail("too many saved GPU surfaces"); return false; }
     auto targets = std::make_shared<PersistentTargets>();
+    StateSurfaceChunks staged_surfaces(count);
     for (u32 i=0; a.ok && i<count; ++i) {
         auto fresh = std::make_unique<Surface>();
         Surface *p = a.reading ? fresh.get() : surfaces[i].get();
@@ -5189,33 +5214,35 @@ static bool gx2_persist(checkpoint::Image &im) {
         GX2CalcSurfaceSizeAndAlignment(&linear);
         u32 size = linear.imageSize; a.io(size);
         if (!a.ok || size != linear.imageSize || size>64u<<20) { a.fail("invalid saved GPU image size"); return false; }
-        if (!a.reading) {
+        if (a.sizing()) {
+            a.raw(nullptr, size);
+        } else if (!a.reading) {
             linear.image = memalign(linear.alignment,size);
             if (!linear.image) { a.fail("cannot stage saved GPU image"); return false; }
             DCInvalidateRange(linear.image,size);
             GX2CopySurface(p->depth ? &p->db.surface : &p->cb.surface,0,0,&linear,0,0);
             restore_context(); draw_done(); DCInvalidateRange(linear.image,size);
-            a.raw(linear.image,size); free(linear.image); linear.image=nullptr;
+            const size_t first_chunk = a.staged.size();
+            a.raw(linear.image,size);
+            free(linear.image);
+            linear.image=nullptr;
+            if (a.ok && a.buffering())
+                staged_surfaces[i].assign(a.staged.begin() + first_chunk, a.staged.end());
         } else {
-            auto pixels = im.copy_bytes(nullptr,size);
-            if (!pixels) return false;
-            a.raw(pixels->data,size);
+            // These GX2 surfaces are private until the restore commits. Upload
+            // directly into them and release the temporary CPU image immediately.
+            linear.image = memalign(linear.alignment, size);
+            if (!linear.image) { a.fail("cannot stage restored GPU image"); return false; }
+            a.raw(linear.image, size);
+            if (a.ok) {
+                DCFlushRange(linear.image, size);
+                GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, linear.image, size);
+                GX2CopySurface(&linear, 0, 0, p->depth ? &p->db.surface : &p->cb.surface, 0, 0);
+                restore_context(); draw_done();
+            }
+            free(linear.image);
             if (!a.ok) return false;
             auto metadata = std::make_shared<Surface>(*p);
-            auto upload = [p, linear, pixels, metadata] {
-                // Ownership fields describe the freshly allocated resource, not the old process.
-                const u32 pins = p->checkpoint_pins;
-                *p = *metadata; p->checkpoint_pins = pins;
-                GX2Surface from = linear;
-                from.image = memalign(from.alignment,from.imageSize);
-                if (!from.image) FATAL("no memory for restored GPU upload\n");
-                memcpy(from.image,pixels->data,from.imageSize); DCFlushRange(from.image,from.imageSize);
-                GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,from.image,from.imageSize);
-                GX2CopySurface(&from,0,0,p->depth ? &p->db.surface : &p->cb.surface,0,0);
-                restore_context(); draw_done(); free(from.image);
-            };
-            upload(); // Allocate/upload before any guest state is changed.
-            im.restore.push_back(upload);
             ++p->checkpoint_pins;
             auto pin = std::shared_ptr<Surface>(p,[targets](Surface *surface) { --surface->checkpoint_pins; });
             im.validate.push_back([pin, p, targets, metadata] {
@@ -5271,21 +5298,24 @@ static bool gx2_persist(checkpoint::Image &im) {
         });
     }
     if (!a.ok) return false;
-    if (!a.reading) {
+    if (!a.reading && !a.storage_only) {
         auto *stream=im.archive;im.archive=nullptr;
-        const bool result=gx2_checkpoint(im);im.archive=stream;
+        const bool result=gx2_capture_session(im, a.buffering() ? &staged_surfaces : nullptr);im.archive=stream;
         return result;
     }
     return im.ok;
 }
 
 bool gx2_checkpoint(checkpoint::Image &im) {
-    if (im.archive) return gx2_persist(im);
+    return im.archive ? gx2_persist(im) : gx2_capture_session(im, nullptr);
+}
+
+static bool gx2_capture_session(checkpoint::Image &im, const StateSurfaceChunks *staged) {
     gx2_flush_cpu_batch();
     GX2DrawDone();
     std::set<Surface *> saved_targets;
-    for (auto &surface : surfaces) {
-        Surface *p = surface.get();
+    for (size_t i = 0; i < surfaces.size(); ++i) {
+        Surface *p = surfaces[i].get();
         saved_targets.insert(p);
         const void *image = p->image();
         const u32 bytes = p->image_size();
@@ -5313,20 +5343,41 @@ bool gx2_checkpoint(checkpoint::Image &im) {
             staging.image = nullptr;
             staging.mipmaps = nullptr;
             GX2CalcSurfaceSizeAndAlignment(&staging);
-            staging.image = memalign(staging.alignment, staging.imageSize);
-            if (!staging.image) return false;
-            DCInvalidateRange(staging.image, staging.imageSize);
-            GX2CopySurface(p->depth ? &p->db.surface : &p->cb.surface, 0, 0, &staging, 0, 0);
-            restore_context(); draw_done();
-            DCInvalidateRange(staging.image, staging.imageSize);
-            auto pixels = im.copy_bytes(staging.image, staging.imageSize);
-            free(staging.image); staging.image = nullptr;
-            if (!pixels) return false;
-            im.restore.push_back([p, staging, pixels] {
+            StatePixelChunks chunks;
+            std::shared_ptr<checkpoint::Image::Bytes> pixels;
+            if (staged) {
+                chunks = (*staged)[i];
+                size_t size = 0;
+                for (const auto &chunk : chunks) size += chunk->size();
+                if (size != staging.imageSize || im.bytes > im.max_bytes || size > im.max_bytes - im.bytes) {
+                    LOG("[state] staged GPU image size or checkpoint budget invalid\n");
+                    return false;
+                }
+                im.bytes += size;
+            } else {
+                staging.image = memalign(staging.alignment, staging.imageSize);
+                if (!staging.image) return false;
+                DCInvalidateRange(staging.image, staging.imageSize);
+                GX2CopySurface(p->depth ? &p->db.surface : &p->cb.surface, 0, 0, &staging, 0, 0);
+                restore_context(); draw_done();
+                DCInvalidateRange(staging.image, staging.imageSize);
+                pixels = im.copy_bytes(staging.image, staging.imageSize);
+                free(staging.image); staging.image = nullptr;
+                if (!pixels) return false;
+            }
+            im.restore.push_back([p, staging, pixels, chunks = std::move(chunks)] {
                 GX2Surface upload = staging;
                 upload.image = memalign(upload.alignment, upload.imageSize);
                 if (!upload.image) FATAL("no memory for checkpoint GPU upload\n");
-                memcpy(upload.image, pixels->data, upload.imageSize);
+                if (pixels) {
+                    memcpy(upload.image, pixels->data, upload.imageSize);
+                } else {
+                    auto *out = static_cast<u8 *>(upload.image);
+                    for (const auto &chunk : chunks) {
+                        memcpy(out, chunk->data(), chunk->size());
+                        out += chunk->size();
+                    }
+                }
                 DCFlushRange(upload.image, upload.imageSize);
                 GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, upload.image, upload.imageSize);
                 GX2CopySurface(&upload, 0, 0, p->depth ? &p->db.surface : &p->cb.surface, 0, 0);
@@ -5713,6 +5764,10 @@ enum MenuActionId {
     MA_NETWORK
 };
 
+static int menu_tab_count() {
+    return 4;
+}
+
 static int menu_tab_items(int tab, int *out_ids) {
     int n = 0;
     if (tab == 0) {
@@ -5736,7 +5791,7 @@ static int menu_tab_items(int tab, int *out_ids) {
         out_ids[n++] = MA_LANG;
         out_ids[n++] = MA_BACKUP;
         out_ids[n++] = MA_RESTORE;
-    } else {
+    } else if (tab == 3) {
         out_ids[n++] = MA_NETWORK;
     }
     return n;
@@ -5830,14 +5885,15 @@ void menu_input(u32 pressed, bool toggle) {
         audio::menu_click();
         return;
     }
+    const int tabs = menu_tab_count();
     if (pressed & VPAD_BUTTON_L) {
-        menu_tab = (menu_tab + 3) % 4;
+        menu_tab = (menu_tab + tabs - 1) % tabs;
         menu_item = 0;
         audio::menu_click();
         return;
     }
     if (pressed & VPAD_BUTTON_R) {
-        menu_tab = (menu_tab + 1) % 4;
+        menu_tab = (menu_tab + 1) % tabs;
         menu_item = 0;
         audio::menu_click();
         return;
@@ -5952,11 +6008,14 @@ void menu_input(u32 pressed, bool toggle) {
 void menu_touch(int x, int y) {
 #ifndef RECOMP_CLASSIC_MENU
     if (save_backup::requests.view().busy) return;
-    // Check top 4 tabs (y: 72..110)
+    // Check top tabs (y: 70..112)
     if (y >= 70 && y <= 112) {
-        const float tw = 184.0f, tx0 = (854.0f - (tw * 4 + 36.0f)) / 2.0f;
-        for (int t = 0; t < 4; t++) {
-            const float tx = tx0 + t * (tw + 12.0f);
+        const int tabs = menu_tab_count();
+        const float tgap = tabs == 5 ? 10.0f : 12.0f;
+        const float tw = tabs == 5 ? 148.0f : 184.0f;
+        const float tx0 = (854.0f - (tw * tabs + tgap * (tabs - 1))) / 2.0f;
+        for (int t = 0; t < tabs; t++) {
+            const float tx = tx0 + t * (tw + tgap);
             if (x >= tx && x <= tx + tw) {
                 if (menu_tab != t) {
                     menu_tab = t;
@@ -6106,7 +6165,8 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     static const char *const k_languages[12] = {"Japanese", "English", "Français", "Deutsch", "Italiano", "Español",
                                                 "Chinese",  "Korean",  "Nederlands", "Português", "Russian", "Chinese (TW)"};
     int ids[8];
-    const int tab = std::clamp((int)menu_tab, 0, 3);
+    const int tabs = menu_tab_count();
+    const int tab = std::clamp((int)menu_tab, 0, tabs - 1);
     const int count = menu_tab_items(tab, ids);
     const int sel = std::clamp((int)menu_item, 0, std::max(0, count - 1));
     const int confirm = menu_confirm;
@@ -6155,17 +6215,20 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
         text(status.c_str(), (W - text_w(status.c_str(), 14)) / 2, at(39), 14, 0.16f, 0.88f, 1.0f);
     }
 
-    // 3. Top 4 Tabs (Juego | Pantalla | Sistema | Red)
-    const float tw = 184.0f, tx0 = (854.0f - (tw * 4.0f + 36.0f)) / 2.0f;
-    for (int t = 0; t < 4; t++) {
-        const float tx = tx0 + t * (tw + 12.0f);
+    // 3. Top Tabs (Juego | Pantalla | Sistema | Red [| CTGP-7])
+    const float tgap = tabs == 5 ? 10.0f : 12.0f;
+    const float tw = tabs == 5 ? 148.0f : 184.0f;
+    const float tx0 = (854.0f - (tw * tabs + tgap * (tabs - 1))) / 2.0f;
+    for (int t = 0; t < tabs; t++) {
+        const float tx = tx0 + t * (tw + tgap);
         const bool active = (t == tab);
         if (active) paint(0.0f, 0.737f, 0.922f);
         else paint(0.094f, 0.137f, 0.212f);
         draw_round_rect(w, h, at(tx), at(70), at(tx + tw), at(108), at(12));
-        const float lw = text_w(tr.tabs[t], 18);
-        if (active) text(tr.tabs[t], at(tx) + (at(tw) - lw) / 2, at(80), 18, 0.03f, 0.07f, 0.10f);
-        else text(tr.tabs[t], at(tx) + (at(tw) - lw) / 2, at(80), 18, 0.57f, 0.63f, 0.74f);
+        const char *tlbl = (t < 4) ? tr.tabs[t] : "CTGP-7";
+        const float lw = text_w(tlbl, 18);
+        if (active) text(tlbl, at(tx) + (at(tw) - lw) / 2, at(80), 18, 0.03f, 0.07f, 0.10f);
+        else text(tlbl, at(tx) + (at(tw) - lw) / 2, at(80), 18, 0.57f, 0.63f, 0.74f);
     }
 
     // 4. Main Card Frame
@@ -6628,6 +6691,110 @@ static void draw_network_on(GX2ColorBuffer *cb) {
 
     GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, cb->surface.image, cb->surface.imageSize);
 }
+static void draw_ctgp7_native_bar(GX2ColorBuffer *cb) {
+    using Scr = ctgp7_native::Screen;
+    const Scr scr = ctgp7_native::active_screen();
+    if (!ctgp7_native::available() || scr == Scr::None || !cb) return;
+
+    const float W = (float)cb->surface.width, H = (float)cb->surface.height, k = H / 480.0f;
+    const u32 w = (u32)W, h = (u32)H;
+    const auto at = [&](float v) { return std::floor(v * k + 0.5f); };
+    const bool font = ui_font::load();
+    const auto pixel_scale = [&](float size) { return std::max(1.0f, std::floor(size * k / 8.0f)); };
+    const auto text_w = [&](const char *s, float size) {
+        return font ? ui_font::width(s, size * k) : (6.0f * (float)strlen(s) - 1.0f) * pixel_scale(size);
+    };
+    const auto draw_str = [&](const char *s, float x, float y, float size, float r, float g, float b) {
+        set_blit_colors(r, g, b, 0, 0, 0);
+        if (!font) {
+            GX2SetPixelTexture(&font_tex, 0);
+            GX2SetPixelSampler(&lut_sampler, 0);
+            draw_text(w, h, s, std::floor(x), std::floor(y + (size * k - 7.0f * pixel_scale(size)) / 2.0f), pixel_scale(size));
+            return;
+        }
+        GX2SetPixelTexture(&ui_font::texture(), 0);
+        GX2SetPixelSampler(&blit_sampler, 0);
+        ui_font::Quad q[96];
+        const int n = ui_font::quads(s, size * k, std::floor(x), std::floor(y), q, 96);
+        for (int i = 0; i < n; i++) draw_rect(w, h, q[i].x0, q[i].y0, q[i].x1, q[i].y1, q[i].u0, q[i].v0, q[i].u1, q[i].v1);
+    };
+    const auto paint = [&](float r, float g, float b, float a = 0.92f) {
+        GX2SetPixelTexture(&black_tex, 0);
+        GX2SetPixelSampler(&blit_sampler, 0);
+        set_blit_colors(0, 0, 0, r, g, b);
+        (void)a;
+    };
+
+    GX2SetColorBuffer(cb, GX2_RENDER_TARGET_0);
+    cur_color = nullptr;
+    begin_blit();
+    GX2SetViewport(0, 0, W, H, 0, 1);
+    GX2SetScissor(0, 0, w, h);
+
+    if (scr == Scr::ClassSelect) {
+        const bool on200 = ctgp7_native::is_200cc();
+        const float x0 = at(200), y0 = at(418), x1 = at(654), y1 = at(468);
+        paint(on200 ? 0.95f : 0.0f, on200 ? 0.25f : 0.72f, on200 ? 0.18f : 0.95f);
+        draw_round_rect(w, h, x0 - at(2), y0 - at(2), x1 + at(2), y1 + at(2), at(14));
+        paint(on200 ? 0.35f : 0.07f, on200 ? 0.08f : 0.13f, on200 ? 0.08f : 0.22f);
+        draw_round_rect(w, h, x0, y0, x1, y1, at(12));
+        const char *lbl = on200 ? "200cc ACTIVO (Elige 150cc)  [X / Tocar]" : "Modo 200cc: OFF  [Pulsa X o Tocar]";
+        const float lw = text_w(lbl, 17);
+        draw_str(lbl, (W - lw) / 2.0f, y0 + at(15), 17, on200 ? 1.0f : 0.90f, on200 ? 0.92f : 0.95f, on200 ? 0.35f : 1.0f);
+    } else {
+        // Top native pagination bar for CupSelect / CharaSelect / KartSelect
+        const float bx0 = at(30), by0 = at(6), bx1 = at(824), by1 = at(48);
+        paint(0.0f, 0.72f, 0.95f);
+        draw_round_rect(w, h, bx0 - at(2), by0 - at(2), bx1 + at(2), by1 + at(2), at(12));
+        paint(0.06f, 0.10f, 0.18f);
+        draw_round_rect(w, h, bx0, by0, bx1, by1, at(10));
+
+        // Left / Right pill indicators
+        paint(0.14f, 0.24f, 0.38f);
+        draw_round_rect(w, h, at(40), at(11), at(140), at(43), at(8));
+        draw_round_rect(w, h, at(714), at(11), at(814), at(43), at(8));
+        draw_str("[L] <", at(65), at(17), 16, 0.40f, 0.88f, 1.0f);
+        draw_str("> [R]", at(738), at(17), 16, 0.40f, 0.88f, 1.0f);
+
+        char title[128] = {};
+        if (scr == Scr::CupSelect) {
+            const auto *cp = ctgp7_native::current_cup_page();
+            std::snprintf(title, sizeof title, "Copas %d/%d: %s",
+                          ctgp7_native::cup_page() + 1, std::max(1, ctgp7_native::cup_page_count()),
+                          cp ? cp->title.c_str() : "Original MK7");
+            // On CTGP-7 pages, show the 8 cup names along the bottom edge so every slot is crystal clear
+            if (cp && ctgp7_native::cup_page() > 0) {
+                char row1[160] = {}, row2[160] = {};
+                std::snprintf(row1, sizeof row1, "1:%s | 2:%s | 3:%s | 4:%s",
+                              cp->cup_names[0].c_str(), cp->cup_names[1].c_str(),
+                              cp->cup_names[2].c_str(), cp->cup_names[3].c_str());
+                std::snprintf(row2, sizeof row2, "5:%s | 6:%s | 7:%s | 8:%s",
+                              cp->cup_names[4].c_str(), cp->cup_names[5].c_str(),
+                              cp->cup_names[6].c_str(), cp->cup_names[7].c_str());
+                paint(0.05f, 0.09f, 0.16f);
+                draw_round_rect(w, h, at(18), at(428), at(836), at(474), at(8));
+                draw_str(row1, (W - text_w(row1, 12)) / 2.0f, at(434), 12, 0.92f, 0.96f, 1.0f);
+                draw_str(row2, (W - text_w(row2, 12)) / 2.0f, at(454), 12, 0.78f, 0.90f, 1.0f);
+            }
+        } else if (scr == Scr::CharaSelect) {
+            const auto *sp = ctgp7_native::current_chara_page();
+            std::snprintf(title, sizeof title, "Personajes %d/%d: %s",
+                          ctgp7_native::chara_page() + 1, std::max(1, ctgp7_native::chara_page_count()),
+                          sp ? sp->title.c_str() : "Original MK7 (17)");
+        } else if (scr == Scr::KartSelect) {
+            const auto *sp = ctgp7_native::current_kart_page();
+            std::snprintf(title, sizeof title, "Karts %d/%d: %s",
+                          ctgp7_native::kart_page() + 1, std::max(1, ctgp7_native::kart_page_count()),
+                          sp ? sp->title.c_str() : "Original MK7");
+        }
+        const float tw = text_w(title, 17);
+        draw_str(title, (W - tw) / 2.0f, at(17), 17, 1.0f, 1.0f, 1.0f);
+    }
+
+    GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, cb->surface.image, cb->surface.imageSize);
+    state_lost = true;
+}
+
 static void draw_menu() {
     if(network_menu::active()) {draw_network_on(drc_cb);draw_network_on(tv_cb);tv_layout_shown=-1;state_lost=true;return;}
     draw_menu_on(drc_cb);
@@ -7523,6 +7690,9 @@ void gfx_pump(bool quiet) {
         draw_ctrl_menu();
         screen_fresh = true;
     } else if (draw_keyboard() || draw_mii_selector(mii_layout)) {
+        screen_fresh = true;
+    } else if (ctgp7_native::available() && ctgp7_native::active_screen() != ctgp7_native::Screen::None) {
+        draw_ctgp7_native_bar(drc_cb);
         screen_fresh = true;
     }
 #ifdef RECOMP_RESUMABLE

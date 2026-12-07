@@ -40,6 +40,7 @@ import shaderlogs  # noqa: E402
 import homebrew  # noqa: E402
 import wup_update  # noqa: E402
 import user_files  # noqa: E402
+import ctgp7  # noqa: E402
 from objcache import _checked, workspace_lock  # noqa: E402
 
 MK7_TITLE_IDS = frozenset({0x0004000000030800, 0x0004000000030700, 0x0004000000030600})
@@ -53,7 +54,7 @@ WORK = os.environ.get('THREEDII_WORK') or ROOT  # the standalone app's engine ma
 # Where games are built: each game's work while it builds and the compiled code kept between builds, gigabytes of files the build makes
 # again as it needs them. A folder the player chose (a drive with room: a tester's C: had none), or the work folder.
 BUILD = os.environ.get('THREEDII_BUILD') or WORK
-BUILD_FILES = ('builder_work', 'build_win_builder', 'objcache', 'shadercache')  # what it holds, all of it: build3ds puts objcache & shadercache beside build_win_builder
+BUILD_FILES = ('builder_work', 'build_win_builder', 'objcache', 'shadercache', 'gencache')  # what it holds, all of it: build3ds puts objcache, shadercache & gencache beside build_win_builder
 WORK_GAMES = os.path.join(BUILD, 'builder_work')
 ARCHIVES = os.path.join(WORK, 'system_archives') if WORK != ROOT else os.path.join(ROOT, 'games', 'system_archives')
 STAGES = [('Reading your game', 2), ('Decrypting', 8), ('Unpacking', 7), ('Finding the game\'s code', 2), ('Recompiling', 48), ('Shaders', 14),
@@ -306,6 +307,7 @@ def main():
     ap.add_argument('--download-play-child', type=int, metavar='INDEX',
                     help='build the selected embedded child in the Builder work folder for Cemu (THREEDII_MEASURE=1)')
     ap.add_argument('--mod', action='append', default=[], help="a mod in Luma's layout (luma/titles/<title id>/: romfs, code.ips/.bps/.bin); several go on in order")
+    ap.add_argument('--ctgp7', help='CTGP-7 offline installer (.zip, .3dsx, or extracted folder) to integrate into Mario Kart 7')
     ap.add_argument('--keys', help='boot9.bin from your own 3DS and seeddb.bin if the dump uses seed encryption (default ~/.3ds)')
     ap.add_argument('--emulator', help='a 3DS emulator\'s user folder (Azahar, Citra) or the 0004009b folder GodMode9 copies off your 3DS '
                                          '(title, in CTRNAND), for the system archives')
@@ -488,6 +490,23 @@ def build(a):
             info['folder'] += '_NativeWUP'
             print(f'Native WUP title ID: {original_id:016X} -> {native_id:016X}. Existing legacy installs remain separate.',flush=True)
 
+    ctgp7_src = getattr(a, 'ctgp7', None)
+    if ctgp7_src:
+        if game.title_id not in MK7_TITLE_IDS:
+            fail('CTGP-7 solo es compatible con Mario Kart 7 (USA / EUR / JPN).')
+        chk = ctgp7.inspect_ctgp7(ctgp7_src)
+        if not chk.get('ok'):
+            fail(f'Archivo CTGP-7 inválido: {chk.get("error", "desconocido")}')
+        ctgp7_tid = ctgp7.ctgp7_wup_title_id(f'{game.title_id:016x}')
+        if ctgp7_tid:
+            info['title_id'] = ctgp7_tid.upper()
+        if not getattr(a, 'name', None):
+            info['name'] = 'Mario Kart 7 CTGP-7 MOD Edition'
+        if not getattr(a, 'publisher', None):
+            info['publisher'] = 'Nintendo - PabloMK7'
+        info['folder'] = 'Mario_Kart_7_CTGP7_MOD_Edition'
+        print(f'CTGP-7 Wii U Edition activo: {chk["summary"]} (Title ID {info["title_id"]}, Multijugador Salas Citra)', flush=True)
+
     input_summary = dict(program_id=f'{game.title_id:016X}', game_version=getattr(game,'version',0),
                          update=dict(title_id=f'{update.title_id:016X}',version=update.version) if update else None,
                          dlc=dict(title_id=f'{dlc.title_id:016X}',version=dlc.version) if dlc else None)
@@ -559,6 +578,10 @@ def build(a):
         mods.apply(mod_list, game_dir, lambda s: print(s, flush=True))
         for m in mod_list:
             m.close()
+        if not code_mods:
+            import oot3d_freecam_patch
+            if oot3d_freecam_patch.apply_oot3d_freecam(game_dir, game.title_id):
+                print('Zelda OoT3D Free Cam (Roberto-Nessy): cámara libre nativa con stick derecho activada.', flush=True)
     except (dumps.DumpError, decrypt.DecryptError, mods.ModError) as e:
         fail(str(e))
     for d in plain.values():
@@ -752,6 +775,25 @@ def build(a):
 
     make_title(game_dir, out, info, a.art, a.icon_art, a.art_style, released, case_scan, a.pad_bezel, a.pad_art, resolved_sound, title_shot,
                language=a.language, include_shaders=need_shaders, ui_lang=getattr(a, 'ui_lang', 'es'))
+    if ctgp7_src:
+        content_dir = os.path.join(out, 'title', 'content')
+        romfs_path = os.path.join(content_dir, 'romfs.bin')
+        print('Integrando CTGP-7 en /vol/content/ctgp7/ ...', flush=True)
+        try:
+            res = ctgp7.extract_ctgp7_pack(
+                ctgp7_src,
+                os.path.join(content_dir, 'ctgp7'),
+                romfs_bin=romfs_path if os.path.isfile(romfs_path) else None,
+                progress_cb=lambda msg: print(msg, flush=True),
+            )
+            print(
+                f'CTGP-7 listo: {res["courses"]} pistas en {res["packs"]} bloques '
+                f'(Original MK7 + {res["packs"] - 1} packs CTGP-7), '
+                f'{res["music_streams"]} músicas, {res["kart_files"]} karts, {res["ui_files"]} UI.',
+                flush=True,
+            )
+        except Exception as e:
+            fail(f'No se pudo integrar CTGP-7: {e}')
     if a.save:
         import saves
         try:

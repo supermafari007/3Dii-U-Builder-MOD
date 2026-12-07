@@ -45,6 +45,54 @@ def prefix_packet(source, destination, budget, max_entries=2048):
     return selected, len(keys)-selected
 
 
+FAMILY_CACHE_ENTRIES = 16  # a few games' material and lighting packs, up to 16 MB each
+FAMILY_OUTPUTS = ('fallback-shaders.bin', 'fallback-build-report.json')  # all of build()'s output that integrate reads
+
+
+def family_key(identity, inputs, kind, lighting, generator_args, max_families):
+    """What a game's material or lighting families are made from: the generator and compiler (identity), the game's fragment states,
+    the options, and the scripts that check and pack the compiled programs."""
+    h = hashlib.sha256(b'3diiu fallback families 1\0')
+    for part in (identity, kind, repr(lighting), '\0'.join(map(str, generator_args)), repr(max_families)):
+        h.update(part.encode() + b'\0')
+    for path in (Path(inputs), ROOT/'tools/build_fallback_pack.py', ROOT/'tools/gsh_rules.py', ROOT/'tools/win/build3ds.py'):
+        h.update(hashlib.sha256(path.read_bytes()).digest())
+    return h.hexdigest()
+
+
+def cached_build(cache, key, generator, compiler, output, jobs, **options):
+    """build(), or the pack and report a build with the same inputs made: rebuilding a game compiled up to 2048 families again every time.
+    Trouble with the cache never fails a build: build() then just runs."""
+    from objcache import file_locks
+    entry = cache/key
+    output = Path(output)
+    try:
+        with file_locks(cache/(key+'.lock')):
+            if (entry/'complete').is_file():
+                output.mkdir(parents=True, exist_ok=True)
+                for name in FAMILY_OUTPUTS:
+                    shutil.copyfile(entry/name, output/name)
+                os.utime(entry/'complete')  # recently used
+                return output/FAMILY_OUTPUTS[0]
+    except (OSError, ValueError):
+        pass
+    path = build(generator, compiler, output, jobs, **options)
+    try:
+        with file_locks(cache/(key+'.lock')):
+            shutil.rmtree(entry, ignore_errors=True)
+            entry.mkdir(parents=True)
+            for name in FAMILY_OUTPUTS:
+                shutil.copyfile(output/name, entry/name)
+            (entry/'complete').write_text(key)  # last: an interrupted copy is never taken for whole
+        kept = sorted((p for p in cache.iterdir() if (p/'complete').is_file()), key=lambda p: (p/'complete').stat().st_mtime, reverse=True)
+        for old in kept[FAMILY_CACHE_ENTRIES:]:
+            with file_locks(cache/(old.name+'.lock')):
+                shutil.rmtree(old, ignore_errors=True)
+    except (OSError, ValueError):
+        pass
+    return path
+
+
 def integrate(shaders, generator, work, jobs, *, generator_args=('--fallback',), compiler=None):
     shaders, generator, work = Path(shaders), Path(generator), Path(work)
     compiler = Path(compiler) if compiler else compiler_path()
@@ -79,10 +127,12 @@ def integrate(shaders, generator, work, jobs, *, generator_args=('--fallback',),
         _, bounded = read_packet(parts[0]); budget=(16<<20)-len(bounded)-336*8-12
         key_budget=2048-336
         generated=[]
+        families=work/'fallback-cache'/'families'
         for kind,lighting in [('material',False),('lighting',True)]:
             try:
-                path=build(generator,compiler,temp/kind,jobs,materials=inputs,lighting=lighting,
-                           generator_args=generator_args,max_families=1024)
+                key=family_key(identity,inputs,kind,lighting,generator_args,1024)
+                path=cached_build(families,key,generator,compiler,temp/kind,jobs,materials=inputs,lighting=lighting,
+                                  generator_args=generator_args,max_families=1024)
             except ValueError as error:
                 if str(error)!='No fallback families generated': raise
                 continue
