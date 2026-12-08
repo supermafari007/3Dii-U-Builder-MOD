@@ -29,11 +29,11 @@
 
 | Platform | Version | Architecture | Installer | Portable / Auto-Updater |
 |---|---|---|---|---|
-| **Windows 10 / 11** | **`v2.2.1`** | `x86_64` | [Setup.exe](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U.Builder.MOD.2.2.1.Setup.exe) | [Windows .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U.Builder.MOD.2.2.1.zip) |
-| **macOS 14 Sonoma+** | **`v2.2.1`** | **Intel (`x86_64`) & Apple Silicon** *(via Rosetta 2)* | [macOS .dmg](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U.Builder.MOD.2.2.1.macOS.dmg) | [macOS .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-macOS.zip) |
-| **Linux** *(Ubuntu / Zorin / Debian & derivatives)* | **`v2.2.1`** | `x86_64` (`amd64`) | [Linux .deb](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-amd64.deb) | [Linux .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-Linux.zip) |
+| **Windows 10 / 11** | **`v2.2.1`** | `x86_64` | [Setup.exe](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U.Builder.MOD.2.2.1.Setup.exe) *(219 MB)* | [Windows .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U.Builder.MOD.2.2.1.zip) *(260 MB)* |
+| **macOS 14 Sonoma+** | **`v2.2.1`** | **Intel (`x86_64`) & Apple Silicon** *(via Rosetta 2)* | [macOS .dmg](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U.Builder.MOD.2.2.1.macOS.dmg) *(217 MB)* | [macOS .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-macOS.zip) *(222 MB)* |
+| **Linux** *(Ubuntu / Zorin / Debian & derivatives)* | **`v2.2.1`** | `x86_64` (`amd64`) | [Linux .deb](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-amd64.deb) *(272 MB)* | [Linux .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-Linux.zip) *(531 MB)* |
 
-> **Windows, macOS & Linux `v2.2.1`:** Full cross-platform feature parity! Adds native Wii U GamePad NFC Amiibo reader support (`nfc:u`/`nfc:m` bridged to `nn_nfp.rpl`), real-hardware shader logs for 7 Wii U titles + *Chibi-Robo! Zip Lash* missing function fix, polished 8-language Compatibility catalog with clean cover thumbnails (no 3DS right spine) and zero duplicates against Unverified titles, plus all `v2.2.0` features (*Ocarina of Time 3D* native Free Camera, `ir:rst`, VC cover framing, dark-mode Report modal, and `3Dii-U v2.1.0` improvements). All installers bundle `devkitPPC`, `wut`, `CafeGLSL` (`v0.2.0` + `v1.0.0-rc1`), `makerom`, and `shadergen` out of the box.
+> **All-in-One Standalone Packages:** Every installer bundles `devkitPPC`, `wut`, `CafeGLSL` (`v0.2.0` + `v1.0.0-rc1`), `makerom`, and `shadergen` out of the box—no external SDK or Python setup required. See the full changelog in [Release v2.2.1](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/tag/v2.2.1).
 
 ---
 
@@ -62,20 +62,21 @@
 
 ---
 
-## Key Features of 3Dii-U Builder MOD (v2.2.1)
+## Key Features of 3Dii-U Builder MOD
 
-Building on top of the upstream **3Dii U Builder (`v2.1.0`)** foundation, this edition (`supermafari007`) adds cross-platform support, compiler optimizations, real-hardware refinements, native game enhancements, and integrated transfer & reporting tools:
+Building on top of the upstream **3Dii U Builder (`v2.1.0`)** foundation, this edition (`supermafari007`) adds full cross-platform support, compiler optimizations, real-hardware enhancements, and integrated transfer & reporting tools:
 
-- **Native Right-Stick Free Camera for *The Legend of Zelda: Ocarina of Time 3D* (`v2.2.0`):** Built-in native C++ port of *Roberto-Nessy/OoT3D_Standalone_Free_Cam* (USA, EUR, JP, TW) with full camera collision checks (`Camera_BGCheckInfo`), water/heat distortion, quake offsets, automatic disable during cutscenes/Z-Target/first-person/shops/Epona, and live sensitivity/axis controls (`L + R + D-Pad`), plus New 3DS `ir:rst` C-Stick service support.
-- **Integrated In-App Report System (`v2.2.0`):** Submit compatibility reports, build issues, crashes, or suggestions directly from the Builder (no GitHub account required) with optional sanitized log excerpts, high-contrast dark mode, and full 8-language localization.
-- **True Cross-Platform Native Suite (`v2.2.1`):** Native builds for **Windows** (`.exe`/`.zip`), **macOS** (Intel & Apple Silicon with a Retina drag-to-Applications `.dmg`), and **Linux (`x86_64`)** (`.deb`/`.zip`) with zero Wine/Proton overhead. Automatic OS language detection (8 languages, with manual user override), maximized startup, and cross-platform auto-updater.
+- **Native Wii U GamePad NFC / Amiibo Support (`nfc:u` & `nfc:m`):** Bridges the 3DS NFC services directly to the Wii U GamePad reader via `nn_nfp.rpl` (`OSDynLoad_Acquire`), supporting tag detection events, `Mount`/`MountRom`, tag info, register info (with Wii U → 3DS Mii conversion), and AppData read/write/flush.
+- **Native Right-Stick Free Camera for *The Legend of Zelda: Ocarina of Time 3D*:** Built-in native C++ port of *Roberto-Nessy/OoT3D_Standalone_Free_Cam* (USA, EUR, JP, TW) with full camera collision checks (`Camera_BGCheckInfo`), water/heat distortion, quake offsets, automatic disable during cutscenes/Z-Target/first-person/shops/Epona, and live sensitivity/axis controls (`L + R + D-Pad`), paired with New 3DS `ir:rst` C-Stick service support.
+- **True Cross-Platform Native Suite:** Native builds for **Windows** (`.exe`/`.zip`), **macOS** (Intel & Apple Silicon with a Retina drag-to-Applications `.dmg`), and **Linux (`x86_64`)** (`.deb`/`.zip`) with zero Wine/Proton overhead. Automatic OS language detection across 8 languages (with manual override), maximized startup, and cross-platform auto-updater.
 - **Faster Compilation Engine:** Single-pass GCC preprocessing (`objcache`), persistent code-generation cache (`gencache`), LPT largest-first scheduling, 32-shader batching, persistent 512 MB LRU shader cache (`shadercache`), and a dedicated **Compiler Performance** CPU selector (*Conservative / Balanced / Maximum*) in Settings.
 - **Integrated Wii U Transfer Tools:** Send compiled WUP packages directly to your Wii U via **Network (NFSA Wi-Fi Server)**, **USB Drive**, **SD Card** (including one-click Aroma `WiiU_Transfer.wuhb` installation), and **Android USB MTP** (Windows MTP Shell & native Linux GVfs MTP).
 - **In-Game Wii U Menus, Save States & Controls:**
   - **Improved In-Game MOD Menu (`L3` — Left Stick Click):** Redesigned dark-slate/cyan vector interface synchronized with the Builder's UI language across all 8 languages, including **Persistent Save States**, **GamePad Bottom 16:9** full-screen touch layout, **Network / Multiplayer Menu**, and **Mii Selector**.
   - **Integrated Controller Selector (`R3` — Right Stick Click):** Press the right stick in-game to open the dedicated **Controller Menu** and switch seamlessly between Wii U GamePad, Wii U Pro Controller, and Classic Controller on the fly.
   - Virtual Console MOD banner template with exact box-art framing (crops only the right `Nintendo 3DS` spine to match the Builder preview), custom boot jingle/sound (`bootSound.btsnd`), Circle Pad Pro (`ir:USER`), New 3DS `ir:rst`, right-stick gyro aiming on Pro Controller, and clean `ProcUI` exit handling.
-- **Stability & Compatibility:** Compressed `.cro.p` modules (`NDCF + zlib`), automatic save backups & safe quota growth, capped fragment observation budgets (fixes *Luigi's Mansion 2* `#1`), padded `seeddb.bin` validation, clean StreetPass stubbing, DSP/audio anti-loop & soft-ramp fixes, `y2r` video improvements, `+444` additional hardware shaders, and safe GPU register partitioning (`48/200`).
+- **In-App Report System & 8-Language Compatibility Catalog:** Submit compatibility reports, crashes, or suggestions directly from the Builder (no GitHub account required) with optional sanitized log excerpts, and browse a deduplicated, spine-cropped 8-language compatibility catalog backed by real Wii U hardware testing.
+- **Stability & Compatibility:** Compressed `.cro.p` modules (`NDCF + zlib`), automatic save backups & safe quota growth, capped fragment observation budgets (fixes *Luigi's Mansion 2* `#1`), padded `seeddb.bin` validation, clean StreetPass stubbing, DSP/audio anti-loop & soft-ramp fixes, `y2r` video improvements, real-hardware shader logs, and safe GPU register partitioning (`48/200`).
 
 ---
 
@@ -87,8 +88,9 @@ You need **[Aroma](https://aroma.foryour.cafe/)** with the **sigpatches** module
 #### In-Game Shortcuts (Wii U)
 | Input | Action |
 |---|---|
-| **`L3`** *(Left Stick Click)* | Open the improved **In-Game MOD Menu** (screen layouts, GamePad Bottom 16:9, display options, Network/Multiplayer, Mii Selector) |
+| **`L3`** *(Left Stick Click)* | Open the improved **In-Game MOD Menu** (screen layouts, GamePad Bottom 16:9, Save States, display options, Network/Multiplayer, Mii Selector) |
 | **`R3`** *(Right Stick Click)* | Open the integrated **Controller Selector Menu** (switch between Wii U GamePad, Wii U Pro Controller, and Classic Controller) |
+| **`L + R + D-Pad`** | Adjust sensitivity and axis inversion for the native **Free Camera** in *Ocarina of Time 3D* |
 
 ### User-Supplied Files (From Your Own Consoles)
 Download the installer for your OS from [GitHub Releases](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases) (or see [`builder/README.md`](builder/README.md) to run from source). You must provide your own legally dumped files:
