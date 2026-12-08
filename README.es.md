@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/latest">
-    <img src="https://img.shields.io/badge/Lanzamiento-v2.2.1%20(Win%2FMac)%20%7C%20v2.1.0%20(Linux)-00BCEB?style=for-the-badge" alt="Release v2.2.1 / v2.1.0" />
+    <img src="https://img.shields.io/badge/Lanzamiento-v2.2.1%20(Win%20%7C%20Mac%20%7C%20Linux)-00BCEB?style=for-the-badge" alt="Release v2.2.1" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/Licencia-EUPL--1.2-10B981?style=for-the-badge" alt="Licencia EUPL-1.2" />
@@ -31,9 +31,9 @@
 |---|---|---|---|---|
 | **Windows 10 / 11** | **`v2.2.1`** | `x86_64` | [Setup.exe](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U.Builder.MOD.2.2.1.Setup.exe) | [Windows .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U.Builder.MOD.2.2.1.zip) |
 | **macOS 14 Sonoma+** | **`v2.2.1`** | **Intel (`x86_64`) y Apple Silicon** *(vía Rosetta 2)* | [macOS .dmg](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U.Builder.MOD.2.2.1.macOS.dmg) | [macOS .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-macOS.zip) |
-| **Linux** *(Ubuntu / Zorin / Debian y derivados)* | **`v2.1.0`** | `x86_64` (`amd64`) | [Linux .deb](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.1.0/3Dii-U-Builder-MOD-2.1.0-amd64.deb) | [Linux .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.1.0/3Dii-U-Builder-MOD-2.1.0-Linux.zip) |
+| **Linux** *(Ubuntu / Zorin / Debian y derivados)* | **`v2.2.1`** | `x86_64` (`amd64`) | [Linux .deb](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-amd64.deb) | [Linux .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-Linux.zip) |
 
-> **Windows y macOS `v2.2.1`:** Añade soporte nativo de lectura de Amiibos mediante el lector NFC del GamePad de Wii U (`nfc:u`/`nfc:m` conectado a `nn_nfp.rpl`), logs reales de shaders de Wii U para 7 títulos + corrección de función faltante en *Chibi-Robo! Zip Lash*, lista de Compatibilidad pulida en los 8 idiomas con miniaturas sin la aleta lateral 3DS y cero duplicados respecto a No verificados, además de todas las mejoras de `v2.2.0` (cámara libre nativa en *Ocarina of Time 3D*, `ir:rst`, encuadre VC, modal de Reporte y mejoras de `3Dii-U v2.1.0`). Los usuarios de Linux siguen temporalmente en `v2.1.0`. Todos los instaladores incluyen `devkitPPC`, `wut`, `CafeGLSL` (`v0.2.0` + `v1.0.0-rc1`), `makerom` y `shadergen` listos para usar.
+> **Windows, macOS y Linux `v2.2.1`:** ¡Paridad total multiplataforma! Añade soporte nativo de lectura de Amiibos mediante el lector NFC del GamePad de Wii U (`nfc:u`/`nfc:m` conectado a `nn_nfp.rpl`), logs reales de shaders de Wii U para 7 títulos + corrección de función faltante en *Chibi-Robo! Zip Lash*, lista de Compatibilidad pulida en los 8 idiomas con miniaturas sin la aleta lateral 3DS y cero duplicados respecto a No verificados, además de todas las mejoras de `v2.2.0` (cámara libre nativa en *Ocarina of Time 3D*, `ir:rst`, encuadre VC, modal de Reporte y mejoras de `3Dii-U v2.1.0`). Todos los instaladores incluyen `devkitPPC`, `wut`, `CafeGLSL` (`v0.2.0` + `v1.0.0-rc1`), `makerom` y `shadergen` listos para usar.
 
 ---
 
@@ -68,7 +68,7 @@ Partiendo de la base creada por el proyecto original **3Dii U Builder (`v2.1.0`)
 
 - **Cámara libre nativa en *The Legend of Zelda: Ocarina of Time 3D* (`v2.2.0`):** Port nativo en C++ basado en *Roberto-Nessy/OoT3D_Standalone_Free_Cam* (USA, EUR, JP y TW) con colisiones reales de cámara (`Camera_BGCheckInfo`), distorsión de agua/calor, temblores, desactivación automática en cinemáticas/Z-Target/primera persona/tiendas/Epona y ajustes en vivo (`L + R + Cruceta`), además del servicio nativo `ir:rst` de New 3DS.
 - **Sistema integrado de Reportes en la app (`v2.2.0`):** Permite enviar reportes de compatibilidad, fallos de compilación, crashes o sugerencias directamente desde el compilador (sin cuenta de GitHub), con extracto sanitizado de logs, contraste blanco en modo oscuro y traducción completa a los 8 idiomas.
-- **Suite 100 % nativa multiplataforma:** Compilaciones nativas para **Windows y macOS (`v2.2.1`)** (Intel y Apple Silicon con instalador `.dmg` Retina con flecha hacia `Applications`), y **Linux (`x86_64`)** en formato `.deb`/`.zip` sin depender de Wine ni Proton. Detección automática del idioma del sistema (8 idiomas, respetando el cambio manual del usuario), inicio maximizado y actualizador automático multiplataforma.
+- **Suite 100 % nativa multiplataforma (`v2.2.1`):** Compilaciones nativas para **Windows** (`.exe`/`.zip`), **macOS** (Intel y Apple Silicon con instalador `.dmg` Retina con flecha hacia `Applications`) y **Linux (`x86_64`)** (`.deb`/`.zip`) sin depender de Wine ni Proton. Detección automática del idioma del sistema (8 idiomas, respetando el cambio manual del usuario), inicio maximizado y actualizador automático multiplataforma.
 - **Motor de compilación acelerado:** Preprocesado GCC en una sola pasada (`objcache`), caché persistente de recompilación (`gencache`), ordenamiento LPT (archivos grandes primero), lotes de 32 shaders, caché persistente de shaders de 512 MB (`shadercache`) y selector de **Rendimiento del Compilador** (*Conservador / Balanceado / Máximo*) en Ajustes.
 - **Wii U Transfer Tools integrado:** Envía tus juegos WUP compilados directamente a tu Wii U mediante **Modo Red (servidor Wi-Fi NFSA)**, **Memoria USB**, **Tarjeta SD** (con instalador de `WiiU_Transfer.wuhb` para Aroma) y **Android USB MTP** (Windows MTP Shell y Linux GVfs MTP nativo).
 - **Menús In-Game, Save States y Controles en Wii U:**
