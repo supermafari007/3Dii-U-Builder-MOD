@@ -331,13 +331,30 @@ def unpack(zip_path, folder):
         raise UpdateError(f'No se pudo descomprimir la actualización: {e}')
 
 
-def home():
-    """Where downloaded versions live: in the app's data folder, beside the work folder app.py's use_engine() names, so updating never
-    touches the folder the person unzipped the app into"""
+def _mod_home():
+    """Isolated data folder for 3Dii-U Builder MOD updates (never collides with official 3Dii U Builder)."""
     if sys.platform == 'darwin':
         return os.path.join(os.path.expanduser('~'), 'Library', 'Application Support', '3Dii-U Builder MOD', 'app')
     base = os.environ.get('LOCALAPPDATA') or os.path.join(os.path.expanduser('~'), '.local', 'share')
     return os.path.join(base, '3Dii-U Builder MOD', 'app')
+
+
+def _legacy_home():
+    """Folder used by v2.1.0 and earlier MOD builds before full isolation from official 3Dii U Builder."""
+    if sys.platform == 'darwin':
+        return os.path.join(os.path.expanduser('~'), 'Library', 'Application Support', '3Dii U Builder', 'app')
+    base = os.environ.get('LOCALAPPDATA') or os.path.join(os.path.expanduser('~'), '.local', 'share')
+    return os.path.join(base, '3Dii U Builder', 'app')
+
+
+def home():
+    """Where downloaded versions live: in the MOD's own isolated data folder, unless this process itself was
+    launched from the legacy v2.1.0 update folder (so v2.1.0 hand-overs confirm 'ok' and future updates stay
+    reachable without reverting to v2.1.0)."""
+    leg = _legacy_home()
+    if inside(running_from(), leg):
+        return leg
+    return _mod_home()
 
 
 def running_from():
@@ -607,6 +624,9 @@ def tidy():
                 base = name[:-len('.zip.part')] if name.endswith('.zip.part') else name[:-len('.zip')] if name.endswith('.zip') else name
                 head, _, pid = base.rpartition('.')
                 tag = head if name.endswith('.zip.part') and pid.isdigit() and tag_key(head) else base
+                # When running from legacy shared home, never touch official 3Dii U Builder tags (builder-*)
+                if same_path(home(), _legacy_home()) and not SEMVER_TAG.fullmatch(tag):
+                    continue
                 # a version newer than any known here may be arriving in another window of the app: it's only cleared once it has lain a day
                 if tag_key(tag) and tag not in keep and (stale or (newest and tag_key(tag) < newest)):
                     if os.path.isdir(path):

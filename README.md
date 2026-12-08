@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v2.2.1-00BCEB?style=for-the-badge" alt="Release v2.2.1" />
+    <img src="https://img.shields.io/badge/Release-v2.2.2-00BCEB?style=for-the-badge" alt="Release v2.2.2" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-EUPL--1.2-10B981?style=for-the-badge" alt="License EUPL-1.2" />
@@ -29,11 +29,11 @@
 
 | Platform | Version | Architecture | Installer | Portable / Auto-Updater |
 |---|---|---|---|---|
-| **Windows 10 / 11** | **`v2.2.1`** | `x86_64` | [Setup.exe](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U.Builder.MOD.2.2.1.Setup.exe) *(219 MB)* | [Windows .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U.Builder.MOD.2.2.1.zip) *(260 MB)* |
+| **Windows 10 / 11** | **`v2.2.2`** | `x86_64` | [Setup.exe](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.2/3Dii-U.Builder.MOD.2.2.2.Setup.exe) *(219 MB)* | [Windows .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.2/3Dii-U.Builder.MOD.2.2.2.zip) *(260 MB)* |
 | **macOS 14 Sonoma+** | **`v2.2.1`** | **Intel (`x86_64`) & Apple Silicon** *(via Rosetta 2)* | [macOS .dmg](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U.Builder.MOD.2.2.1.macOS.dmg) *(217 MB)* | [macOS .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-macOS.zip) *(222 MB)* |
 | **Linux** *(Ubuntu / Zorin / Debian & derivatives)* | **`v2.2.1`** | `x86_64` (`amd64`) | [Linux .deb](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-amd64.deb) *(272 MB)* | [Linux .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-Linux.zip) *(531 MB)* |
 
-> **All-in-One Standalone Packages:** Every installer bundles `devkitPPC`, `wut`, `CafeGLSL` (`v0.2.0` + `v1.0.0-rc1`), `makerom`, and `shadergen` out of the box—no external SDK or Python setup required. See the full changelog in [Release v2.2.1](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/tag/v2.2.1).
+> **All-in-One Standalone Packages:** Every installer bundles `devkitPPC`, `wut`, `CafeGLSL` (`v0.2.0` + `v1.0.0-rc1`), `makerom`, and `shadergen` out of the box—no external SDK or Python setup required. See the full changelog in [Release v2.2.2](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/tag/v2.2.2) (Windows auto-updater hotfix) and [Release v2.2.1](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/tag/v2.2.1).
 
 ---
 

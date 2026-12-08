@@ -44,7 +44,7 @@ import transfer_tools
 import updater
 import user_files
 
-APP, VERSION = '3Dii-U Builder MOD', '2.2.1 MOD'
+APP, VERSION = '3Dii-U Builder MOD', '2.2.2 MOD'
 SETTINGS_DIR = '3Dii-U Builder MOD'
 LEGACY_SETTINGS_DIR = '3Dii U Builder'
 _HERE_RAW = os.path.dirname(os.path.abspath(__file__))

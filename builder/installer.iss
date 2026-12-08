@@ -1,6 +1,6 @@
 ; 3Dii-U Builder MOD - Windows Installer Script (Inno Setup 6)
 #define MyAppName "3Dii-U Builder MOD"
-#define MyAppVersion "2.2.1"
+#define MyAppVersion "2.2.2"
 #define MyAppPublisher "3Dii-U Builder MOD"
 #define MyAppURL "https://github.com/supermafari007/3Dii-U-Builder-MOD"
 #define MyAppExeName "3Dii-U Builder MOD.exe"
