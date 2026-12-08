@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/latest">
-    <img src="https://img.shields.io/github/v/release/supermafari007/3Dii-U-Builder-MOD?style=for-the-badge&color=00BCEB&label=Release" alt="Release v2.2.1" />
+    <img src="https://img.shields.io/badge/Release-v2.2.1-00BCEB?style=for-the-badge" alt="Release v2.2.1" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-EUPL--1.2-10B981?style=for-the-badge" alt="License EUPL-1.2" />
