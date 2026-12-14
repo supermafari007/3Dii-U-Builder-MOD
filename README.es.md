@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/latest">
-    <img src="https://img.shields.io/badge/Lanzamiento-v2.2.2-00BCEB?style=for-the-badge" alt="Release v2.2.2" />
+    <img src="https://img.shields.io/badge/Lanzamiento-v2.3.0-00BCEB?style=for-the-badge" alt="Release v2.3.0" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/Licencia-EUPL--1.2-10B981?style=for-the-badge" alt="Licencia EUPL-1.2" />
@@ -29,11 +29,11 @@
 
 | Plataforma | Versión | Arquitectura | Instalador | Portable / Auto-Updater |
 |---|---|---|---|---|
-| **Windows 10 / 11** | **`v2.2.2`** | `x86_64` | [Setup.exe](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.2/3Dii-U.Builder.MOD.2.2.2.Setup.exe) *(219 MB)* | [Windows .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.2/3Dii-U.Builder.MOD.2.2.2.zip) *(260 MB)* |
+| **Windows 10 / 11** | **`v2.3.0`** | `x86_64` | [Setup.exe](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.3.0/3Dii-U.Builder.MOD.2.3.0.Setup.exe) *(225 MB)* | [Windows .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.3.0/3Dii-U.Builder.MOD.2.3.0.zip) *(266 MB)* |
 | **macOS 14 Sonoma+** | **`v2.2.1`** | **Intel (`x86_64`) y Apple Silicon** *(vía Rosetta 2)* | [macOS .dmg](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U.Builder.MOD.2.2.1.macOS.dmg) *(217 MB)* | [macOS .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-macOS.zip) *(222 MB)* |
 | **Linux** *(Ubuntu / Zorin / Debian y derivados)* | **`v2.2.1`** | `x86_64` (`amd64`) | [Linux .deb](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-amd64.deb) *(272 MB)* | [Linux .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-Linux.zip) *(531 MB)* |
 
-> **Paquetes todo en uno:** Todos los instaladores incluyen `devkitPPC`, `wut`, `CafeGLSL` (`v0.2.0` + `v1.0.0-rc1`), `makerom` y `shadergen` listos para usar, sin necesidad de instalar Python ni SDKs externos. Consulta el detalle completo en [Release v2.2.2](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/tag/v2.2.2) (hotfix del auto-actualizador en Windows) y [Release v2.2.1](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/tag/v2.2.1).
+> **Paquetes todo en uno:** Todos los instaladores incluyen `devkitPPC`, `wut`, `CafeGLSL` (`v0.2.0` + `v1.0.0-rc1`), `makerom` y `shadergen` listos para usar, sin necesidad de instalar Python ni SDKs externos. Consulta el detalle completo en [Release v2.3.0](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/tag/v2.3.0) (Windows) y [Release v2.2.1](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/tag/v2.2.1) (macOS y Linux).
 
 ---
 
@@ -64,8 +64,9 @@
 
 ## Aportes propios de 3Dii-U Builder MOD
 
-Partiendo de la base creada por el proyecto original **3Dii U Builder (`v2.1.0`)**, esta edición (`supermafari007`) incorpora soporte multiplataforma completo, optimizaciones de compilación, mejoras nativas en hardware real y herramientas integradas de transferencia y reportes:
+Partiendo de la base creada por el proyecto original **3Dii U Builder (`v2.2.0`)**, esta edición (`supermafari007`) incorpora soporte multiplataforma completo, optimizaciones de compilación, mejoras nativas en hardware real y herramientas integradas de transferencia y reportes:
 
+- **Mods de nueva generación, GameBanana y Texture Packs (`v2.3.0`):** Soporte para `.zip`, `.7z`, `.rar`, parches `.xdelta` y **Texture Packs de Citra/Azahar** (`tex1_*` PNG/DDS con carga bajo demanda en Wii U), instalación como **WUP separado** junto al original (con copia opcional de partida) y buscador integrado de **GameBanana** en modo oscuro en los 8 idiomas.
 - **Soporte nativo de Amiibos vía NFC del GamePad de Wii U (`nfc:u` y `nfc:m`):** Conecta los servicios NFC de 3DS directamente al lector del GamePad mediante `nn_nfp.rpl` (`OSDynLoad_Acquire`), con soporte de eventos de detección, `Mount`/`MountRom`, datos de etiqueta, registro (con conversión de Mii Wii U → 3DS) y lectura/escritura/guardado de AppData.
 - **Cámara libre nativa en *The Legend of Zelda: Ocarina of Time 3D*:** Port nativo en C++ basado en *Roberto-Nessy/OoT3D_Standalone_Free_Cam* (USA, EUR, JP y TW) con colisiones reales de cámara (`Camera_BGCheckInfo`), distorsión de agua/calor, temblores, desactivación automática en cinemáticas/Z-Target/primera persona/tiendas/Epona y ajustes en vivo (`L + R + Cruceta`), acompañado del servicio nativo `ir:rst` de New 3DS.
 - **Suite 100 % nativa multiplataforma:** Compilaciones nativas para **Windows** (`.exe`/`.zip`), **macOS** (Intel y Apple Silicon con instalador `.dmg` Retina con flecha hacia `Applications`) y **Linux (`x86_64`)** (`.deb`/`.zip`) sin depender de Wine ni Proton. Detección automática del idioma del sistema (8 idiomas, respetando el cambio manual del usuario), inicio maximizado y actualizador automático multiplataforma.
@@ -119,6 +120,7 @@ Todo el reconocimiento al proyecto original **[3Dii U Builder](https://github.co
 - **[Qt / PySide6](https://www.qt.io/)** (LGPL-3.0), **[Python](https://www.python.org/)**, **[PyCryptodome](https://www.pycryptodome.org/)**, **[cryptography](https://cryptography.io/)** y **[PyInstaller](https://pyinstaller.org/)**.
 - **[woomïnstaller](https://github.com/shinyquagsire23/woominstaller)** (shinyquagsire23, LGPL-2.1): referencia de secuencia de arranque.
 - **[OoT3D_Standalone_Free_Cam](https://github.com/Roberto-Nessy/OoT3D_Standalone_Free_Cam)** (Roberto-Nessy): referencia de lógica de cámara para el port nativo de cámara libre en *Ocarina of Time 3D*.
+- **[3Dii U FE Edition](https://github.com/Coolguy5001/3dii-u_rpg_focus)** (Coolguy5001, EUPL-1.2): observaciones reales de shaders para *Fire Emblem Awakening* y *Fire Emblem Fates* y descubrimiento de shaders LZ13.
 
 Documentación de referencia: [3dbrew](https://www.3dbrew.org/), [WiiUBrew](https://wiiubrew.org/) y el estudio de formato WUP basado en [NUSPacker](https://github.com/Maschell/NUSPacker) (sin reutilizar su código).
 

@@ -78,6 +78,7 @@
 #include "mii_face.h"
 #include "mii_select.h"
 #include "swkbd.h"
+#include "tex_pack.h"
 #include "ui_font.h"
 #include "vertex_arrays.h"
 #include "wiiu.h"
@@ -1622,6 +1623,7 @@ struct Tex {
     bool gpu;           // decoded by the GPU into a tiled image it renders (gpu_decode): no CPU writes, no spare image
     GX2ColorBuffer cb;  // that image as a render target
     GX2Texture stage;   // the bytes it decodes from, as they are in the game's memory
+    texpack::Use pack;  // its picture in the texture pack, when the game has one
 };
 std::vector<std::unique_ptr<Tex>> textures;
 std::unordered_map<u64, Tex *, Key64Hash> tex_index;
@@ -1887,7 +1889,9 @@ void relieve_memory(u32 wanted) {
     draw_done();
     for (auto it = vtx_cache.begin(); it != vtx_cache.end();)
         if (it->second.used != now) {
-            vtx_retire(it->second);
+            // Queued reads have finished. Release directly without growing vtx_retired while heap is full.
+            free(it->second.buf);
+            vtx_cache_size -= it->second.size;
             it = vtx_cache.erase(it);
         } else ++it;
     for (size_t i = 0; i < vtx_retired.size();)
@@ -1897,6 +1901,7 @@ void relieve_memory(u32 wanted) {
             vtx_retired.pop_back();
         } else i++;
     const u64 tex_before = tex_memory;
+    texpack::trim(st_flips);
     trim_idle_textures(wanted, false);
     LOG("[gx2] memory full (%u bytes wanted): textures %u KB -> %u KB, the vertex cache now %u KB\n", wanted, (u32)(tex_before >> 10), (u32)(tex_memory >> 10),
         (u32)(vtx_cache_size >> 10));
@@ -1996,6 +2001,12 @@ void upload_texture(Tex &e, const u32 *rows = nullptr) {
     }
 }
 
+GX2Texture *shown_texture(Tex &e) {
+    if (!texpack::on()) return &e.t;
+    GX2Texture *t = texpack::find(e.pack, pptr(e.addr), e.w, e.h, e.fmt, st_flips);
+    return t ? t : &e.t;
+}
+
 // from: where to say which surface the texture is, when it's one
 GX2Texture *get_texture(u32 addr, u32 w, u32 h, u32 fmt, u32 levels, Surface **from = nullptr) {
     // render to texture: sample the surface itself. Not if it's another format: that memory has since been given to an ordinary texture.
@@ -2086,13 +2097,14 @@ GX2Texture *get_texture(u32 addr, u32 w, u32 h, u32 fmt, u32 levels, Surface **f
                     else memset(e.lag_rows, 0xff, sizeof rows);
                 }
                 upload_texture(e, part ? rows : nullptr);
+                e.pack.changed(st_flips);
             }
             e.hash = hh;
             e.hash_stale = e.dirty && !e.maybe_dirty && !partial_hash;
             e.dirty = e.maybe_dirty = false;
             memset(e.dirty_rows, 0, sizeof e.dirty_rows);
         }
-        return &e.t;
+        return shown_texture(e);
     }
     const u8 *src = pptr(addr);
     if (!src || w < 8 || h < 8) return nullptr;
@@ -2172,7 +2184,7 @@ GX2Texture *get_texture(u32 addr, u32 w, u32 h, u32 fmt, u32 levels, Surface **f
     tex_index[tkey] = p.get();
     textures.push_back(std::move(p));
     if (tex_memory > TEX_MEMORY_LIMIT) evict_textures();
-    return &textures.back()->t;
+    return shown_texture(*textures.back());
 }
 
 // samplers, by state
@@ -4191,6 +4203,7 @@ void present() {
     gt_flip(cur_color ? cur_color->addr : 0);
     dyn_res_update();
     vtx_cache_flip();
+    texpack::flip(st_flips, draw_done);
     if (kMeasure) {  // how long the last new picture stayed up: a steady game's are all alike (2 at thirty a second), 0 never reached the TV
         static u64 seen;
         static u32 since;
@@ -5536,6 +5549,7 @@ void gfx_thread_init() {
     load_shader_tables();
     OSReport("[3dii-u startup] shader tables loaded\n");
     load_pad_bezel();
+    texpack::init();
     shader_compile_init();  // what the set lacks, the console compiles as it goes
     vs_ubo_loc = vs_passthrough->uniformBlockCount ? vs_passthrough->uniformBlocks[0].offset : 0;
     ps_ubo_loc = ps_blit->uniformBlockCount ? ps_blit->uniformBlocks[0].offset : 0;
@@ -6878,11 +6892,21 @@ static int kb_press(int row, int col) {
     return 0;
 }
 
-bool keyboard_open() { return kb_active; }
+static std::atomic<bool> kb_native{false};
+
+bool keyboard_open() { return kb_active || kb_native; }
 
 void keyboard_input(u32 pressed, bool touch_began, u16 x, u16 y) {
     int choice = 0;
     std::string result;
+    if (kb_native) {  // Wii U system keyboard (or MOD overlay fallback in Cemu) has the game's text
+        bool ok = false;
+        if (network_keyboard::take(result, ok)) {
+            kb_native = false;
+            swkbd::finish(result, ok);
+            return;
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(kb_m);
         if (!kb_active) {
@@ -6900,15 +6924,12 @@ void keyboard_input(u32 pressed, bool touch_began, u16 x, u16 y) {
                 kb_row = kb_req.numpad ? 0 : 1;
                 kb_col = 0;
                 kb_page = 0;
-            } else if (swkbd::pending(&kb_req)) {
+            } else if (!kb_native && swkbd::pending(&kb_req)) {
                 kb_network = false;
-                size_t n = std::min<size_t>(kb_req.initial.size(), 63);
-                while (n && ((unsigned char)kb_req.initial[n] & 0xc0) == 0x80) --n;
-                kb_text.assign(kb_req.initial, 0, n);
-                kb_row = kb_req.numpad ? 0 : 1;
-                kb_col = 0;
-                kb_page = kb_req.numpad ? 0 : 1;
-                kb_active = true;
+                // Prefer native Wii U system keyboard by default (automatically falls back to MOD overlay in Cemu)
+                network_keyboard::request(kb_req.hint, kb_req.initial, kb_req.max_len > 0 ? kb_req.max_len : 63,
+                                          kb_req.password, kb_req.numpad, true);
+                kb_native = true;
             }
             return;
         }
@@ -6970,6 +6991,15 @@ void keyboard_input(u32 pressed, bool touch_began, u16 x, u16 y) {
         if (kb_network) { kb_network = false; network_keyboard::fallback_finish(result, choice > 0); }
         else swkbd::finish(result, choice > 0);
     }
+}
+
+static void native_keyboard_target(bool tv) {
+    GX2ColorBuffer *cb = tv ? tv_cb : drc_cb;
+    GX2ClearColor(cb, 0.11f, 0.17f, 0.35f, 1);
+    restore_context();
+    GX2SetColorBuffer(cb, GX2_RENDER_TARGET_0);
+    GX2SetViewport(0, 0, (float)cb->surface.width, (float)cb->surface.height, 0, 1);
+    GX2SetScissor(0, 0, cb->surface.width, cb->surface.height);
 }
 
 static bool draw_keyboard() {
@@ -7688,6 +7718,9 @@ void gfx_pump(bool quiet) {
         screen_fresh = true;
     } else if (ctrl_menu_is_open) {
         draw_ctrl_menu();
+        screen_fresh = true;
+    } else if (kb_native && network_keyboard::active() && network_keyboard::draw(native_keyboard_target)) {
+        restore_context();
         screen_fresh = true;
     } else if (draw_keyboard() || draw_mii_selector(mii_layout)) {
         screen_fresh = true;

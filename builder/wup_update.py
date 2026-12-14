@@ -19,6 +19,14 @@ APP_TYPE = '0800001B'
 
 
 
+def separate_id(title_id):
+    """the ID of a modded copy that's installed beside the game, with a save of its own: 1C for a 1D game, 1F for a 1E one (New 3DS only)"""
+    prefix = {0x1d: 0x1c, 0x1e: 0x1f}.get(title_id >> 24 & 0xff)
+    if prefix is None:
+        raise ValueError('Only a game with a native WUP ID can have a modded copy beside it')
+    return title_id & ~0xff000000 | prefix << 24
+
+
 def native_base_id(title_id, program_id=None):
     """Use a reserved 1D ID with a zero variation byte for native grouping.
 
@@ -150,11 +158,14 @@ def read_manifest(path, base_id):
         raise ValueError('Choose the matching .base.json saved beside a full WUP build made with this Builder. Older shader-size inventories cannot verify a base; rebuild the full base once.') from error
 
 
+GENERATED = ('course-music-ranges.txt', 'per-file-read-ahead')  # tools/mk7_romfs_hints.py HINT_FILES
+
+
 def verify_base(title, record, parts, *, inputs=None, contract=None):
     if inputs is not None and inputs != record['inputs']:
         raise ValueError('The game/update/DLC selection differs from the base build. Choose its matching inputs or make a new full WUP base.')
     current = _content(title)
-    assets = lambda files: {n:v for n,v in files.items() if n not in SHADER_FILES and not n.startswith('save_import/')}
+    assets = lambda files: {n:v for n,v in files.items() if n not in SHADER_FILES and n not in GENERATED and not n.startswith('save_import/')}
     expected, actual = assets(record['content']), assets(current)
     differences = sorted(n for n in expected.keys()|actual.keys() if expected.get(n)!=actual.get(n))
     if differences:

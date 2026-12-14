@@ -36,6 +36,7 @@ import credits  # noqa: E402
 import decrypt  # noqa: E402
 import dumps  # noqa: E402
 import mods  # noqa: E402
+import texpack  # noqa: E402
 import shaderlogs  # noqa: E402
 import homebrew  # noqa: E402
 import wup_update  # noqa: E402
@@ -188,6 +189,8 @@ def tool(name):
     return module
 
 
+MK7_TITLES = (0x0004000000030600, 0x0004000000030700, 0x0004000000030800)  # Mario Kart 7: Japan, Europe, America
+
 MENU_BUTTONS = ('L', 'R', 'ZL', 'ZR', 'L Stick', 'R Stick', 'A', 'B', 'X', 'Y', 'Plus', 'Minus',
                 'D-Pad Up', 'D-Pad Down', 'D-Pad Left', 'D-Pad Right')
 
@@ -306,7 +309,9 @@ def main():
     ap.add_argument('--dlc')
     ap.add_argument('--download-play-child', type=int, metavar='INDEX',
                     help='build the selected embedded child in the Builder work folder for Cemu (THREEDII_MEASURE=1)')
-    ap.add_argument('--mod', action='append', default=[], help="a mod in Luma's layout (luma/titles/<title id>/: romfs, code.ips/.bps/.bin); several go on in order")
+    ap.add_argument('--mod', action='append', default=[], help="a mod in Luma's layout (luma/titles/<title id>/: romfs, code.ips/.bps/.bin), .xdelta patch, or Citra/Azahar texture pack; several go on in order")
+    ap.add_argument('--separate-mod', action='store_true', help='with --mod: install the modded build beside the original game with its own title ID and save')
+    ap.add_argument('--vanilla-save', action='store_true', help='with --separate-mod: start the modded build with a copy of the original game save')
     ap.add_argument('--ctgp7', help='CTGP-7 offline installer (.zip, .3dsx, or extracted folder) to integrate into Mario Kart 7')
     ap.add_argument('--keys', help='boot9.bin from your own 3DS and seeddb.bin if the dump uses seed encryption (default ~/.3ds)')
     ap.add_argument('--emulator', help='a 3DS emulator\'s user folder (Azahar, Citra) or the 0004009b folder GodMode9 copies off your 3DS '
@@ -490,6 +495,21 @@ def build(a):
             info['folder'] += '_NativeWUP'
             print(f'Native WUP title ID: {original_id:016X} -> {native_id:016X}. Existing legacy installs remain separate.',flush=True)
 
+    vanilla = ''  # whose save the modded copy starts with (port/wiiu/quota_growth.cpp)
+    if a.separate_mod and mod_list:
+        if a.vanilla_save and not a.save:
+            original = (known or derived(game))['title_id'].upper()
+            try:
+                ids = dict.fromkeys((f'{wup_update.native_base_id(int(original, 16), game.title_id):016X}', original))
+            except ValueError:
+                ids = ()
+            vanilla = '\n'.join([*ids, 'name=' + info['name']])
+        if a.output_format in ('wup', 'wup-update'):
+            info['title_id'] = f'{wup_update.separate_id(int(info["title_id"], 16)):016X}'
+        info['name'] += ' (Modded)'
+        info['folder'] += '_Modded'
+        print(f'Installed beside the normal game, with a save of its own: {info["name"]}' + (f', {info["title_id"]}' if a.output_format != 'homebrew' else ''), flush=True)
+
     ctgp7_src = getattr(a, 'ctgp7', None)
     if ctgp7_src:
         if game.title_id not in MK7_TITLE_IDS:
@@ -576,6 +596,7 @@ def build(a):
             print(f'system archives from your emulator\'s files: {len(got)}', flush=True)
         # mods go on before anything's recompiled, so their code is recompiled with the game's
         mods.apply(mod_list, game_dir, lambda s: print(s, flush=True))
+        textures = os.path.join(game_dir, 'tex_pack.bin') if texpack.write(mod_list, os.path.join(game_dir, 'tex_pack.bin'), lambda s: print(s, flush=True)) else None
         for m in mod_list:
             m.close()
         if not code_mods:
@@ -775,6 +796,16 @@ def build(a):
 
     make_title(game_dir, out, info, a.art, a.icon_art, a.art_style, released, case_scan, a.pad_bezel, a.pad_art, resolved_sound, title_shot,
                language=a.language, include_shaders=need_shaders, ui_lang=getattr(a, 'ui_lang', 'es'))
+    if game.title_id in MK7_TITLES:  # the runtime reads the next course's music ahead with these (services/fs.cpp)
+        mk7 = tool('mk7_romfs_hints')
+        content = os.path.join(out, 'title', 'content')
+        try:
+            print(f'Indexed {mk7.write_hints(content, read_ahead=True)} Mario Kart 7 courses for reading their music ahead', flush=True)
+        except (OSError, ValueError) as error:
+            for name in mk7.HINT_FILES:
+                if os.path.exists(os.path.join(content, name)):
+                    os.remove(os.path.join(content, name))
+            print(f'Mario Kart 7 streaming hints left out: {error}', flush=True)
     if ctgp7_src:
         content_dir = os.path.join(out, 'title', 'content')
         romfs_path = os.path.join(content_dir, 'romfs.bin')
@@ -794,6 +825,12 @@ def build(a):
             )
         except Exception as e:
             fail(f'No se pudo integrar CTGP-7: {e}')
+    if textures:
+        os.replace(textures, os.path.join(out, 'title', 'content', 'tex_pack.bin'))
+    if vanilla:
+        os.makedirs(os.path.join(out, 'title', 'content'), exist_ok=True)
+        with open(os.path.join(out, 'title', 'content', 'vanilla_save.txt'), 'w', encoding='utf-8', newline='\n') as f:
+            f.write(vanilla + '\n')
     if a.save:
         import saves
         try:

@@ -37,6 +37,46 @@ def find_root():
     return ''
 
 
+def plain_path(path):
+    """devkitPPC's gcc and assembler open files through Windows' ANSI functions: map non-ASCII path components to 8.3 short names."""
+    if os.name != 'nt' or path.isascii():
+        return path
+    try:
+        import ctypes
+        from ctypes import wintypes
+        os.makedirs(path, exist_ok=True)
+
+        class Found(ctypes.Structure):
+            _fields_ = [('attributes', wintypes.DWORD), ('times', wintypes.FILETIME * 3), ('size', wintypes.DWORD * 2),
+                        ('reserved', wintypes.DWORD * 2), ('name', ctypes.c_wchar * 260), ('short', ctypes.c_wchar * 14)]
+        kernel = ctypes.windll.kernel32
+        kernel.FindFirstFileW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(Found)]
+        kernel.FindFirstFileW.restype = wintypes.HANDLE
+        kernel.FindClose.argtypes = [wintypes.HANDLE]
+        full = os.path.abspath(path)
+        drive, rest = os.path.splitdrive(full)
+        plain = drive + os.sep
+        for name in [n for n in rest.split(os.sep) if n]:
+            if not name.isascii():
+                found = Found()
+                handle = kernel.FindFirstFileW(os.path.join(plain, name), ctypes.byref(found))
+                if handle in (None, wintypes.HANDLE(-1).value):
+                    break
+                kernel.FindClose(handle)
+                name = found.short
+                if not name:
+                    break
+            plain = os.path.join(plain, name)
+        else:
+            if plain.isascii() and os.path.samefile(full, plain):
+                return plain
+    except (AttributeError, OSError, ValueError):
+        pass
+    if path.encode('mbcs', errors='replace').decode('mbcs') == path:
+        return path
+    return ''
+
+
 def short_path(engine, work):
     """devkitPPC's gcc can't open a header whose path passes 260 characters, and it reaches its C++ headers through bin/../lib/gcc/...
     ../../../../, some 140 characters past the app's folder: an app kept in a deep folder couldn't compile. So the build goes through a
@@ -100,6 +140,7 @@ def use_engine(root):
             default_work = local_datos if os.path.isdir(local_datos) else os.path.realpath(os.path.join(base, '3Dii-U Builder MOD'))
             legacy_work = os.path.join(base, '3Dii U Builder')
         work = os.path.realpath(os.environ.get('THREEDII_WORK') or default_work)
+        work = plain_path(work) or work
         # One-time migration of 3DS system_archives from legacy shared folder so MOD stays isolated from official 3Dii U Builder
         try:
             new_sa = os.path.join(work, 'system_archives')

@@ -37,6 +37,7 @@ import decrypt
 import dumps
 import i18n
 import mods
+import modsite
 import pipeline
 import reports
 import saves
@@ -44,7 +45,7 @@ import transfer_tools
 import updater
 import user_files
 
-APP, VERSION = '3Dii-U Builder MOD', '2.2.2 MOD'
+APP, VERSION = '3Dii-U Builder MOD', '2.3.0 MOD'
 SETTINGS_DIR = '3Dii-U Builder MOD'
 LEGACY_SETTINGS_DIR = '3Dii U Builder'
 _HERE_RAW = os.path.dirname(os.path.abspath(__file__))
@@ -510,6 +511,9 @@ class App(QObject):
     queueCoverReady = Signal(str, str, str)  # tid_hex, cover_path, release_text for queued games
     gamesDirCoverReady = Signal(str, str)  # path, cover_url for Games Directory items
     reportDone = Signal(bool, str)  # Google Sheets report submission callback
+    gbResults = Signal(list, bool, str, bool)  # items, has_more, status, append
+    gbDownloadDone = Signal(bool, str)
+    gbProgress = Signal(str)
 
     def _p(kind, name, notify=changed):
         return Property(kind, lambda self: self._s[name], notify=notify)
@@ -519,6 +523,9 @@ class App(QObject):
     releaseText = _p(str, 'releaseText')
     updateText, hasUpdate, dlcText, hasDlc = _p(str, 'updateText'), _p(bool, 'hasUpdate'), _p(str, 'dlcText'), _p(bool, 'hasDlc')
     modText, hasMod = _p(str, 'modText'), _p(bool, 'hasMod')
+    separateMod, vanillaSave = _p(bool, 'separateMod'), _p(bool, 'vanillaSave')
+    gbOpen, gbBusy, gbStatus, gbMore = _p(bool, 'gbOpen'), _p(bool, 'gbBusy'), _p(str, 'gbStatus'), _p(bool, 'gbMore')
+    gbItems = _p('QVariantList', 'gbItems')
     reportOpen, reportBusy, reportStatus, reportOk = _p(bool, 'reportOpen'), _p(bool, 'reportBusy'), _p(str, 'reportStatus'), _p(bool, 'reportOk')
     artText, hasArt, artUrl = _p(str, 'artText'), _p(bool, 'hasArt'), _p(str, 'artUrl')
     iconText, hasIconArt, iconArtUrl, tileUrl = _p(str, 'iconText'), _p(bool, 'hasIconArt'), _p(str, 'iconArtUrl'), _p(str, 'tileUrl')
@@ -660,7 +667,9 @@ class App(QObject):
                        newLogoUrl=QUrl.fromLocalFile(os.path.join(HERE, 'logo_emblem.png')).toString(),
                        sourceUrl=credits.SOURCE, originalUrl=credits.ORIGINAL,
                        boot9Ok=False, seeddbOk=False, gameTitleId='', gameRegion='',
-                       reportOpen=False, reportBusy=False, reportStatus='', reportOk=False)
+                       reportOpen=False, reportBusy=False, reportStatus='', reportOk=False,
+                       separateMod=False, vanillaSave=False,
+                       gbOpen=False, gbBusy=False, gbStatus='', gbMore=False, gbItems=[])
         self._s['templateUrl'] = QUrl.fromLocalFile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'nintendo_3ds_template_clean.png')).toString()
         self._s['logoUrl'] = QUrl.fromLocalFile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'nintendo_3ds_logo.png')).toString()
         self._s['perfJobs'] = self._perf_jobs()
@@ -682,6 +691,12 @@ class App(QObject):
         self.queueCoverReady.connect(self._on_queue_cover_ready)
         self.gamesDirCoverReady.connect(self._on_games_dir_cover_ready)
         self.reportDone.connect(self._on_report_done)
+        self.gbResults.connect(self._on_gb_results)
+        self.gbDownloadDone.connect(self._on_gb_download_done)
+        self.gbProgress.connect(self._on_gb_progress)
+        self._gb_game_id = None
+        self._gb_page = 1
+        self._gb_query = ''
         self._tt_server = None
         self._tt_android_http = None
         self._tt_temp_dir = ''
@@ -1344,6 +1359,8 @@ class App(QObject):
             dlc_path=self.dlc.path if self.dlc else None,
             mod=self.mod,
             mod_text=self._s['modText'],
+            separate_mod=bool(self._s.get('separateMod')),
+            vanilla_save=bool(self._s.get('vanillaSave')),
             art=self.art,
             icon_art=eff_icon_art,
             raw_icon_art=self.icon_art,
@@ -1535,6 +1552,10 @@ class App(QObject):
             argv += ['--dlc', job['dlc_path']]
         if job['mod']:
             argv += ['--mod', job['mod']]
+            if job.get('separate_mod'):
+                argv += ['--separate-mod']
+                if job.get('vanilla_save'):
+                    argv += ['--vanilla-save']
         if job.get('ctgp7_path'):
             argv += ['--ctgp7', job['ctgp7_path']]
         argv += ['--art-style', job['art_style'], '--ui-lang', self._s['uiLang']]
@@ -1893,20 +1914,54 @@ class App(QObject):
     @Slot(str)
     def chooseMod(self, how):
         start = os.path.dirname(self.game.path)
-        if how == 'zip':
-            path = QFileDialog.getOpenFileName(None, f'Selecciona el mod para {self._s["gameName"]}', start, 'Mods (*.zip);;Todos los archivos (*.*)')[0]
+        if how in ('zip', 'file'):
+            path = QFileDialog.getOpenFileName(
+                None, f'Selecciona el mod o texture pack para {self._s["gameName"]}', start,
+                'Mods & Texture Packs (*.zip *.7z *.rar *.xdelta *.xdelta3 *.vcdiff);;Todos los archivos (*.*)'
+            )[0]
         else:
-            path = QFileDialog.getExistingDirectory(None, f'Carpeta del mod para {self._s["gameName"]}', start)
+            path = QFileDialog.getExistingDirectory(None, f'Carpeta del mod o texture pack para {self._s["gameName"]}', start)
         if not path:
             return
+        self._apply_mod_path(path)
+
+    def _apply_mod_path(self, path):
+        if not self.game:
+            return
+        low = path.lower()
+        if os.path.isfile(path) and low.endswith(('.7z', '.rar')):
+            import hashlib
+            h = hashlib.sha1(f'{os.path.abspath(path)}:{os.path.getsize(path)}'.encode('utf-8', 'replace')).hexdigest()[:12]
+            dest = os.path.join(covers_folder(), 'unpacked_mods', f'{os.path.splitext(os.path.basename(path))[0]}_{h}')
+            if not os.path.isdir(dest):
+                try:
+                    modsite.unpack(path, dest)
+                except Exception as e:
+                    self.tell('No se puede descomprimir ese mod', str(e), 'error')
+                    return
+            path = dest
         try:
             m = mods.Mod(path, self.game.title_id)
         except (mods.ModError, OSError) as e:
             self.tell('No se puede utilizar ese mod', str(e), 'error')
             return
-        parts = ([f'{len(m.romfs)} archivos'] if m.romfs else []) + ([m.code.rsplit('/', 1)[-1]] if m.code else []) + (['exheader'] if m.exheader else [])
+        parts = (
+            ([f'{len(m.romfs)} archivos'] if m.romfs else [])
+            + ([f'{m.pictures} texturas'] if getattr(m, 'pictures', 0) else [])
+            + ([m.code.rsplit('/', 1)[-1]] if m.code else [])
+            + (['exheader'] if m.exheader else [])
+            + (['xdelta'] if getattr(m, 'patch', None) else [])
+        )
         m.close()
         self.set_extra('mod', path, ', '.join(parts))
+
+    @Slot(bool)
+    def setSeparateMod(self, on):
+        self.set(separateMod=bool(on), vanillaSave=bool(self._s.get('vanillaSave')) if on else False)
+
+    @Slot(bool)
+    def setVanillaSave(self, on):
+        self.set(vanillaSave=bool(on) if self._s.get('separateMod') else False)
 
     def ask_picture(self, title):
         """a picture the player picks, or None"""
@@ -2526,6 +2581,10 @@ class App(QObject):
                 argv += [f'--{kind}', getattr(self, kind).path]
         if self.mod:
             argv += ['--mod', self.mod]
+            if self._s.get('separateMod'):
+                argv += ['--separate-mod']
+                if self._s.get('vanillaSave'):
+                    argv += ['--vanilla-save']
         if self._s.get('isMarioKart7') and self._s.get('ctgp7Enabled'):
             if not (self._s.get('ctgp7Valid') and self._s.get('ctgp7Path') and os.path.exists(self._s['ctgp7Path'])):
                 self.tell('Falta el archivo de CTGP-7', 'Selecciona ctgp-7_cia_offline_installer.zip, CTGP-7_Downloader.3dsx o la carpeta de CTGP-7 antes de compilar.', 'warn')
@@ -3151,6 +3210,115 @@ class App(QObject):
         else:
             self.set(reportBusy=False, reportOk=False,
                      reportStatus=tr.get('rep_err_send', 'Could not send: ') + str(msg))
+
+    @Slot()
+    def openGameBanana(self):
+        if not self.game:
+            return
+        tr = i18n.STRINGS.get(self._s.get('uiLang', 'es'), i18n.STRINGS['en'])
+        self._gb_game_id = None
+        self._gb_page = 1
+        self._gb_query = ''
+        self.set(gbOpen=True, gbBusy=True, gbMore=False, gbItems=[], gbStatus=tr.get('gb_loading', 'Searching GameBanana...'))
+        names = [self._s.get('gameName', ''), getattr(self.game, 'name', '')]
+        names = [n for n in dict.fromkeys(names) if n]
+        cache_dir = covers_folder()
+
+        def worker():
+            try:
+                found, best = modsite.games(names)
+                gid = best or (found[0]['id'] if found else None)
+                if not gid:
+                    self.gbResults.emit([], False, tr.get('gb_empty', 'No mods found on GameBanana for this game.'), False)
+                    return
+                self._gb_game_id = gid
+                items, more = modsite.page(gid, 1, '', cache_dir)
+                for it in items:
+                    if it.get('picture') and os.path.isfile(it['picture']):
+                        it['pictureUrl'] = QUrl.fromLocalFile(it['picture']).toString()
+                    else:
+                        it['pictureUrl'] = ''
+                status = '' if items else tr.get('gb_empty', 'No mods found on GameBanana for this game.')
+                self.gbResults.emit(items, bool(more), status, False)
+            except Exception as e:
+                self.gbResults.emit([], False, str(e), False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot()
+    def closeGameBanana(self):
+        if not self._s.get('gbBusy'):
+            self.set(gbOpen=False, gbStatus='')
+
+    @Slot(str, bool)
+    def searchGameBanana(self, query, load_more):
+        if not self._gb_game_id or self._s.get('gbBusy'):
+            return
+        tr = i18n.STRINGS.get(self._s.get('uiLang', 'es'), i18n.STRINGS['en'])
+        q = (query or '').strip()
+        page_num = (self._gb_page + 1) if load_more else 1
+        self._gb_page = page_num
+        self._gb_query = q
+        self.set(gbBusy=True, gbStatus=tr.get('gb_loading', 'Searching GameBanana...'))
+        gid = self._gb_game_id
+        cache_dir = covers_folder()
+
+        def worker():
+            try:
+                items, more = modsite.page(gid, page_num, q, cache_dir)
+                for it in items:
+                    if it.get('picture') and os.path.isfile(it['picture']):
+                        it['pictureUrl'] = QUrl.fromLocalFile(it['picture']).toString()
+                    else:
+                        it['pictureUrl'] = ''
+                status = '' if items else tr.get('gb_empty', 'No mods found.')
+                self.gbResults.emit(items, bool(more), status, bool(load_more))
+            except Exception as e:
+                self.gbResults.emit([], False, str(e), bool(load_more))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(int)
+    def downloadGameBananaMod(self, mod_id):
+        if self._s.get('gbBusy'):
+            return
+        tr = i18n.STRINGS.get(self._s.get('uiLang', 'es'), i18n.STRINGS['en'])
+        self.set(gbBusy=True, gbStatus=tr.get('gb_downloading', 'Downloading mod...'))
+        dest_root = os.path.join(covers_folder(), 'gb_mods')
+
+        def worker():
+            try:
+                flist = modsite.files(mod_id)
+                if not flist:
+                    self.gbDownloadDone.emit(False, tr.get('gb_no_files', 'No compatible clean files (.zip/.7z/.rar) found for this mod.'))
+                    return
+                chosen = flist[0]
+                def on_prog(pct):
+                    self.gbProgress.emit(f"{tr.get('gb_downloading', 'Downloading mod...')} ({pct}%)")
+                local_path = modsite.download(chosen, dest_root, progress=on_prog)
+                self.gbDownloadDone.emit(True, local_path)
+            except Exception as e:
+                self.gbDownloadDone.emit(False, str(e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(list, bool, str, bool)
+    def _on_gb_results(self, items, more, status, append):
+        cur = list(self._s.get('gbItems') or []) if append else []
+        self.set(gbBusy=False, gbItems=cur + list(items), gbMore=more, gbStatus=status)
+
+    @Slot(str)
+    def _on_gb_progress(self, status):
+        self.set(gbStatus=status)
+
+    @Slot(bool, str)
+    def _on_gb_download_done(self, ok, payload):
+        self.set(gbBusy=False)
+        if not ok:
+            self.set(gbStatus=payload)
+            return
+        self.set(gbOpen=False, gbStatus='')
+        self._apply_mod_path(payload)
 
 
 def window_qml(layout):

@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v2.2.2-00BCEB?style=for-the-badge" alt="Release v2.2.2" />
+    <img src="https://img.shields.io/badge/Release-v2.3.0-00BCEB?style=for-the-badge" alt="Release v2.3.0" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-EUPL--1.2-10B981?style=for-the-badge" alt="License EUPL-1.2" />
@@ -29,11 +29,11 @@
 
 | Platform | Version | Architecture | Installer | Portable / Auto-Updater |
 |---|---|---|---|---|
-| **Windows 10 / 11** | **`v2.2.2`** | `x86_64` | [Setup.exe](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.2/3Dii-U.Builder.MOD.2.2.2.Setup.exe) *(219 MB)* | [Windows .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.2/3Dii-U.Builder.MOD.2.2.2.zip) *(260 MB)* |
+| **Windows 10 / 11** | **`v2.3.0`** | `x86_64` | [Setup.exe](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.3.0/3Dii-U.Builder.MOD.2.3.0.Setup.exe) *(225 MB)* | [Windows .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.3.0/3Dii-U.Builder.MOD.2.3.0.zip) *(266 MB)* |
 | **macOS 14 Sonoma+** | **`v2.2.1`** | **Intel (`x86_64`) & Apple Silicon** *(via Rosetta 2)* | [macOS .dmg](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U.Builder.MOD.2.2.1.macOS.dmg) *(217 MB)* | [macOS .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-macOS.zip) *(222 MB)* |
 | **Linux** *(Ubuntu / Zorin / Debian & derivatives)* | **`v2.2.1`** | `x86_64` (`amd64`) | [Linux .deb](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-amd64.deb) *(272 MB)* | [Linux .zip](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/download/v2.2.1/3Dii-U-Builder-MOD-2.2.1-Linux.zip) *(531 MB)* |
 
-> **All-in-One Standalone Packages:** Every installer bundles `devkitPPC`, `wut`, `CafeGLSL` (`v0.2.0` + `v1.0.0-rc1`), `makerom`, and `shadergen` out of the box—no external SDK or Python setup required. See the full changelog in [Release v2.2.2](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/tag/v2.2.2) (Windows auto-updater hotfix) and [Release v2.2.1](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/tag/v2.2.1).
+> **All-in-One Standalone Packages:** Every installer bundles `devkitPPC`, `wut`, `CafeGLSL` (`v0.2.0` + `v1.0.0-rc1`), `makerom`, and `shadergen` out of the box—no external SDK or Python setup required. See the full changelog in [Release v2.3.0](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/tag/v2.3.0) (Windows) and [Release v2.2.1](https://github.com/supermafari007/3Dii-U-Builder-MOD/releases/tag/v2.2.1) (macOS & Linux).
 
 ---
 
@@ -64,8 +64,9 @@
 
 ## Key Features of 3Dii-U Builder MOD
 
-Building on top of the upstream **3Dii U Builder (`v2.1.0`)** foundation, this edition (`supermafari007`) adds full cross-platform support, compiler optimizations, real-hardware enhancements, and integrated transfer & reporting tools:
+Building on top of the upstream **3Dii U Builder (`v2.2.0`)** foundation, this edition (`supermafari007`) adds full cross-platform support, compiler optimizations, real-hardware enhancements, and integrated transfer & reporting tools:
 
+- **Next-Gen Mods, GameBanana Browser & Citra/Azahar Texture Packs (`v2.3.0`):** Supports `.zip`, `.7z`, `.rar`, `.xdelta` patches, and `tex1_*` PNG/DDS Texture Packs (on-demand Wii U GPU loading with automatic memory eviction), **Separate WUP** installation beside the original game (with optional vanilla save copy), and an integrated dark-mode **GameBanana** browser in all 8 languages.
 - **Native Wii U GamePad NFC / Amiibo Support (`nfc:u` & `nfc:m`):** Bridges the 3DS NFC services directly to the Wii U GamePad reader via `nn_nfp.rpl` (`OSDynLoad_Acquire`), supporting tag detection events, `Mount`/`MountRom`, tag info, register info (with Wii U → 3DS Mii conversion), and AppData read/write/flush.
 - **Native Right-Stick Free Camera for *The Legend of Zelda: Ocarina of Time 3D*:** Built-in native C++ port of *Roberto-Nessy/OoT3D_Standalone_Free_Cam* (USA, EUR, JP, TW) with full camera collision checks (`Camera_BGCheckInfo`), water/heat distortion, quake offsets, automatic disable during cutscenes/Z-Target/first-person/shops/Epona, and live sensitivity/axis controls (`L + R + D-Pad`), paired with New 3DS `ir:rst` C-Stick service support.
 - **True Cross-Platform Native Suite:** Native builds for **Windows** (`.exe`/`.zip`), **macOS** (Intel & Apple Silicon with a Retina drag-to-Applications `.dmg`), and **Linux (`x86_64`)** (`.deb`/`.zip`) with zero Wine/Proton overhead. Automatic OS language detection across 8 languages (with manual override), maximized startup, and cross-platform auto-updater.
@@ -119,6 +120,7 @@ Full credit goes to the original **[3Dii U Builder](https://github.com/J-Glitch2
 - **[Qt / PySide6](https://www.qt.io/)** (LGPL-3.0), **[Python](https://www.python.org/)**, **[PyCryptodome](https://www.pycryptodome.org/)**, **[cryptography](https://cryptography.io/)**, and **[PyInstaller](https://pyinstaller.org/)**.
 - **[woomïnstaller](https://github.com/shinyquagsire23/woominstaller)** (shinyquagsire23, LGPL-2.1): boot sequence reference.
 - **[OoT3D_Standalone_Free_Cam](https://github.com/Roberto-Nessy/OoT3D_Standalone_Free_Cam)** (Roberto-Nessy): camera logic reference for the native *Ocarina of Time 3D* Free Camera port.
+- **[3Dii U FE Edition](https://github.com/Coolguy5001/3dii-u_rpg_focus)** (Coolguy5001, EUPL-1.2): verified real-hardware shader observations for *Fire Emblem Awakening* & *Fire Emblem Fates* and LZ13 shader discovery.
 
 Reference documentation: [3dbrew](https://www.3dbrew.org/), [WiiUBrew](https://wiiubrew.org/), and WUP format study based on [NUSPacker](https://github.com/Maschell/NUSPacker) (no code reused).
 

@@ -2,12 +2,12 @@
 licence texts are THIRD_PARTY_LICENSES.md, which the app ships beside itself (make_app.py) and the repository keeps at
 its root; keep the two lists in step."""
 
-APP, VERSION = '3Dii-U Builder MOD', '2.2.0 MOD'
+APP, VERSION = '3Dii-U Builder MOD', '2.3.0 MOD'
 LICENCE = 'EUPL-1.2'
 SOURCE = 'https://github.com/supermafari007/3Dii-U-Builder-MOD'
 ORIGINAL = 'https://github.com/J-Glitch2502/3dii-u'
 DESIGN = 'syntcity'  # the Builder's UI and art design
-CONTRIBUTORS = 'sennecaelen and Clone-34242342'  # code from their pull requests
+CONTRIBUTORS = 'creeper88-boy, Coolguy5001, Mertoxx07, Clone-34242342, sennecaelen, CGdiego and Roberto-Nessy'  # upstream & community code contributions
 FORK_NOTICE = f'Fork modificado de 3Dii U Builder, proyecto original: {ORIGINAL}.'
 
 # (what, by whom, licence, where): the projects whose code is in the app or in the games it makes
@@ -28,6 +28,9 @@ UPSTREAM = [
     ('Bootloader de PyInstaller', 'PyInstaller Development Team', 'GPL-2.0-or-later with its bootloader exception',
      'https://pyinstaller.org'),
     ('Vídeo de arranque de woomïnstaller', 'shinyquagsire23', 'LGPL-2.1', 'https://github.com/shinyquagsire23/woominstaller'),
+    ('3Dii U Builder v2.2.0 (Texture Packs, GameBanana, Mods, Runtime)', 'J-Glitch2502 y colaboradores', 'EUPL-1.2', 'https://github.com/J-Glitch2502/3dii-u'),
+    ('3Dii U FE Edition (shader logs de Fire Emblem y LZ13)', 'Coolguy5001', 'EUPL-1.2', 'https://github.com/Coolguy5001/3dii-u_rpg_focus'),
+    ('OoT3D_Standalone_Free_Cam (referencia cámara libre OoT3D)', 'Roberto-Nessy', 'MIT / Open Source', 'https://github.com/Roberto-Nessy/OoT3D_Standalone_Free_Cam'),
 ]
 
 NOT_AFFILIATED = ('3Dii U no está afiliado, respaldado ni patrocinado por Nintendo. Está diseñado para juegos y archivos del sistema '

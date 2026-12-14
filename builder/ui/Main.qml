@@ -1152,10 +1152,53 @@ ApplicationWindow {
                                         }
                                         ActionPill {
                                             implicitHeight: 30
+                                            visible: !app.hasMod
+                                            label: "+ " + (app.tr.btn_mod_file || "Mod .zip/.7z/.xdelta")
+                                            onClicked: app.chooseMod("file")
+                                        }
+                                        ActionPill {
+                                            implicitHeight: 30
+                                            label: app.tr.btn_gamebanana || "GameBanana"
+                                            onClicked: app.openGameBanana()
+                                        }
+                                        ActionPill {
+                                            implicitHeight: 30
                                             label: "+ " + app.tr.btn_save + (app.hasSave ? " ✓" : "")
                                             active: app.hasSave
                                             onClicked: app.hasSave ? app.removeSave() : app.bringSave()
                                         }
+                                    }
+                                    // Separate WUP / Copy Vanilla Save options when a Mod / Texture Pack is loaded
+                                    RowLayout {
+                                        visible: app.hasGame && app.hasMod
+                                        Layout.fillWidth: true
+                                        spacing: 14
+                                        RowLayout {
+                                            spacing: 6
+                                            RedSwitch {
+                                                checked: app.separateMod
+                                                onToggled: app.setSeparateMod(checked)
+                                            }
+                                            Text {
+                                                text: app.tr.mod_separate_wup || "Instalar aparte (WUP separado)"
+                                                color: win.textPrimary
+                                                font.family: win.fontBody; font.pixelSize: 12
+                                            }
+                                        }
+                                        RowLayout {
+                                            visible: app.separateMod && !app.hasSave
+                                            spacing: 6
+                                            RedSwitch {
+                                                checked: app.vanillaSave
+                                                onToggled: app.setVanillaSave(checked)
+                                            }
+                                            Text {
+                                                text: app.tr.mod_copy_vanilla_save || "Copiar partida del juego original"
+                                                color: win.textMuted
+                                                font.family: win.fontBody; font.pixelSize: 12
+                                            }
+                                        }
+                                        Item { Layout.fillWidth: true }
                                     }
                                 }
                             }
@@ -4546,6 +4589,99 @@ ApplicationWindow {
                             onClicked: app.submitReport(repGameField.text, repRegionField.text, reportModal.catList[reportModal.selectedCatIdx] || "", repDescField.text, repContactField.text, reportModal.includeLog)
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // ==================== GAMEBANANA MOD BROWSER MODAL ====================
+    Rectangle {
+        id: gbModal
+        visible: app.gbOpen
+        anchors.fill: parent; color: Qt.rgba(0, 0, 0, 0.72); z: 97
+        MouseArea { anchors.fill: parent; onClicked: app.closeGameBanana() }
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(win.width - 60, 680)
+            height: Math.min(win.height - 60, 560)
+            radius: 16; color: win.cardColor; border.width: 1.5; border.color: win.cyan
+            MouseArea { anchors.fill: parent }
+            ColumnLayout {
+                anchors.fill: parent; anchors.margins: 18; spacing: 12
+                RowLayout {
+                    Layout.fillWidth: true
+                    Text {
+                        text: (app.tr.gb_title || "GameBanana Mods") + (app.gameName ? "  ·  " + app.gameName : "")
+                        color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 17; font.weight: Font.Bold
+                        elide: Text.ElideRight; Layout.fillWidth: true
+                    }
+                    SoftButton { label: app.tr.btn_close || "Cerrar"; implicitHeight: 30; enabledBtn: !app.gbBusy; onClicked: app.closeGameBanana() }
+                }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 8
+                    TextField {
+                        id: gbSearchField
+                        Layout.fillWidth: true; implicitHeight: 36
+                        placeholderText: app.tr.gb_search_ph || "Buscar mods o texture packs..."
+                        color: win.textPrimary; placeholderTextColor: win.textMuted
+                        font.family: win.fontBody; font.pixelSize: 13
+                        background: Rectangle { radius: 8; color: win.inputBg; border.width: 1; border.color: win.borderLight }
+                        onAccepted: app.searchGameBanana(gbSearchField.text, false)
+                    }
+                    ActionPill {
+                        implicitHeight: 36; primary: true
+                        label: app.tr.gb_search_btn || "Buscar"
+                        onClicked: app.searchGameBanana(gbSearchField.text, false)
+                    }
+                }
+                Text {
+                    visible: app.gbStatus !== ""
+                    text: app.gbStatus
+                    color: app.gbBusy ? win.cyanBright : win.textMuted
+                    font.family: win.fontBody; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                }
+                ListView {
+                    Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 8
+                    model: app.gbItems
+                    delegate: Rectangle {
+                        width: ListView.view.width; height: 74; radius: 10
+                        color: win.inputBg; border.width: 1; border.color: win.borderLight
+                        RowLayout {
+                            anchors.fill: parent; anchors.margins: 8; spacing: 10
+                            Rectangle {
+                                width: 84; height: 56; radius: 6; color: win.cardColor; clip: true
+                                Image {
+                                    anchors.fill: parent; fillMode: Image.PreserveAspectCrop; asynchronous: true
+                                    source: modelData.pictureUrl || ""
+                                }
+                            }
+                            ColumnLayout {
+                                Layout.fillWidth: true; spacing: 2
+                                Text {
+                                    text: modelData.name || ""
+                                    color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 13; font.weight: Font.Bold
+                                    elide: Text.ElideRight; Layout.fillWidth: true
+                                }
+                                Text {
+                                    text: (modelData.by ? modelData.by : "") + (modelData.kind ? "  ·  " + modelData.kind : "")
+                                    color: win.textMuted; font.family: win.fontBody; font.pixelSize: 11
+                                    elide: Text.ElideRight; Layout.fillWidth: true
+                                }
+                            }
+                            ActionPill {
+                                implicitHeight: 32; primary: true
+                                label: app.tr.gb_download || "Descargar"
+                                onClicked: app.downloadGameBananaMod(modelData.id)
+                            }
+                        }
+                    }
+                }
+                RowLayout {
+                    visible: app.gbMore && !app.gbBusy
+                    Layout.fillWidth: true
+                    Item { Layout.fillWidth: true }
+                    SoftButton { label: app.tr.gb_load_more || "Cargar más"; implicitHeight: 32; onClicked: app.searchGameBanana(gbSearchField.text, true) }
+                    Item { Layout.fillWidth: true }
                 }
             }
         }

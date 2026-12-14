@@ -1271,29 +1271,23 @@ static bool read_mii_maker(FILE *f) {
 }
 
 static void read_console_mii_maker() {
-    // Resolve the shared path as FFL does. save_mount() has already initialized nn_save.
+    // Resolve the shared path via the nn_save reference save_mount() keeps (releasing nn_save unmounts /vol/save in Cemu).
     const u64 maker = _SYSGetSystemApplicationTitleId(SYSTEM_APP_ID_MII_MAKER);
-    OSDynLoad_Module save;
-    if (!maker || OSDynLoad_Acquire("nn_save.rpl", &save) != OS_DYNLOAD_OK) return;
-    decltype(&SAVEGetSharedSaveDataPath) shared_path = nullptr;
-    OSDynLoad_FindExport(save, OS_DYNLOAD_EXPORT_FUNC, "SAVEGetSharedSaveDataPath", (void **)&shared_path);
-    if (shared_path) {
-        for (const char *name : {"db/FFL_ODB.dat", "db/FFL_ODB_OLD.dat"}) {
-            char path[256] = "fs:";
-            if (shared_path(maker, name, path + 3, sizeof path - 3) != SAVE_STATUS_OK || path[3] != '/') continue;
-            if (FILE *f = fopen(path, "rb")) {
-                const size_t before = kernel::g_host_miis.size();
-                const bool valid = read_mii_maker(f);
-                fclose(f);
-                if (valid) {
-                    LOG("[wiiu] %s: %zu Mii(s) read\n", name, kernel::g_host_miis.size() - before);
-                    break;
-                }
-                LOG("[wiiu] %s: invalid Mii database\n", name);
+    if (!maker) return;
+    for (const char *name : {"db/FFL_ODB.dat", "db/FFL_ODB_OLD.dat"}) {
+        char path[256] = "fs:";
+        if (!wiiu::shared_save_path(maker, name, path + 3, sizeof path - 3) || path[3] != '/') continue;
+        if (FILE *f = fopen(path, "rb")) {
+            const size_t before = kernel::g_host_miis.size();
+            const bool valid = read_mii_maker(f);
+            fclose(f);
+            if (valid) {
+                LOG("[wiiu] %s: %zu Mii(s) read\n", name, kernel::g_host_miis.size() - before);
+                break;
             }
+            LOG("[wiiu] %s: invalid Mii database\n", name);
         }
     }
-    OSDynLoad_Release(save);
 }
 
 void frontend_run() {
@@ -1536,8 +1530,10 @@ int main(int argc, char **argv) {
         }
         if (restored == wiiu::save_backup::Restore::Unsafe) report_stuck(message.c_str());
         // A pending explicit restore keeps the current save. A successful one marks save_imported.
-        if (restored == wiiu::save_backup::Restore::None)
+        if (restored == wiiu::save_backup::Restore::None) {
+            wiiu::save_from_vanilla(std::string(CONTENT_DIR) + "/vanilla_save.txt", kernel::save_root());
             wiiu::save_from_content(std::string(CONTENT_DIR) + "/save_import", kernel::save_root() + "/savedata", kernel::save_root() + "/save_imported");
+        }
     }
     struct stat no_menu;
     if (!wiiu::wup_update::menu_enabled(CONTENT_DIR, stat((std::string(CONTENT_DIR) + "/no_menu").c_str(), &no_menu) != 0)) wiiu::menu_disable();

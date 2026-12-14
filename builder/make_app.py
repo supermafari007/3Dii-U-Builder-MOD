@@ -44,7 +44,7 @@ SCRIPT_MODULES = ('urllib.request', 'ssl',  # covers.py, when the window is the 
                   'wave',  # tools/make_boot_sound.py, for the window's start-up sound
                   'argparse', 'bisect', 'builtins', 'csv', 'concurrent.futures', 'filecmp', 'glob', 'hashlib', 'mmap', 'runpy', 'shlex', 'zlib',
                   'cryptography.hazmat.primitives.ciphers')  # the last for phase0/tools/pack_wup.py, which packs the WUP
-EXCLUDE = ('numpy', 'PIL', 'tkinter', 'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets', 'PySide6.QtWebEngineQuick', 'PySide6.QtPdf',
+EXCLUDE = ('numpy', 'tkinter', 'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets', 'PySide6.QtWebEngineQuick', 'PySide6.QtPdf',
            'PySide6.QtMultimedia', 'PySide6.Qt3DCore', 'PySide6.QtCharts', 'PySide6.QtDataVisualization', 'PySide6.QtGraphs', 'PySide6.QtQuick3D')
 # PyInstaller takes every Qt Quick module along; the window imports only QtQuick's own (Controls, Layouts, Shapes, Effects, Particles)
 KEEP_QML = ('QtQuick', 'QtQml')
@@ -560,7 +560,7 @@ def main():
             '--add-data', f'{os.path.join(HERE, "HOMEBREW_GUIDE.txt")}{os.pathsep}.',
             '--add-data', f'{os.path.join(HERE, "multiplayer-defaults.json")}{os.pathsep}.',
             '--add-data', f'{MAKEROM}{os.pathsep}bin',
-            '--collect-submodules', 'pyctr', '--hidden-import', 'gui', '--hidden-import', 'i18n', '--hidden-import', 'compat_i18n', '--hidden-import', 'covers', '--hidden-import', 'mk7_online_id', '--hidden-import', 'cia_to_decrypted_3ds', '--hidden-import', 'transfer_tools', '--hidden-import', 'jingle', '--hidden-import', 'homebrew', '--hidden-import', 'wup_update', '--hidden-import', 'multiplayer', '--hidden-import', 'aroma_support', '--hidden-import', 'ctgp7', '--hidden-import', 'romfs_builder', '--hidden-import', 'oot3d_freecam_patch']
+            '--collect-submodules', 'pyctr', '--hidden-import', 'gui', '--hidden-import', 'i18n', '--hidden-import', 'compat_i18n', '--hidden-import', 'covers', '--hidden-import', 'mk7_online_id', '--hidden-import', 'cia_to_decrypted_3ds', '--hidden-import', 'transfer_tools', '--hidden-import', 'jingle', '--hidden-import', 'homebrew', '--hidden-import', 'wup_update', '--hidden-import', 'multiplayer', '--hidden-import', 'aroma_support', '--hidden-import', 'ctgp7', '--hidden-import', 'romfs_builder', '--hidden-import', 'oot3d_freecam_patch', '--hidden-import', 'texpack', '--hidden-import', 'xdelta', '--hidden-import', 'modsite', '--hidden-import', 'saveedit']
     if MAC:
         args += ['--target-architecture', 'x86_64']
     for m in SCRIPT_MODULES:
