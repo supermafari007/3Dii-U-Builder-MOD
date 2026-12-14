@@ -785,6 +785,39 @@ class App(QObject):
             '00040000001C4E00': ('BHRE', 'US'), '00040000001CB100': ('BZPE', 'US'), '00040000001D1400': ('A3RE', 'US'),
             '00040000001D1C00': ('AWXE', 'US'), '00040000001D1E00': ('BE4E', 'US'), '00040000001D6800': ('ALZE', 'US'),
             '00040000001D7100': ('AQ2E', 'US'), '000400000F700200': ('CAFE', 'US'),
+            # v2.3.0 expanded Wii U / community-tested GameTDB codes
+            '0004000000030D00': ('ADBE', 'US'), '0004000000031C00': ('AWAE', 'US'), '0004000000032400': ('ASDE', 'US'),
+            '0004000000035800': ('ARRE', 'US'), '0004000000036300': ('APGE', 'US'), '0004000000036400': ('ARYE', 'US'),
+            '0004000000036900': ('AFRE', 'US'), '0004000000038800': ('AMTE', 'US'), '0004000000043800': ('ATLE', 'US'),
+            '0004000000043900': ('ACNE', 'US'), '0004000000044500': ('ASGE', 'US'), '0004000000051400': ('ANSE', 'US'),
+            '0004000000053700': ('ALTJ', 'JA'), '0004000000057100': ('ASZE', 'US'), '0004000000057600': ('ARME', 'US'),
+            '000400000005D700': ('AABE', 'US'), '0004000000061200': ('ANKE', 'US'), '0004000000071D00': ('AFVJ', 'JA'),
+            '0004000000078A00': ('AS6J', 'JA'), '000400000007C700': ('AGAE', 'US'), '0004000000081E00': ('AMGE', 'US'),
+            '000400000008C400': ('EC6P', 'EN'), '0004000000096600': ('ACFE', 'US'), '00040000000A0500': ('AFEE', 'US'),
+            '00040000000A2D00': ('AECE', 'US'), '00040000000AD500': ('AA8E', 'US'), '00040000000AEB00': ('AKGE', 'US'),
+            '00040000000B0100': ('AWTE', 'US'), '00040000000C6400': ('AXXE', 'US'), '00040000000C6600': ('JKZE', 'US'),
+            '00040000000CCE00': ('AYTE', 'US'), '00040000000CF400': ('AYWE', 'US'), '00040000000D0900': ('BPCE', 'US'),
+            '00040000000E7F00': ('BSFE', 'US'), '00040000000EC400': ('BZLP', 'EN'), '00040000000EDF00': ('AXCE', 'US'),
+            '00040000000F0D00': ('AEGE', 'US'), '00040000000F1400': ('AGKE', 'US'), '00040000000F2400': ('ANXE', 'US'),
+            '00040000000F5600': ('JZPE', 'US'), '000400000010C000': ('BALP', 'EN'), '0004000000111B00': ('ATAE', 'US'),
+            '0004000000112600': ('BR3E', 'US'), '000400000011B700': ('BLHE', 'US'), '000400000011C400': ('ECRE', 'US'),
+            '000400000011C500': ('ECLE', 'US'), '0004000000126D00': ('AVTE', 'US'), '0004000000127500': ('BSYE', 'US'),
+            '000400000012EC00': ('BTLE', 'US'), '000400000012EE00': ('BCUE', 'US'), '0004000000132000': ('BFRE', 'US'),
+            '0004000000132500': ('AY6E', 'US'), '0004000000134A00': ('BLDE', 'US'), '0004000000137700': ('AZGE', 'US'),
+            '0004000000149100': ('AGFE', 'US'), '0004000000154800': ('BPNE', 'US'), '0004000000159500': ('ADXE', 'US'),
+            '000400000015A300': ('AC3E', 'US'), '000400000015D800': ('KFLE', 'US'), '0004000000160C00': ('BX2E', 'US'),
+            '0004000000161300': ('BS6E', 'US'), '0004000000167800': ('AYWP', 'EN'), '0004000000169800': ('AGPE', 'US'),
+            '000400000016CD00': ('BDVE', 'US'), '000400000016E300': ('BCAE', 'US'), '000400000016ED00': ('BCEE', 'US'),
+            '0004000000174400': ('BPXE', 'US'), '0004000000176F00': ('EA3E', 'US'), '000400000017A400': ('BFZE', 'US'),
+            '000400000017B200': ('BZEE', 'US'), '000400000017EA00': ('BZHE', 'US'), '0004000000187E00': ('BBPE', 'US'),
+            '0004000000188C00': ('AUNE', 'US'), '000400000018AB00': ('KDDE', 'US'), '000400000018EF00': ('AD7E', 'US'),
+            '000400000018FF00': ('KD8E', 'US'), '0004000000192000': ('BRWE', 'US'), '0004000000194200': ('BCPE', 'US'),
+            '0004000000199200': ('BTZJ', 'JA'), '00040000001A0500': ('AJHP', 'EN'), '00040000001A1D00': ('BF6E', 'US'),
+            '00040000001A4100': ('AJNE', 'US'), '00040000001A5600': ('BG8E', 'US'), '00040000001AF800': ('BRCE', 'US'),
+            '00040000001B2900': ('BYSE', 'US'), '00040000001B4000': ('AJJE', 'US'), '00040000001B8700': ('BD3E', 'US'),
+            '00040000001BCA00': ('AY3E', 'US'), '00040000001BFB00': ('A9AP', 'EN'), '00040000001C1C00': ('AFWE', 'US'),
+            '00040000001C7700': ('J2VE', 'US'), '00040000001D1900': ('BGNE', 'US'), '00040000001D4000': ('BLME', 'US'),
+            '0004000000934200': ('AC7E', 'US'),
         }
         name_to_code = {covers.plain(c['name']): (c['code'], c.get('creg', 'US')) for c in catalog if c.get('name') and c.get('code')}
 
@@ -830,10 +863,31 @@ class App(QObject):
         for pid, g in top_profiles.items():
             if g.get('status') in ('Plays', 'Complete'):
                 add_wiiu(pid, g)
+        wiiu_limited = []
+        wiiu_limited_pids = set()
         for pid, g in wiiu_extra.items():
-            if isinstance(g, dict) and g.get('status', 'Plays') in ('Plays', 'Complete'):
+            if not isinstance(g, dict):
+                continue
+            st = g.get('status', 'Plays')
+            if st in ('Plays', 'Complete'):
                 add_wiiu(pid, g)
+            elif st == 'Limited' and pid not in wiiu_pids:
+                wiiu_limited_pids.add(pid)
+                nm = g.get('name', '')
+                code, creg = resolve_code(pid, nm)
+                if code:
+                    used_fams.add(code[:3])
+                if nm:
+                    used_names.add(covers.plain(nm))
+                wiiu_limited.append(make_item(
+                    pid, code, creg, nm,
+                    i18n.localize_edition(g.get('edition', ''), lang),
+                    'Limited',
+                    i18n.localize_compat_note('wiiu', pid, g.get('note', ''), lang),
+                    'wiiu',
+                ))
         wiiu_list.sort(key=lambda x: (x['name'].lower(), x['edition'].lower()))
+        wiiu_limited.sort(key=lambda x: (x['name'].lower(), x['edition'].lower()))
 
         cemu_list = []
         if isinstance(cemu_raw, dict):
@@ -858,7 +912,7 @@ class App(QObject):
 
         cat_note = i18n.STRINGS[lang]['compat_catalog_note']
         # Never duplicate games already verified on Wii U inside Unverified/Limited
-        limited_list = [g for g in cemu_list if g['status'] == 'Limited' and g['id'] not in wiiu_pids]
+        limited_list = list(wiiu_limited) + [g for g in cemu_list if g['status'] == 'Limited' and g['id'] not in wiiu_pids and g['id'] not in wiiu_limited_pids]
         seen_cat = set()
         for item in catalog:
             code = item.get('code', '')
@@ -877,7 +931,7 @@ class App(QObject):
                 code, code, item.get('creg', 'US'), nm,
                 ed_txt, 'Limited', cat_note, 'catalog',
             ))
-        all_list = wiiu_list + [g for g in cemu_list if g['id'] not in wiiu_pids] + [g for g in limited_list if g['platform'] == 'catalog']
+        all_list = wiiu_list + [g for g in cemu_list if g['id'] not in wiiu_pids and g['id'] not in wiiu_limited_pids] + wiiu_limited + [g for g in limited_list if g['platform'] == 'catalog']
         return wiiu_list, cemu_list, limited_list, all_list
 
     def _slice_compat(self):

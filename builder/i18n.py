@@ -2148,7 +2148,9 @@ def localize_edition(edition: str, lang: str) -> str:
 
 def localize_compat_note(platform: str, pid: str, note_en: str, lang: str) -> str:
     if lang == 'es':
-        return COMPAT_NOTES_ES.get((platform, pid), note_en)
+        hit = COMPAT_NOTES_ES.get((platform, pid))
+        if hit:
+            return hit
     if lang != 'en':
         try:
             import compat_i18n

@@ -1,99 +1,936 @@
 {
   "_about": "3Dii-U Builder MOD compatibility database keyed by 3DS program ID. Top-level profiles preserve Wii U build settings; _wiiu and _cemu hold verified playtest results.",
   "_wiiu": {
-    "0004000000030100": {"name": "Kid Icarus: Uprising", "status": "Plays", "note": "Verified on real Wii U hardware. Playable around 30 FPS with occasional drops during heavy action and cutscenes."},
-    "0004000000032D00": {"name": "Super Street Fighter IV 3D Edition", "status": "Plays", "note": "Verified on real Wii U hardware. Gameplay works well with minor portrait and texture glitches."},
-    "0004000000048500": {"name": "Michael Jackson: The Experience 3D", "status": "Plays", "note": "Verified on real Wii U hardware. Playable, though videos currently remain not visible while audible."},
-    "0004000000055F00": {"name": "Luigi's Mansion: Dark Moon", "status": "Plays", "note": "Verified on real Wii U hardware. Boots and plays well with minor graphical issues and brief FPS drops in cutscene transitions."},
-    "0004000000062300": {"name": "Sonic Generations", "status": "Plays", "note": "Verified on real Wii U hardware. Playable around 30 FPS with minor slowdowns in demanding stages."},
-    "0004000000076500": {"name": "Luigi's Mansion 2", "edition": "Europe", "status": "Plays", "note": "Verified on real Wii U hardware (European edition). Playable with occasional drops below 30 FPS and minor GamePad map glitches."},
-    "0004000000086400": {"name": "Animal Crossing: New Leaf", "edition": "Europe", "status": "Plays", "note": "Verified on real Wii U hardware with Welcome Amiibo update. Plays and saves cleanly."},
-    "00040000000C8C00": {"name": "Sonic Lost World", "status": "Plays", "note": "Verified on real Wii U hardware. Fully playable from start to finish with smooth performance."},
-    "00040000000F8100": {"name": "Mario Party: Island Tour", "status": "Plays", "note": "Verified on real Wii U hardware with pre-learned shaders. Boards, audio, and cutscenes work; minor graphical glitches remain in some minigames."},
-    "000400000010BF00": {"name": "Kirby: Triple Deluxe", "status": "Plays", "note": "Verified on real Wii U hardware with pre-learned shaders. Runs smoothly with cutscenes and full gameplay."},
-    "0004000000137E00": {"name": "New Super Mario Bros. 2: Gold Edition", "status": "Plays", "note": "Verified on real Wii U hardware. Runs smoothly at 60 FPS."},
-    "0004000000148900": {"name": "Hatsune Miku: Project Mirai DX", "edition": "Europe", "status": "Plays", "note": "Verified on real Wii U hardware (European edition). Plays smoothly."},
-    "0004000000154500": {"name": "BOXBOY!", "status": "Plays", "note": "Verified on real Wii U hardware. Plays smoothly at full speed."},
-    "0004000000183600": {"name": "Kirby: Planet Robobot", "status": "Plays", "note": "Verified on real Wii U hardware with pre-learned shaders. Playable with minor FPS dips on initial world loads."},
-    "0004000000186700": {"name": "My Nintendo PICROSS: The Legend of Zelda: Twilight Princess", "status": "Plays", "note": "Verified on real Wii U hardware. Tutorial and puzzles play smoothly without issues."},
-    "000400000018A400": {"name": "Rhythm Heaven Megamix", "status": "Plays", "note": "Verified on real Wii U hardware. Runs at 60 FPS; slight audio desync can occur in some rhythm stages."},
-    "000400000018F200": {"name": "Dragon Quest VIII: Journey of the Cursed King", "status": "Plays", "note": "Verified on real Wii U hardware. Playable at 30 FPS with saving and full controls working."},
-    "0004000000191600": {"name": "BOXBOXBOY!", "status": "Plays", "note": "Verified on real Wii U hardware. Plays smoothly at full speed."},
-    "000400000019BD00": {"name": "Mario Party: Star Rush", "status": "Plays", "note": "Verified on real Wii U hardware. Boots and plays with some remaining graphical glitches."},
-    "00040000001AFA00": {"name": "BYE-BYE! BOXBOY!", "status": "Plays", "note": "Verified on real Wii U hardware. Plays smoothly at full speed."},
-    "00040000001BB200": {"name": "Metroid: Samus Returns", "status": "Plays", "note": "Verified on real Wii U hardware. Playable with native GamePad NFC Amiibo support."},
-    "00040000001C2000": {"name": "Kirby Battle Royale", "status": "Plays", "note": "Verified on real Wii U hardware with pre-learned shaders. Runs smoothly."},
-    "00040000001C4E00": {"name": "Mario Party: The Top 100", "status": "Plays", "note": "Verified on real Wii U hardware with pre-learned shaders. Playable on console."},
-    "00040000001CB100": {"name": "Captain Toad: Treasure Tracker", "status": "Plays", "note": "Verified on real Wii U hardware with pre-learned shaders. Plays smoothly."},
-    "00040000001D1C00": {"name": "WarioWare Gold", "status": "Plays", "note": "Verified on real Wii U hardware with v1.2.0 update. Gyro controls work well; minor Mii rendering issues remain."},
-    "00040000001D1E00": {"name": "Kirby's Extra Epic Yarn", "status": "Plays", "note": "Verified on real Wii U hardware with pre-learned shaders. Plays smoothly."},
-    "000400000F700200": {"name": "Xenoblade Chronicles 3D", "status": "Plays", "note": "Verified on real Wii U hardware. Boots and plays, though framerate remains around 15 FPS."}
+    "0004000000030100": {
+      "name": "Kid Icarus: Uprising",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable around 30 FPS with occasional drops during heavy action and cutscenes."
+    },
+    "0004000000030D00": {
+      "name": "Nintendogs + Cats: French Bulldog & New Friends",
+      "status": "Limited",
+      "note": "Tested on real Wii U: boots with clean textures, but currently runs at ~4 fps."
+    },
+    "0004000000031C00": {
+      "name": "Pilotwings Resort",
+      "status": "Limited",
+      "note": "Tested on real Wii U: crashes immediately on the first loading screen."
+    },
+    "0004000000032400": {
+      "name": "Steel Diver",
+      "status": "Limited",
+      "note": "Tested on real Wii U: fails to boot with an SVC Break(0) error."
+    },
+    "0004000000032D00": {
+      "name": "Super Street Fighter IV 3D Edition",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Gameplay works well with minor portrait and texture glitches."
+    },
+    "0004000000035800": {
+      "name": "Ridge Racer 3D",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable at 11-20 fps; the opening FMV does not display."
+    },
+    "0004000000036300": {
+      "name": "Pac-Man & Galaga Dimensions",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Galaga titles play well, while Pac-Man arcade titles and 3D movies freeze."
+    },
+    "0004000000036400": {
+      "name": "Rayman 3D",
+      "status": "Limited",
+      "note": "Tested on real Wii U: does not boot cleanly yet."
+    },
+    "0004000000036900": {
+      "name": "Frogger 3D",
+      "status": "Limited",
+      "note": "Tested on real Wii U: black screen on launch (no recompiled code error)."
+    },
+    "0004000000038800": {
+      "name": "Shin Megami Tensei: Devil Survivor Overclocked",
+      "status": "Limited",
+      "note": "Tested on real Wii U: opening plays, then fails before reaching the main menu."
+    },
+    "0004000000043800": {
+      "name": "Tetris: Axis",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Plays smoothly overall with occasional rare crashes."
+    },
+    "0004000000043900": {
+      "name": "Cartoon Network: Punch Time Explosion",
+      "status": "Limited",
+      "note": "Tested on real Wii U: black screen on launch (no recompiled code)."
+    },
+    "0004000000044500": {
+      "name": "SpongeBob SquigglePants 3D",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Runs at high framerate, though occasional crashes occur when starting levels."
+    },
+    "0004000000048500": {
+      "name": "Michael Jackson: The Experience 3D",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable, though videos currently remain not visible while audible."
+    },
+    "0004000000051400": {
+      "name": "Need for Speed: The Run",
+      "status": "Limited",
+      "note": "Tested on real Wii U: controls respond, but cars and roads fail to render properly."
+    },
+    "0004000000053700": {
+      "name": "E.X. Troopers",
+      "edition": "Japan",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware (including English fan translation). Clean visuals with occasional framerate drops."
+    },
+    "0004000000054300": {
+      "name": "3D Classics: Excitebike",
+      "status": "Limited",
+      "note": "Tested on real Wii U: stays on a black screen after launch."
+    },
+    "0004000000054600": {
+      "name": "3D Classics: Kirby's Adventure",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Plays smoothly without notable issues."
+    },
+    "0004000000055F00": {
+      "name": "Luigi's Mansion: Dark Moon",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Boots and plays well with minor graphical issues and brief FPS drops in cutscene transitions."
+    },
+    "0004000000057100": {
+      "name": "Shifting World",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Maintains full speed with clean graphics."
+    },
+    "0004000000057600": {
+      "name": "Rayman Origins",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable at 20-30 fps, though GamePad audio is distorted."
+    },
+    "000400000005D700": {
+      "name": "Tales of the Abyss",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Boots cleanly with intro videos working; occasional crashes reported in early battles."
+    },
+    "0004000000061200": {
+      "name": "Nicktoons MLB 3D",
+      "status": "Limited",
+      "note": "Tested on real Wii U: menus work, but freezes when starting a match."
+    },
+    "0004000000062300": {
+      "name": "Sonic Generations",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable around 30 FPS with minor slowdowns in demanding stages."
+    },
+    "0004000000071D00": {
+      "name": "FabStyle",
+      "edition": "Japan",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Plays cleanly and supports English translation mods."
+    },
+    "0004000000076500": {
+      "name": "Luigi's Mansion 2",
+      "edition": "Europe",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware (European edition). Playable with occasional drops below 30 FPS and minor GamePad map glitches."
+    },
+    "0004000000078A00": {
+      "name": "Super Robot Taisen UX",
+      "edition": "Japan",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable (including English patch), though random console crashes can occur."
+    },
+    "000400000007C700": {
+      "name": "Mario Tennis Open",
+      "status": "Limited",
+      "note": "Tested on real Wii U: does not boot into gameplay yet."
+    },
+    "0004000000081E00": {
+      "name": "Metal Gear Solid: Snake Eater 3D",
+      "status": "Limited",
+      "note": "Tested on real Wii U: boots at 7-15 fps and stalls during the opening dialogue."
+    },
+    "0004000000086400": {
+      "name": "Animal Crossing: New Leaf",
+      "edition": "Europe",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware with Welcome Amiibo update. Plays and saves cleanly."
+    },
+    "000400000008C400": {
+      "name": "Tomodachi Life",
+      "edition": "Europe",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware (European edition). Playable around 30 fps; starting a fresh save is recommended."
+    },
+    "0004000000096600": {
+      "name": "Castlevania: Lords of Shadow - Mirror of Fate",
+      "status": "Limited",
+      "note": "Tested on real Wii U: fails on launch with a \"no recompiled code\" error."
+    },
+    "00040000000A0500": {
+      "name": "Fire Emblem Awakening",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware with pre-learned shaders. Playable, with graphical glitches and FPS drops in 3D scenes."
+    },
+    "00040000000A2D00": {
+      "name": "Disney Epic Mickey: Power of Illusion",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Runs smoothly at 60 fps without graphical issues."
+    },
+    "00040000000AD500": {
+      "name": "LEGO City Undercover: The Chase Begins",
+      "status": "Limited",
+      "note": "Tested on real Wii U: black screen with working audio."
+    },
+    "00040000000AEB00": {
+      "name": "Zero Escape: Virtue's Last Reward",
+      "status": "Limited",
+      "note": "Tested on real Wii U: hangs on the initial loading splash screen."
+    },
+    "00040000000B0100": {
+      "name": "Pro Evolution Soccer 2013 3D",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Runs at 60 fps in menus and 30 fps during matches with minor graphical quirks."
+    },
+    "00040000000C6400": {
+      "name": "Project X Zone",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Plays smoothly with only faint vertical lines occasionally visible on dialogue boxes."
+    },
+    "00040000000C6600": {
+      "name": "Flipnote Studio 3D",
+      "status": "Limited",
+      "note": "Tested on real Wii U: fails on launch with system error codes."
+    },
+    "00040000000C8C00": {
+      "name": "Sonic Lost World",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Fully playable from start to finish with smooth performance."
+    },
+    "00040000000CCE00": {
+      "name": "Donkey Kong Country Returns 3D",
+      "status": "Limited",
+      "note": "Tested on real Wii U: does not load past the initial splash screen."
+    },
+    "00040000000CF400": {
+      "name": "Yo-Kai Watch",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable, though occasional errors may occur after extended sessions."
+    },
+    "00040000000D0900": {
+      "name": "Pokémon Art Academy",
+      "status": "Limited",
+      "note": "Tested on real Wii U: freezes right after entering the player name."
+    },
+    "00040000000E7F00": {
+      "name": "Skylanders SWAP Force",
+      "status": "Limited",
+      "note": "Tested on real Wii U: does not boot cleanly yet."
+    },
+    "00040000000EC300": {
+      "name": "The Legend of Zelda: A Link Between Worlds",
+      "edition": "North America",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Runs at full speed after minor texture glitches on the opening screen."
+    },
+    "00040000000EC400": {
+      "name": "The Legend of Zelda: A Link Between Worlds",
+      "edition": "Europe",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware (European edition). Playable; some save-persistence issues reported on this region."
+    },
+    "00040000000EDF00": {
+      "name": "Super Smash Bros. for Nintendo 3DS",
+      "status": "Limited",
+      "note": "Tested on real Wii U and Cemu: fails on launch with fatal error [err:f]."
+    },
+    "00040000000F0D00": {
+      "name": "Doodle Jump Adventures",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Runs at 30 fps in gameplay and ~20 fps on level select."
+    },
+    "00040000000F1400": {
+      "name": "Phoenix Wright: Ace Attorney - Dual Destinies",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Runs at full speed, including DLC and fan translation mods."
+    },
+    "00040000000F2400": {
+      "name": "SpongeBob SquarePants: Plankton's Robotic Revenge",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable with framerate dips and occasional freezes."
+    },
+    "00040000000F5600": {
+      "name": "Zombie Panic in Wonderland DX",
+      "status": "Limited",
+      "note": "Tested on real Wii U: does not boot into gameplay yet."
+    },
+    "00040000000F8100": {
+      "name": "Mario Party: Island Tour",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware with pre-learned shaders. Boards, audio, and cutscenes work; minor graphical glitches remain in some minigames."
+    },
+    "000400000010BF00": {
+      "name": "Kirby: Triple Deluxe",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware with pre-learned shaders. Runs smoothly with cutscenes and full gameplay."
+    },
+    "000400000010C000": {
+      "name": "Kirby: Triple Deluxe",
+      "edition": "Europe",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware (European edition). Playable; some texture loading issues reported without pre-learned shaders."
+    },
+    "0004000000111B00": {
+      "name": "Yoshi's New Island",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable with noticeable graphical glitches."
+    },
+    "0004000000112600": {
+      "name": "Cut the Rope: Triple Treat",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable with fluctuating framerate and occasional random freezes."
+    },
+    "000400000011B700": {
+      "name": "LEGO The Hobbit",
+      "status": "Limited",
+      "note": "Tested on real Wii U: does not boot into gameplay yet."
+    },
+    "000400000011C400": {
+      "name": "Pokémon Omega Ruby",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. World rendering, battles, and exploration play smoothly with minor visual quirks."
+    },
+    "000400000011C500": {
+      "name": "Pokémon Alpha Sapphire",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Runs at a stable 30 fps with saving and battles working cleanly."
+    },
+    "0004000000123400": {
+      "name": "Persona Q: Shadow of the Labyrinth",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable, though framerate can dip below 25 fps during heavy skill effects."
+    },
+    "0004000000126D00": {
+      "name": "Adventure Time: The Secret of the Nameless Kingdom",
+      "status": "Limited",
+      "note": "Tested on real Wii U: reaches intro screen then stays on a black screen."
+    },
+    "0004000000127500": {
+      "name": "Sonic Boom: Shattered Crystal",
+      "status": "Limited",
+      "note": "Tested on real Wii U: fails on launch with a \"no recompiled code\" error."
+    },
+    "000400000012EC00": {
+      "name": "Tetris Ultimate",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Runs smoothly at 60 fps with no issues noticed."
+    },
+    "000400000012EE00": {
+      "name": "Scooby-Doo! & Looney Tunes Cartoon Universe: Adventure",
+      "status": "Limited",
+      "note": "Tested on real Wii U: black screen on launch (no recompiled code)."
+    },
+    "0004000000132000": {
+      "name": "Ultimate NES Remix",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable, though audio glitches and slowdowns occur in some NES challenges."
+    },
+    "0004000000132500": {
+      "name": "Code Name: S.T.E.A.M.",
+      "status": "Limited",
+      "note": "Tested on real Wii U: runs at 30 fps but suffers severe visual corruption."
+    },
+    "0004000000134A00": {
+      "name": "The Legend of Korra: A New Era Begins",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Stable gameplay without crashes, though graphical glitches remain."
+    },
+    "0004000000137700": {
+      "name": "Puzzle & Dragons Z + Puzzle & Dragons Super Mario Bros. Edition",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable at 20-29 fps with floor and background glitches on the top screen."
+    },
+    "0004000000137E00": {
+      "name": "New Super Mario Bros. 2: Gold Edition",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Runs smoothly at 60 FPS."
+    },
+    "0004000000148900": {
+      "name": "Hatsune Miku: Project Mirai DX",
+      "edition": "Europe",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware (European edition). Plays smoothly."
+    },
+    "0004000000149100": {
+      "name": "Gravity Falls: Legend of the Gnome Gemulets",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Runs at 60 fps, with rare random freezes reported."
+    },
+    "0004000000154500": {
+      "name": "BOXBOY!",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Plays smoothly at full speed."
+    },
+    "0004000000154800": {
+      "name": "SpongeBob HeroPants",
+      "status": "Limited",
+      "note": "Tested on real Wii U: only loads the first screen with severe graphical glitches."
+    },
+    "0004000000159500": {
+      "name": "Shin Megami Tensei: Devil Survivor 2 Record Breaker",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Early gameplay works well, though crashes can occur after certain story cutscenes."
+    },
+    "000400000015A300": {
+      "name": "Ace Combat: Assault Horizon Legacy+",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Menus run smoothly, while mission briefings and gameplay suffer heavy framerate drops."
+    },
+    "000400000015D800": {
+      "name": "IRONFALL Invasion",
+      "status": "Limited",
+      "note": "Tested on real Wii U: fails to launch (no recompiled code error)."
+    },
+    "0004000000160C00": {
+      "name": "Project X Zone 2",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Stable framerate with minor graphical glitches."
+    },
+    "0004000000161300": {
+      "name": "Sonic Boom: Fire & Ice",
+      "status": "Limited",
+      "note": "Tested on real Wii U: fails on launch with a \"no recompiled code\" error."
+    },
+    "0004000000167800": {
+      "name": "Yo-Kai Watch",
+      "edition": "Europe",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware (European edition). Playable on both Wii U and Cemu."
+    },
+    "0004000000169800": {
+      "name": "Garfield Kart",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Runs at 60 fps everywhere with slightly pixelated backgrounds."
+    },
+    "000400000016CD00": {
+      "name": "Dragon Ball Z: Extreme Butoden",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable, though the bottom screen remains black and occasional freezes occur."
+    },
+    "000400000016E300": {
+      "name": "Metroid Prime: Federation Force",
+      "status": "Limited",
+      "note": "Tested on real Wii U: boots with heavy graphical glitches and runs around 8 fps."
+    },
+    "000400000016ED00": {
+      "name": "Final Fantasy Explorers",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Startup and character creation run smoothly; minor issues reported after opening cutscene."
+    },
+    "0004000000174400": {
+      "name": "Pokémon Super Mystery Dungeon",
+      "status": "Limited",
+      "note": "Tested on real Wii U: fails on launch with a \"no recompiled code\" error."
+    },
+    "0004000000176F00": {
+      "name": "The Legend of Zelda: Tri Force Heroes",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Plays well overall with minor visual glitches when holding items overhead."
+    },
+    "000400000017A400": {
+      "name": "Fire Emblem Fates: Special Edition",
+      "status": "Limited",
+      "note": "Tested on real Wii U: missing face textures in character creation and white screens during cutscenes (pre-learned shaders included)."
+    },
+    "000400000017B200": {
+      "name": "Zero Escape: Zero Time Dilemma",
+      "status": "Limited",
+      "note": "Tested on real Wii U: boots, but currently runs at 12-16 fps."
+    },
+    "000400000017EA00": {
+      "name": "Hyrule Warriors Legends",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable with noticeable graphical glitches."
+    },
+    "0004000000183600": {
+      "name": "Kirby: Planet Robobot",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware with pre-learned shaders. Playable with minor FPS dips on initial world loads."
+    },
+    "0004000000186700": {
+      "name": "My Nintendo PICROSS: The Legend of Zelda: Twilight Princess",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Tutorial and puzzles play smoothly without issues."
+    },
+    "0004000000187E00": {
+      "name": "Picross 3D: Round 2",
+      "status": "Limited",
+      "note": "Tested on real Wii U: crashes on launch with a fatal error screen."
+    },
+    "0004000000188C00": {
+      "name": "Mario Sports Superstars",
+      "status": "Limited",
+      "note": "Tested on real Wii U: fails on launch with a \"no recompiled code\" error."
+    },
+    "000400000018A400": {
+      "name": "Rhythm Heaven Megamix",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Runs at 60 FPS; slight audio desync can occur in some rhythm stages."
+    },
+    "000400000018AB00": {
+      "name": "Dementium Remastered",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable, though framerate stays low around 15-20 fps."
+    },
+    "000400000018EF00": {
+      "name": "Dragon Quest VII: Fragments of the Forgotten Past",
+      "status": "Limited",
+      "note": "Tested on real Wii U: black screen with code error on launch."
+    },
+    "000400000018F200": {
+      "name": "Dragon Quest VIII: Journey of the Cursed King",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable at 30 FPS with saving and full controls working."
+    },
+    "000400000018FF00": {
+      "name": "80's OVERDRIVE",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Runs nearly flawlessly at 57-60 fps."
+    },
+    "0004000000191600": {
+      "name": "BOXBOXBOY!",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Plays smoothly at full speed."
+    },
+    "0004000000192000": {
+      "name": "Cartoon Network: Battle Crashers",
+      "status": "Limited",
+      "note": "Tested on real Wii U: does not boot past a black screen."
+    },
+    "0004000000194200": {
+      "name": "Corpse Party",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable at 30-45 fps with slightly sluggish character movement."
+    },
+    "0004000000199200": {
+      "name": "Dragon Quest XI: Sugi Sarishi Toki o Motomete",
+      "edition": "Japan",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Runs at 19-30 fps; battle menu text does not render properly."
+    },
+    "000400000019BD00": {
+      "name": "Mario Party: Star Rush",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Boots and plays with some remaining graphical glitches."
+    },
+    "00040000001A0500": {
+      "name": "Super Mario Maker for Nintendo 3DS",
+      "edition": "Europe",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware (European edition). Plays smoothly with minor audio/video desync."
+    },
+    "00040000001A1D00": {
+      "name": "2-Pack: Frozen: Olaf's Quest + Big Hero 6: Battle in the Bay",
+      "status": "Limited",
+      "note": "Tested on real Wii U: freezes when starting a game."
+    },
+    "00040000001A4100": {
+      "name": "Poochy & Yoshi's Woolly World",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware and Cemu. Playable with low framerate and graphical glitches."
+    },
+    "00040000001A5600": {
+      "name": "Azure Striker Gunvolt: Striker Pack",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. First game plays well at 20-30 fps; second game crashes on launch."
+    },
+    "00040000001AF800": {
+      "name": "Hey! Pikmin",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware and Cemu. Plays well."
+    },
+    "00040000001AFA00": {
+      "name": "BYE-BYE! BOXBOY!",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Plays smoothly at full speed."
+    },
+    "00040000001B2900": {
+      "name": "Yo-Kai Watch 2: Psychic Specters",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Extended gameplay, battles, and exploration work well with minor issues."
+    },
+    "00040000001B4000": {
+      "name": "Fire Emblem Echoes: Shadows of Valentia",
+      "status": "Limited",
+      "note": "Tested on real Wii U: white screen appears during 3D sections."
+    },
+    "00040000001B4E00": {
+      "name": "Miitopia",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable across extended sessions with minor issues (requires 3DS Mii system archives)."
+    },
+    "00040000001B8700": {
+      "name": "Minecraft: New Nintendo 3DS Edition",
+      "status": "Limited",
+      "note": "Tested on real Wii U and Cemu: menus load, but shader errors occur when loading a world."
+    },
+    "00040000001BB200": {
+      "name": "Metroid: Samus Returns",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable with native GamePad NFC Amiibo support."
+    },
+    "00040000001BCA00": {
+      "name": "Culdcept Revolt",
+      "status": "Limited",
+      "note": "Tested on real Wii U: fails on launch with a \"no recompiled code\" error."
+    },
+    "00040000001BFB00": {
+      "name": "Metroid: Samus Returns",
+      "edition": "Europe",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware (European edition). Plays cleanly around 21-30 fps with native GamePad NFC Amiibo support."
+    },
+    "00040000001C1C00": {
+      "name": "Sushi Striker: The Way of Sushido",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Boots cleanly, though gameplay currently runs slowly."
+    },
+    "00040000001C2000": {
+      "name": "Kirby Battle Royale",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware with pre-learned shaders. Runs smoothly."
+    },
+    "00040000001C4E00": {
+      "name": "Mario Party: The Top 100",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware with pre-learned shaders. Playable on console."
+    },
+    "00040000001C7700": {
+      "name": "MIGHTY GUNVOLT BURST",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Menus run at 60 fps cleanly; some performance issues appear in stages."
+    },
+    "00040000001CB100": {
+      "name": "Captain Toad: Treasure Tracker",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware with pre-learned shaders. Plays smoothly."
+    },
+    "00040000001D1900": {
+      "name": "Luigi's Mansion",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable with brief slowdowns during cutscene transitions."
+    },
+    "00040000001D1C00": {
+      "name": "WarioWare Gold",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware with v1.2.0 update. Gyro controls work well; minor Mii rendering issues remain."
+    },
+    "00040000001D1E00": {
+      "name": "Kirby's Extra Epic Yarn",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware with pre-learned shaders. Plays smoothly."
+    },
+    "00040000001D4000": {
+      "name": "Bloodstained: Curse of the Moon",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable with minor issues right after starting a new save file."
+    },
+    "00040000001D7100": {
+      "name": "Persona Q2: New Cinema Labyrinth",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable around 20-30 fps with occasional dips on heavy effects."
+    },
+    "0004000000934200": {
+      "name": "Code of Princess",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Runs well at 50-60 fps in gameplay and ~30 fps in videos."
+    },
+    "000400000F700200": {
+      "name": "Xenoblade Chronicles 3D",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Boots and plays, though framerate remains around 15 FPS."
+    }
   },
   "_cemu": {
-    "0004000000030100": {"name": "Kid Icarus: Uprising", "note": "About 30 fps in Cemu testing. Cutscene videos play slowly."},
-    "0004000000030800": {"note": "50cc Toad Circuit race and items verified in Cemu."},
-    "0004000000032D00": {"note": "Arcade matches playable in Cemu with minor visual glitches."},
-    "0004000000033500": {"note": "Playable in Cemu with native Right-Stick Free Camera (L + R + D-Pad adjusts sensitivity and axes)."},
-    "0004000000033600": {"note": "European edition playable in Cemu with native Right-Stick Free Camera."},
-    "0004000000054000": {"status": "Limited", "note": "Opening world map reached in Cemu; full gameplay verified on real Wii U."},
-    "0004000000076500": {"note": "Gloomy Manor A-1 playable in Cemu through the first E. Gadd call."},
-    "000400000007AE00": {"note": "World 1-1 playable in Cemu with DLC."},
-    "0004000000086300": {"note": "Town exploration and clothing design tool verified in Cemu."},
-    "000400000008C300": {"note": "Apartment visit and Save/Continue verified in Cemu."},
-    "00040000000A5E00": {"note": "Opening plaza and early Toad rescues playable around 30 fps in Cemu."},
-    "00040000000D5A00": {"note": "Opening Antasma tutorial battle reached in Cemu."},
-    "00040000000EC300": {"name": "The Legend of Zelda: A Link Between Worlds", "note": "Hyrule exploration verified in Cemu after GamePad and shader fixes."},
-    "000400000010BF00": {"name": "Kirby: Triple Deluxe", "note": "Runs around 59 fps in Cemu."},
-    "0004000000123400": {"name": "Persona Q: Shadow of the Labyrinth", "note": "First labyrinth exploration, save reload, and battle verified in Cemu."},
-    "0004000000125500": {"note": "Runs around 30 fps during gameplay in Cemu."},
-    "0004000000138F00": {"name": "Phoenix Wright: Ace Attorney Trilogy", "note": "Runs around 54 fps in Cemu."},
-    "0004000000148900": {"status": "Limited", "note": "Menus checked in Cemu; full gameplay verified on real Wii U."},
-    "000400000018A400": {"name": "Rhythm Heaven Megamix", "note": "Runs around 60 fps in Cemu."},
-    "00040000001B4E00": {"name": "Miitopia", "status": "Limited", "note": "Mii setup verified in Cemu. Requires 3DS Mii system archives."},
-    "00040000001B5000": {"note": "Exploration and wild Pokémon battles verified in Cemu."},
-    "00040000001B5100": {"note": "Exploration and wild Pokémon battles verified in Cemu."},
-    "00040000001BB200": {"name": "Metroid: Samus Returns", "note": "SR388 landing and map verified in Cemu; full gameplay verified on real Wii U."},
-    "00040000001D1C00": {"note": "Early Mash League microgames playable in Cemu."},
-    "00040000001D6800": {"name": "Yo-kai Watch 3", "note": "Early exploration, first battle, and saving verified in Cemu."},
-    "00040000001D7100": {"name": "Persona Q2: New Cinema Labyrinth", "note": "City exploration, first battle, portal, and saving verified in Cemu."}
+    "0004000000030100": {
+      "name": "Kid Icarus: Uprising",
+      "note": "About 30 fps in Cemu testing. Cutscene videos play slowly."
+    },
+    "0004000000030800": {
+      "note": "50cc Toad Circuit race and items verified in Cemu."
+    },
+    "0004000000032D00": {
+      "note": "Arcade matches playable in Cemu with minor visual glitches."
+    },
+    "0004000000033500": {
+      "note": "Playable in Cemu with native Right-Stick Free Camera (L + R + D-Pad adjusts sensitivity and axes)."
+    },
+    "0004000000033600": {
+      "note": "European edition playable in Cemu with native Right-Stick Free Camera."
+    },
+    "0004000000054000": {
+      "status": "Limited",
+      "note": "Opening world map reached in Cemu; full gameplay verified on real Wii U."
+    },
+    "0004000000076500": {
+      "note": "Gloomy Manor A-1 playable in Cemu through the first E. Gadd call."
+    },
+    "000400000007AE00": {
+      "note": "World 1-1 playable in Cemu with DLC."
+    },
+    "0004000000086300": {
+      "note": "Town exploration and clothing design tool verified in Cemu."
+    },
+    "000400000008C300": {
+      "note": "Apartment visit and Save/Continue verified in Cemu."
+    },
+    "00040000000A5E00": {
+      "note": "Opening plaza and early Toad rescues playable around 30 fps in Cemu."
+    },
+    "00040000000D5A00": {
+      "note": "Opening Antasma tutorial battle reached in Cemu."
+    },
+    "00040000000EC300": {
+      "name": "The Legend of Zelda: A Link Between Worlds",
+      "note": "Hyrule exploration verified in Cemu after GamePad and shader fixes."
+    },
+    "00040000000EDF00": {
+      "name": "Super Smash Bros. for Nintendo 3DS",
+      "status": "Limited",
+      "note": "Freezes on the initial loading screen in Cemu."
+    },
+    "000400000010BF00": {
+      "name": "Kirby: Triple Deluxe",
+      "note": "Runs around 59 fps in Cemu."
+    },
+    "0004000000123400": {
+      "name": "Persona Q: Shadow of the Labyrinth",
+      "note": "First labyrinth exploration, save reload, and battle verified in Cemu."
+    },
+    "0004000000125500": {
+      "note": "Runs around 30 fps during gameplay in Cemu."
+    },
+    "0004000000138F00": {
+      "name": "Phoenix Wright: Ace Attorney Trilogy",
+      "note": "Runs around 54 fps in Cemu."
+    },
+    "0004000000148900": {
+      "status": "Limited",
+      "note": "Menus checked in Cemu; full gameplay verified on real Wii U."
+    },
+    "000400000018A400": {
+      "name": "Rhythm Heaven Megamix",
+      "note": "Runs around 60 fps in Cemu."
+    },
+    "00040000001A4100": {
+      "name": "Poochy & Yoshi's Woolly World",
+      "note": "Playable in Cemu with low framerate."
+    },
+    "00040000001AF800": {
+      "name": "Hey! Pikmin",
+      "note": "Playable in Cemu."
+    },
+    "00040000001B4E00": {
+      "name": "Miitopia",
+      "status": "Limited",
+      "note": "Mii setup verified in Cemu. Requires 3DS Mii system archives."
+    },
+    "00040000001B5000": {
+      "note": "Exploration and wild Pokémon battles verified in Cemu."
+    },
+    "00040000001B5100": {
+      "note": "Exploration and wild Pokémon battles verified in Cemu."
+    },
+    "00040000001B8700": {
+      "name": "Minecraft: New Nintendo 3DS Edition",
+      "status": "Limited",
+      "note": "Menus load in Cemu, but fails when creating or entering a world."
+    },
+    "00040000001BB200": {
+      "name": "Metroid: Samus Returns",
+      "note": "SR388 landing and map verified in Cemu; full gameplay verified on real Wii U."
+    },
+    "00040000001D1C00": {
+      "note": "Early Mash League microgames playable in Cemu."
+    },
+    "00040000001D6800": {
+      "name": "Yo-kai Watch 3",
+      "note": "Early exploration, first battle, and saving verified in Cemu."
+    },
+    "00040000001D7100": {
+      "name": "Persona Q2: New Cinema Labyrinth",
+      "note": "City exploration, first battle, portal, and saving verified in Cemu."
+    },
+    "000400000F700200": {
+      "name": "Xenoblade Chronicles 3D",
+      "note": "Playable in Cemu with low framerate and incomplete texture loading."
+    }
   },
-  "000400000008C300": {"slug": "tomodachi", "title_id": "0005000010334467", "name": "Tomodachi Life", "product": "WUP-N-TMDF", "folder": "Tomodachi_Life",
-                       "status": "Plays", "note": "Verified on real Wii U hardware around 30 fps. Brief stutter may occur while saving."},
-  "000400000007AE00": {"slug": "nsmb2", "title_id": "0005000010334478", "name": "New Super Mario Bros. 2", "product": "WUP-N-MNS2", "folder": "New_Super_Mario_Bros_2",
-                       "status": "Plays", "note": "Verified on real Wii U hardware. Runs smoothly at 60 fps."},
-  "00040000000A5E00": {"slug": "sticker_star", "title_id": "0005000010334477", "name": "Paper Mario: Sticker Star", "product": "WUP-N-MPSS", "folder": "Paper_Mario_Sticker_Star",
-                       "status": "Plays", "note": "Verified on real Wii U hardware around 30 fps. Minor visual glitches reported in some battles."},
-  "00040000000D5A00": {"slug": "dream_team", "title_id": "0005000010334479", "name": "Mario & Luigi: Dream Team", "product": "WUP-N-MLDT", "folder": "Mario_Luigi_Dream_Team",
-                       "status": "Plays", "note": "Verified on real Wii U hardware around 30 fps."},
-  "0004000000132700": {"slug": "paper_jam", "title_id": "0005000010334480", "name": "Mario & Luigi: Paper Jam", "product": "WUP-N-MLPJ", "folder": "Mario_Luigi_Paper_Jam",
-                       "status": "Plays", "note": "Verified on real Wii U hardware around 30 fps. Minor shadow and transition glitches reported."},
-  "00040000001B8F00": {"slug": "superstar_saga", "title_id": "0005000010334483", "name": "Mario & Luigi: Superstar Saga + Bowser's Minions", "product": "WUP-N-MLSS",
-                       "folder": "Mario_Luigi_Superstar_Saga", "status": "Plays", "note": "Verified on real Wii U hardware at 60 fps."},
-  "00040000001D1400": {"slug": "bowsers_inside", "title_id": "0005000010334484", "name": "Mario & Luigi: Bowser's Inside Story + Bowser Jr.'s Journey", "product": "WUP-N-MLBI",
-                       "folder": "Mario_Luigi_Bowsers_Inside_Story", "status": "Plays", "note": "Verified on real Wii U hardware at 30 fps. GamePad microphone works (or click the right stick)."},
-  "00040000000F2F00": {"slug": "layton_azran", "title_id": "0005000010334485", "name": "Professor Layton and the Azran Legacy", "product": "WUP-N-LTAL", "folder": "Layton_Azran_Legacy",
-                       "status": "Plays", "note": "Verified on real Wii U hardware around 58 fps."},
-  "00040000000A8500": {"slug": "layton_mask", "title_id": "0005000010334486", "name": "Professor Layton and the Miracle Mask", "product": "WUP-N-LTMM", "folder": "Layton_Miracle_Mask",
-                       "status": "Plays", "note": "Verified on real Wii U hardware around 57 fps."},
-  "0004000000055F00": {"slug": "darkmoon", "title_id": "000500003D00055F", "name": "Luigi's Mansion: Dark Moon", "product": "WUP-N-AGGE", "folder": "Luigis_Mansion_Dark_Moon",
-                       "status": "Plays", "note": "Verified on real Wii U hardware. Boots and plays well with minor graphical issues and brief FPS drops in transitions."},
-  "0004000000030800": {"slug": "g_amke", "title_id": "000500003D000308", "name": "MARIO KART 7", "product": "WUP-N-AMKE", "folder": "MARIO_KART_7",
-                       "status": "Plays", "note": "Verified on real Wii U hardware at 60 fps with update v1.2 and online/local rooms support."},
-  "00040000001B5000": {"slug": "g_a2aa", "title_id": "000500003D001B50", "name": "Pokémon Ultra Sun", "product": "WUP-N-A2AA", "folder": "Pok_mon_Ultra_Sun",
-                       "status": "Plays", "note": "Verified on real Wii U hardware with update. Totem battles may experience brief frame drops."},
-  "00040000001B5100": {"slug": "g_a2ba", "title_id": "000500003D001B51", "name": "Pokémon Ultra Moon", "product": "WUP-N-A2BA", "folder": "Pok_mon_Ultra_Moon",
-                       "status": "Plays", "note": "Verified on real Wii U hardware with update."},
-  "0004000000054000": {"slug": "g_aree", "title_id": "000500003D000540", "name": "SUPER MARIO 3D LAND", "product": "WUP-N-AREE", "folder": "SUPER_MARIO_3D_LAND",
-                       "status": "Plays", "note": "Verified on real Wii U hardware. Plays smoothly."},
-  "0004000000086300": {"slug": "g_egde", "title_id": "000500003D000863", "name": "Animal Crossing: New Leaf", "product": "WUP-N-EGDE", "folder": "Animal_Crossing_New_Leaf",
-                       "status": "Plays", "note": "Verified on real Wii U hardware with Welcome Amiibo update. Plays and saves cleanly."},
-  "0004000000033500": {"slug": "g_aqee", "title_id": "000500003D000335", "name": "The Legend of Zelda Ocarina of Time 3D", "product": "WUP-N-AQEE",
-                       "folder": "The_Legend_of_Zelda_Ocarina_of_Time_3D", "mixed": true, "edition": "North America",
-                       "status": "Plays", "note": "Verified on real Wii U hardware. Plays smoothly with native Right-Stick Free Camera (L + R + D-Pad adjusts sensitivity and axes)."},
-  "0004000000033600": {"slug": "g_aqep", "title_id": "000500003D000336", "name": "The Legend of Zelda Ocarina of Time 3D", "product": "WUP-N-AQEP",
-                       "folder": "The_Legend_of_Zelda_Ocarina_of_Time_3D", "mixed": true, "edition": "Europe",
-                       "status": "Plays", "note": "Verified on real Wii U hardware (European edition). Includes native Right-Stick Free Camera (L + R + D-Pad adjusts sensitivity and axes)."},
-  "0004000000125500": {"slug": "g_ajre", "title_id": "000500003D001255", "name": "The Legend of Zelda Majora's Mask 3D", "product": "WUP-N-AJRE",
-                       "folder": "The_Legend_of_Zelda_Majora_s_Mask_3D", "mixed": true,
-                       "status": "Plays", "note": "Verified on real Wii U hardware. Playable with Right Stick and ZL/ZR Circle Pad Pro camera controls."}
+  "000400000008C300": {
+    "slug": "tomodachi",
+    "title_id": "0005000010334467",
+    "name": "Tomodachi Life",
+    "product": "WUP-N-TMDF",
+    "folder": "Tomodachi_Life",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware around 30 fps. Brief stutter may occur while saving."
+  },
+  "000400000007AE00": {
+    "slug": "nsmb2",
+    "title_id": "0005000010334478",
+    "name": "New Super Mario Bros. 2",
+    "product": "WUP-N-MNS2",
+    "folder": "New_Super_Mario_Bros_2",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware. Runs smoothly at 60 fps."
+  },
+  "00040000000A5E00": {
+    "slug": "sticker_star",
+    "title_id": "0005000010334477",
+    "name": "Paper Mario: Sticker Star",
+    "product": "WUP-N-MPSS",
+    "folder": "Paper_Mario_Sticker_Star",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware around 30 fps. Minor visual glitches reported in some battles."
+  },
+  "00040000000D5A00": {
+    "slug": "dream_team",
+    "title_id": "0005000010334479",
+    "name": "Mario & Luigi: Dream Team",
+    "product": "WUP-N-MLDT",
+    "folder": "Mario_Luigi_Dream_Team",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware around 30 fps."
+  },
+  "0004000000132700": {
+    "slug": "paper_jam",
+    "title_id": "0005000010334480",
+    "name": "Mario & Luigi: Paper Jam",
+    "product": "WUP-N-MLPJ",
+    "folder": "Mario_Luigi_Paper_Jam",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware around 30 fps. Minor shadow and transition glitches reported."
+  },
+  "00040000001B8F00": {
+    "slug": "superstar_saga",
+    "title_id": "0005000010334483",
+    "name": "Mario & Luigi: Superstar Saga + Bowser's Minions",
+    "product": "WUP-N-MLSS",
+    "folder": "Mario_Luigi_Superstar_Saga",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware at 60 fps."
+  },
+  "00040000001D1400": {
+    "slug": "bowsers_inside",
+    "title_id": "0005000010334484",
+    "name": "Mario & Luigi: Bowser's Inside Story + Bowser Jr.'s Journey",
+    "product": "WUP-N-MLBI",
+    "folder": "Mario_Luigi_Bowsers_Inside_Story",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware at 30 fps. GamePad microphone works (or click the right stick)."
+  },
+  "00040000000F2F00": {
+    "slug": "layton_azran",
+    "title_id": "0005000010334485",
+    "name": "Professor Layton and the Azran Legacy",
+    "product": "WUP-N-LTAL",
+    "folder": "Layton_Azran_Legacy",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware around 58 fps."
+  },
+  "00040000000A8500": {
+    "slug": "layton_mask",
+    "title_id": "0005000010334486",
+    "name": "Professor Layton and the Miracle Mask",
+    "product": "WUP-N-LTMM",
+    "folder": "Layton_Miracle_Mask",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware around 57 fps."
+  },
+  "0004000000055F00": {
+    "slug": "darkmoon",
+    "title_id": "000500003D00055F",
+    "name": "Luigi's Mansion: Dark Moon",
+    "product": "WUP-N-AGGE",
+    "folder": "Luigis_Mansion_Dark_Moon",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware. Boots and plays well with minor graphical issues and brief FPS drops in transitions."
+  },
+  "0004000000030800": {
+    "slug": "g_amke",
+    "title_id": "000500003D000308",
+    "name": "MARIO KART 7",
+    "product": "WUP-N-AMKE",
+    "folder": "MARIO_KART_7",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware at 60 fps with update v1.2 and online/local rooms support."
+  },
+  "00040000001B5000": {
+    "slug": "g_a2aa",
+    "title_id": "000500003D001B50",
+    "name": "Pokémon Ultra Sun",
+    "product": "WUP-N-A2AA",
+    "folder": "Pok_mon_Ultra_Sun",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware with update. Totem battles may experience brief frame drops."
+  },
+  "00040000001B5100": {
+    "slug": "g_a2ba",
+    "title_id": "000500003D001B51",
+    "name": "Pokémon Ultra Moon",
+    "product": "WUP-N-A2BA",
+    "folder": "Pok_mon_Ultra_Moon",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware with update."
+  },
+  "0004000000054000": {
+    "slug": "g_aree",
+    "title_id": "000500003D000540",
+    "name": "SUPER MARIO 3D LAND",
+    "product": "WUP-N-AREE",
+    "folder": "SUPER_MARIO_3D_LAND",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware. Plays smoothly."
+  },
+  "0004000000086300": {
+    "slug": "g_egde",
+    "title_id": "000500003D000863",
+    "name": "Animal Crossing: New Leaf",
+    "product": "WUP-N-EGDE",
+    "folder": "Animal_Crossing_New_Leaf",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware with Welcome Amiibo update. Plays and saves cleanly."
+  },
+  "0004000000033500": {
+    "slug": "g_aqee",
+    "title_id": "000500003D000335",
+    "name": "The Legend of Zelda Ocarina of Time 3D",
+    "product": "WUP-N-AQEE",
+    "folder": "The_Legend_of_Zelda_Ocarina_of_Time_3D",
+    "mixed": true,
+    "edition": "North America",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware. Plays smoothly with native Right-Stick Free Camera (L + R + D-Pad adjusts sensitivity and axes)."
+  },
+  "0004000000033600": {
+    "slug": "g_aqep",
+    "title_id": "000500003D000336",
+    "name": "The Legend of Zelda Ocarina of Time 3D",
+    "product": "WUP-N-AQEP",
+    "folder": "The_Legend_of_Zelda_Ocarina_of_Time_3D",
+    "mixed": true,
+    "edition": "Europe",
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware (European edition). Includes native Right-Stick Free Camera (L + R + D-Pad adjusts sensitivity and axes)."
+  },
+  "0004000000125500": {
+    "slug": "g_ajre",
+    "title_id": "000500003D001255",
+    "name": "The Legend of Zelda Majora's Mask 3D",
+    "product": "WUP-N-AJRE",
+    "folder": "The_Legend_of_Zelda_Majora_s_Mask_3D",
+    "mixed": true,
+    "status": "Plays",
+    "note": "Verified on real Wii U hardware. Playable with Right Stick and ZL/ZR Circle Pad Pro camera controls."
+  }
 }
