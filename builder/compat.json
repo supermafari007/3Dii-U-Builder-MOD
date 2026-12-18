@@ -92,6 +92,11 @@
       "status": "Plays",
       "note": "Verified on real Wii U hardware. Plays smoothly without notable issues."
     },
+    "0004000000055400": {
+      "name": "Rabbids Rumble",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Plays smoothly without notable issues."
+    },
     "0004000000055F00": {
       "name": "Luigi's Mansion: Dark Moon",
       "status": "Plays",
@@ -221,6 +226,11 @@
       "name": "Pokémon Art Academy",
       "status": "Limited",
       "note": "Tested on real Wii U: freezes right after entering the player name."
+    },
+    "00040000000D6B00": {
+      "name": "Batman: Arkham Origins Blackgate",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Playable with minor graphical or performance issues."
     },
     "00040000000E7F00": {
       "name": "Skylanders SWAP Force",
@@ -544,6 +554,11 @@
       "status": "Plays",
       "note": "Verified on real Wii U hardware. First game plays well at 20-30 fps; second game crashes on launch."
     },
+    "00040000001AA900": {
+      "name": "Dragon Ball Fusions",
+      "status": "Plays",
+      "note": "Verified on real Wii U hardware. Plays smoothly without notable issues."
+    },
     "00040000001AF800": {
       "name": "Hey! Pikmin",
       "status": "Plays",
@@ -649,6 +664,68 @@
       "name": "Xenoblade Chronicles 3D",
       "status": "Plays",
       "note": "Verified on real Wii U hardware. Boots and plays, though framerate remains around 15 FPS."
+    },
+    "0004000000055E00": {
+      "name": "Pokémon Y",
+      "status": "Plays",
+      "note": "Playable with issues on Wii U: playable through most of the story with occasional crashes and battle texture glitches.",
+      "pid_codes": [
+        "EK2E"
+      ]
+    },
+    "00040000000E5C00": {
+      "name": "Shin Megami Tensei IV",
+      "status": "Plays",
+      "note": "Playable with issues on Wii U: loads main menu and intro; may crash after entering name or after battles.",
+      "pid_codes": [
+        "AMXE"
+      ]
+    },
+    "0004000000194400": {
+      "name": "Conveni Dream",
+      "status": "Plays",
+      "note": "Plays well on Wii U (requires seeddb.bin for encrypted CIA).",
+      "pid_codes": [
+        "JK5E"
+      ]
+    },
+    "0004000000066C00": {
+      "name": "Pokémon Rumble Blast",
+      "status": "Limited",
+      "note": "Freezes during the opening sequence on Wii U.",
+      "pid_codes": [
+        "ACCE"
+      ]
+    },
+    "000400000006D600": {
+      "name": "Cars 2",
+      "status": "Limited",
+      "note": "Missing polygons/graphics and frequent crashes before gameplay on Wii U.",
+      "pid_codes": [
+        "AAZE"
+      ]
+    },
+    "000400000007E900": {
+      "name": "TEKKEN 3D PRIME EDITION",
+      "status": "Limited",
+      "note": "Black screen on startup on Wii U.",
+      "pid_codes": [
+        "ATKE"
+      ]
+    },
+    "00040000000AFC00": {
+      "name": "Digimon World Re:Digitize Decode",
+      "status": "Limited",
+      "note": "Crashes shortly after startup on Wii U."
+    },
+    "00040000000FC600": {
+      "name": "Bravely Default",
+      "status": "Limited",
+      "note": "Crashes shortly after startup on Wii U.",
+      "pid_codes": [
+        "BTRE",
+        "AFFJ"
+      ]
     }
   },
   "_cemu": {
