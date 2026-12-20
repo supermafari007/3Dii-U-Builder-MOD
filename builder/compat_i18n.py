@@ -1218,3 +1218,57 @@ for _lang, _entries in {
     },
 }.items():
     COMPAT_NOTES_BY_LANG.setdefault(_lang, {}).update(_entries)
+
+
+# Added in v2.3.1 (Dec 19, 2026 official playtest reports)
+for _lang, _entries in {
+    'es': {
+        ('wiiu', '0004000000149E00'): 'Funciona muy bien en Wii U (~40 FPS).',
+        ('wiiu', '000400000007B000'): 'Funciona muy bien en Wii U; la cámara del GamePad funciona perfectamente (requiere el libro AR original o impreso para jugar).',
+        ('wiiu', '0004000000067600'): 'Se cierra al iniciar en Wii U con error «No recompiled code at 0x00128ef3».',
+        ('wiiu', '0004000000075100'): 'No arranca en Wii U (error «No recompiled code»).',
+    },
+    'en': {
+        ('wiiu', '0004000000149E00'): 'Plays great on Wii U (~40 FPS).',
+        ('wiiu', '000400000007B000'): 'Plays great on Wii U; the GamePad camera works properly (requires the original or printed AR booklet to play).',
+        ('wiiu', '0004000000067600'): "Crashes on startup on Wii U with 'No recompiled code at 0x00128ef3'.",
+        ('wiiu', '0004000000075100'): "Does not boot on Wii U ('No recompiled code' error).",
+    },
+    'pt': {
+        ('wiiu', '0004000000149E00'): 'Funciona muito bem no Wii U (~40 FPS).',
+        ('wiiu', '000400000007B000'): 'Funciona muito bem no Wii U; a câmera do GamePad funciona perfeitamente (requer o livro AR original ou impresso para jogar).',
+        ('wiiu', '0004000000067600'): "Fecha ao iniciar no Wii U com erro 'No recompiled code at 0x00128ef3'.",
+        ('wiiu', '0004000000075100'): "Não inicia no Wii U (erro 'No recompiled code').",
+    },
+    'fr': {
+        ('wiiu', '0004000000149E00'): 'Fonctionne très bien sur Wii U (~40 FPS).',
+        ('wiiu', '000400000007B000'): 'Fonctionne très bien sur Wii U ; la caméra du GamePad fonctionne parfaitement (nécessite le livret AR original ou imprimé).',
+        ('wiiu', '0004000000067600'): "Plante au démarrage sur Wii U avec l'erreur « No recompiled code at 0x00128ef3 ».",
+        ('wiiu', '0004000000075100'): 'Ne démarre pas sur Wii U (erreur « No recompiled code »).',
+    },
+    'de': {
+        ('wiiu', '0004000000149E00'): 'Läuft sehr gut auf Wii U (~40 FPS).',
+        ('wiiu', '000400000007B000'): 'Läuft sehr gut auf Wii U; die GamePad-Kamera funktioniert einwandfrei (benötigt das originale oder gedruckte AR-Heft).',
+        ('wiiu', '0004000000067600'): "Stürzt beim Start auf Wii U mit 'No recompiled code at 0x00128ef3' ab.",
+        ('wiiu', '0004000000075100'): "Startet nicht auf Wii U ('No recompiled code'-Fehler).",
+    },
+    'it': {
+        ('wiiu', '0004000000149E00'): 'Funziona molto bene su Wii U (~40 FPS).',
+        ('wiiu', '000400000007B000'): 'Funziona molto bene su Wii U; la fotocamera del GamePad funziona perfettamente (richiede il libretto AR originale o stampato).',
+        ('wiiu', '0004000000067600'): "Va in crash all'avvio su Wii U con errore 'No recompiled code at 0x00128ef3'.",
+        ('wiiu', '0004000000075100'): "Non si avvia su Wii U (errore 'No recompiled code').",
+    },
+    'nl': {
+        ('wiiu', '0004000000149E00'): 'Werkt uitstekend op Wii U (~40 FPS).',
+        ('wiiu', '000400000007B000'): 'Werkt uitstekend op Wii U; de GamePad-camera werkt prima (vereist het originele of geprinte AR-boekje).',
+        ('wiiu', '0004000000067600'): "Crasht bij opstarten op Wii U met 'No recompiled code at 0x00128ef3'.",
+        ('wiiu', '0004000000075100'): "Start niet op Wii U ('No recompiled code'-fout).",
+    },
+    'ja': {
+        ('wiiu', '0004000000149E00'): 'Wii Uで快適に動作します（約40 FPS）。',
+        ('wiiu', '000400000007B000'): 'Wii Uで快適に動作し、GamePadのカメラも正常に使えます（プレイにはARブック原本または印刷版が必要）。',
+        ('wiiu', '0004000000067600'): 'Wii Uでは起動時に「No recompiled code at 0x00128ef3」でクラッシュします。',
+        ('wiiu', '0004000000075100'): 'Wii Uでは起動しません（「No recompiled code」エラー）。',
+    },
+}.items():
+    COMPAT_NOTES_BY_LANG.setdefault(_lang, {}).update(_entries)

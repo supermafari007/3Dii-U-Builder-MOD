@@ -726,6 +726,35 @@
         "BTRE",
         "AFFJ"
       ]
+    },
+    "0004000000149E00": {
+      "name": "KORG DSN-12",
+      "status": "Plays",
+      "note": "Plays great on Wii U (~40 FPS)."
+    },
+    "000400000007B000": {
+      "name": "Spirit Camera: The Cursed Memoir",
+      "status": "Plays",
+      "note": "Plays great on Wii U; the GamePad camera works properly (requires the original or printed AR booklet to play).",
+      "pid_codes": [
+        "ALCE"
+      ]
+    },
+    "0004000000067600": {
+      "name": "Rhythm Thief & the Emperor's Treasure",
+      "status": "Limited",
+      "note": "Crashes on startup on Wii U with 'No recompiled code at 0x00128ef3'.",
+      "pid_codes": [
+        "ARTE"
+      ]
+    },
+    "0004000000075100": {
+      "name": "Heroes of Ruin",
+      "status": "Limited",
+      "note": "Does not boot on Wii U ('No recompiled code' error).",
+      "pid_codes": [
+        "AH6E"
+      ]
     }
   },
   "_cemu": {
