@@ -2,6 +2,7 @@
 
 Questions come up inside the window one at a time: a choice that asks several things is a generator that yields each question and is sent the
 answer (App.run_flow), and messages wait their turn in the same queue."""
+from __future__ import annotations
 import base64
 import datetime
 import json
@@ -14,21 +15,31 @@ import sys
 import tempfile
 import threading
 
-import PySide6
-if os.name == 'nt':
-    _pyside_dir = os.path.dirname(PySide6.__file__)
-    if os.path.isdir(_pyside_dir):
-        try:
-            os.add_dll_directory(_pyside_dir)
-        except Exception:
-            pass
-        os.environ['PATH'] = _pyside_dir + os.pathsep + os.environ.get('PATH', '')
-import shiboken6
-from PySide6.QtCore import QBuffer, QFileSystemWatcher, QIODevice, QObject, Property, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QIcon, QImage, QPixmap
-from PySide6.QtQml import QQmlApplicationEngine
-from PySide6.QtQuick import QQuickWindow
-from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog
+from qt_compat import IS_QT5, exec_app, shiboken, QtCore, QtGui, QtQml, QtQuick, QtWidgets
+QBuffer = QtCore.QBuffer
+QFileSystemWatcher = QtCore.QFileSystemWatcher
+QIODevice = QtCore.QIODevice
+QObject = QtCore.QObject
+Property = QtCore.Property
+QSize = QtCore.QSize
+QStandardPaths = QtCore.QStandardPaths
+Qt = QtCore.Qt
+QTimer = QtCore.QTimer
+QUrl = QtCore.QUrl
+Signal = QtCore.Signal
+Slot = QtCore.Slot
+QColor = QtGui.QColor
+QFont = QtGui.QFont
+QFontDatabase = QtGui.QFontDatabase
+QGuiApplication = QtGui.QGuiApplication
+QIcon = QtGui.QIcon
+QImage = QtGui.QImage
+QPixmap = QtGui.QPixmap
+QQmlApplicationEngine = QtQml.QQmlApplicationEngine
+QQuickWindow = QtQuick.QQuickWindow
+QApplication = QtWidgets.QApplication
+QFileDialog = QtWidgets.QFileDialog
+QInputDialog = QtWidgets.QInputDialog
 
 import covers
 import credits
@@ -471,7 +482,7 @@ def draw_icon(size):
 
 
 def theme():
-    families = set(QFontDatabase.families())
+    families = set(QFontDatabase().families() if IS_QT5 else QFontDatabase.families())
     body = next((f for f in ('Segoe UI Variable Text', 'Segoe UI', 'Cantarell', 'Noto Sans') if f in families), '')
     display = next((f for f in ('Segoe UI Variable Display', 'Segoe UI', 'Cantarell') if f in families), body)
     # the Wii U Menu's glass: grey cards with a curved gloss, grey text, cyan for chosen and red for missing; dark is the same glass inverted
@@ -694,7 +705,8 @@ class App(QObject):
         self.updateEvent.connect(self.update_event)
         self.auto_check = QTimer(self, singleShot=True, interval=2500)  # runs in background shortly after startup without slowing launch
         self.auto_check.timeout.connect(lambda: self.check_update(False))
-        QGuiApplication.styleHints().colorSchemeChanged.connect(self.apply_theme)  # "system" follows Windows switching while the window is open
+        if hasattr(QGuiApplication.styleHints(), 'colorSchemeChanged'):
+            QGuiApplication.styleHints().colorSchemeChanged.connect(self.apply_theme)  # "system" follows Windows switching while the window is open
         self.apply_theme()
         self.coverReady.connect(self.cover_ready)
         self.releaseReady.connect(self.release_ready)
@@ -2058,12 +2070,23 @@ class App(QObject):
     def apply_theme(self, *_):
         """asks Qt for the chosen scheme, so the native title bar follows it too; Unknown hands "system" back to Windows"""
         hints, mode = QGuiApplication.styleHints(), self._s['themeMode']
-        asked = {'dark': Qt.ColorScheme.Dark, 'light': Qt.ColorScheme.Light}.get(mode, Qt.ColorScheme.Unknown)
-        if getattr(self, 'asked', None) != asked:  # setColorScheme signals colorSchemeChanged, which calls this again
-            self.asked = asked
-            hints.setColorScheme(asked)
-        # the mode, not colorScheme() alone: a platform without schemes (offscreen) ignores the request
-        self.set(dark=mode == 'dark' or mode == 'system' and hints.colorScheme() == Qt.ColorScheme.Dark)
+        if hasattr(Qt, 'ColorScheme') and hasattr(hints, 'setColorScheme'):
+            asked = {'dark': Qt.ColorScheme.Dark, 'light': Qt.ColorScheme.Light}.get(mode, Qt.ColorScheme.Unknown)
+            if getattr(self, 'asked', None) != asked:  # setColorScheme signals colorSchemeChanged, which calls this again
+                self.asked = asked
+                hints.setColorScheme(asked)
+            # the mode, not colorScheme() alone: a platform without schemes (offscreen) ignores the request
+            self.set(dark=mode == 'dark' or mode == 'system' and hints.colorScheme() == Qt.ColorScheme.Dark)
+        else:
+            sys_dark = True
+            if WIN and mode == 'system':
+                try:
+                    import winreg
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize') as k:
+                        sys_dark = (winreg.QueryValueEx(k, 'AppsUseLightTheme')[0] == 0)
+                except Exception:
+                    sys_dark = True
+            self.set(dark=(mode == 'dark') or (mode == 'system' and sys_dark))
 
     # ---- choosing
     def open_dump(self, path):
@@ -3709,7 +3732,8 @@ class App(QObject):
 
 def window_qml(layout):
     """the window the settings' layout asks for: the simple one, or the modern one"""
-    return QUrl.fromLocalFile(os.path.join(HERE, 'ui', 'Simple.qml' if layout == 'simple' else 'Main.qml'))
+    main_file = 'Main_qt5.qml' if IS_QT5 else 'Main.qml'
+    return QUrl.fromLocalFile(os.path.join(HERE, 'ui', 'Simple.qml' if (layout == 'simple' and not IS_QT5) else main_file))
 
 
 def place(win):
@@ -3740,14 +3764,26 @@ def create(argv=None):
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('3DiiU.Builder.MOD.2.1')
         except Exception:
             pass
-    QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    if IS_QT5:
+        try:
+            QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+            QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+        except Exception:
+            pass
+    try:
+        QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    except Exception:
+        pass
     qt = QApplication(argv or sys.argv)
     qt.setApplicationName(APP)
-    _families = set(QFontDatabase.families())
+    try:
+        _families = set(QFontDatabase().families() if IS_QT5 else QFontDatabase.families())
+    except Exception:
+        _families = set()
     _ui_font = next((f for f in ('Segoe UI Variable Text', 'Segoe UI', 'Bahnschrift', 'Noto Sans') if f in _families), '')
     if _ui_font:
         fnt = QFont(_ui_font, 10)
-        fnt.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+        fnt.setStyleStrategy(QFont.PreferAntialias)
         qt.setFont(fnt)
     app_icon = _build_app_icon()
     qt.setWindowIcon(app_icon)
@@ -3758,16 +3794,16 @@ def create(argv=None):
     engine.rootContext().setContextProperty('T', theme())
     logo_file = os.path.join(HERE, 'logo_256.png')
     engine.rootContext().setContextProperty('appIcon', QUrl.fromLocalFile(logo_file).toString() if os.path.isfile(logo_file) else png_url(draw_icon(512)))
-    engine.load(QUrl.fromLocalFile(os.path.join(HERE, 'ui', 'Main.qml')))
+    engine.load(window_qml('modern'))
     if not engine.rootObjects():  # the saved layout's window didn't load: the modern one, so the app always shows one
         state.st['layout'] = 'modern'
         save_settings(state.st)
         engine.load(window_qml('modern'))
     for win in engine.rootObjects():  # its first frame on screen is when it has really been shown (App.windowShown)
-        quick = shiboken6.wrapInstance(shiboken6.getCppPointer(win)[0], QQuickWindow)
+        quick = shiboken.wrapInstance(shiboken.getCppPointer(win)[0], QQuickWindow)
         quick.setIcon(app_icon)
         # it comes at every frame, from the render thread: windowShown ends the connection at the first
-        state.frames = quick.frameSwapped.connect(state.windowShown, Qt.ConnectionType.QueuedConnection)
+        state.frames = quick.frameSwapped.connect(state.windowShown, Qt.QueuedConnection)
     return qt, engine, state
 
 
@@ -3794,6 +3830,6 @@ def run():
     # One that is showing and has still drawn nothing is broken, and is left unconfirmed: updater sets that version aside.
     qt.aboutToQuit.connect(state.stop_for_close)  # not a swap: the new window is shown before the old one closes
     QTimer.singleShot(10000, lambda: None if not engine.rootObjects() or engine.rootObjects()[-1].isExposed() else state.windowShown())
-    code = qt.exec()
+    code = exec_app(qt)
     del engine  # before the App it shows, or its bindings read a gone app on the way out
     return code

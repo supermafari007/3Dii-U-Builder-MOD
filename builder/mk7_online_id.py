@@ -7,6 +7,7 @@ and Friends PRUDP v0 LoginEx, and packs content/mk7_online_id.bin (512 bytes) fo
 If the build PC is offline, packs the fresh credentials with pid=0 so the Wii U runtime completes
 registration automatically on first online login.
 """
+from __future__ import annotations
 import base64
 import datetime
 import hashlib

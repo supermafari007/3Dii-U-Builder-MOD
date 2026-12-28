@@ -1,4 +1,5 @@
 """Multi-language i18n (ES, EN, PT, FR, DE, IT, NL, JA) with automatic OS language detection (English fallback)."""
+from __future__ import annotations
 import ctypes
 import locale
 import os
@@ -53,7 +54,8 @@ def detect_windows_language() -> str:
             pass
     # Cross-platform Qt QLocale (works reliably on macOS, Linux, and Windows)
     try:
-        from PySide6.QtCore import QLocale
+        from qt_compat import QtCore
+        QLocale = QtCore.QLocale
         for candidate in list(QLocale.system().uiLanguages()) + [QLocale.system().name()]:
             prefix = (candidate or '').lower().replace('-', '_').split('_')[0]
             if prefix in SUPPORTED_LANGS:

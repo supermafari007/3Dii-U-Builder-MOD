@@ -333,14 +333,14 @@ def coroutine_switches(game_dir):
     def stores_lr(w):  # stmia r0 or r0!, {..., lr}
         return w >> 28 == 0xE and (w & 0x0FFF0000) in (0x08A00000, 0x08800000) and w & 1 << 14
 
-    @functools.cache
+    @functools.lru_cache(maxsize=None)
     def is_setjmp(a):
         """r0's buffer gets lr, and sp, in the function's first three instructions"""
         head = words[(a - base) // 4:(a - base) // 4 + 3]
         return len(head) == 3 and stores_lr(head[0]) and any(w in (0xE480D004, 0xE580D000)  # str sp, [r0], #4 or str sp, [r0]
                                                             or (stores_lr(w) and w & 1 << 13) for w in head)  # or sp in the stm
 
-    @functools.cache
+    @functools.lru_cache(maxsize=None)
     def is_longjmp(a):
         """sp and lr come back from memory, then bx lr, in the function's first 20 instructions"""
         body = words[(a - base) // 4:(a - base) // 4 + 20]
@@ -760,7 +760,7 @@ def build_game_code(g, args):
     # Use captured geometry and the current dump's discovered programs when no GPU program matches the draw.
     # The asset log may belong to a previous build unless discovery ran on this Game instance.
     gsl = sorted(f for f in glob.glob(g.dir + '/shader_logs/*.gsl') if os.path.basename(f) != 'dvlb.gsl')
-    if g.asset_geometry and os.path.getsize(g.asset_geometry):
+    if g.asset_geometry and os.path.isfile(g.asset_geometry) and os.path.getsize(g.asset_geometry):
         gsl.append(g.asset_geometry)
     from_gsx = f'{obj_dir}/from_gsx.gsl'
     if os.path.exists(from_gsx):

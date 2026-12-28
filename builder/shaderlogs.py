@@ -94,7 +94,7 @@ def vs_record(entry, code, swz, tail):
 
 
 # ---------------------------------------------------------------- the game's own files
-@functools.cache
+@functools.lru_cache(maxsize=None)
 def _dvlb_tool():
     """tools/dvlb_to_log.py, for its romfs listing and its unpackers"""
     spec = importlib.util.spec_from_file_location('dvlb_to_log', os.path.join(ROOT, 'tools', 'dvlb_to_log.py'))

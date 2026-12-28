@@ -137,7 +137,7 @@ class Mod:
                 prefix = root + '/' if root else ''
         self.files = {n[len(prefix):]: n for n in names if n.startswith(prefix)}
         self.romfs = {k[len('romfs/'):]: v for k, v in self.files.items() if k.lower().startswith('romfs/')}
-        top = {k.lower().removeprefix('exefs/'): v for k, v in self.files.items()}  # member names, as open() takes them
+        top = {(k.lower()[6:] if k.lower().startswith('exefs/') else k.lower()): v for k, v in self.files.items()}  # member names, as open() takes them
         self.codes = [top[n] for n in CODE if n in top]  # a whole code.bin goes on before a patch to it, as Luma does
         self.code = self.codes[0] if self.codes else None
         self.exheader = top.get('exheader.bin')

@@ -7,6 +7,7 @@ Includes:
 - USB & SD drive detection and chunked copy to /install
 - Android device detection (ADB + Windows MTP Shell + manual folder) and copy to /install
 """
+from __future__ import annotations
 import ctypes
 import html
 import http.server

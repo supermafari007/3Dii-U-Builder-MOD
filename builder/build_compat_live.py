@@ -1,4 +1,5 @@
 """Generates builder/compat_live.json for OTA compatibility list updates (no Builder reinstall required)."""
+from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import os

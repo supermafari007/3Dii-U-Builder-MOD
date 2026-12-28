@@ -181,8 +181,8 @@ def bundle_engine(engine):
 def make_icon(path):
     """the window's icon as a Windows .ico or macOS .icns"""
     os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-    from PySide6.QtGui import QGuiApplication
-    QGuiApplication(['make_app'])
+    from qt_compat import QtGui
+    QtGui.QGuiApplication(['make_app'])
     import gui
     if WINDOWS:
         from PIL import Image
@@ -214,7 +214,8 @@ def runtime_dir(app):
                 if os.path.isdir(os.path.join(p, 'PySide6')):
                     return os.path.normpath(p)
         return os.path.join(app, 'Contents', 'Frameworks')
-    return os.path.join(app, '_internal')
+    internal = os.path.join(app, '_internal')
+    return internal if os.path.isdir(internal) else app
 
 
 def engine_dir(app):
@@ -442,9 +443,10 @@ def stage_qt_runtime(app):
     shipped by PySide6. On Windows, that can make Qt6Core fail to load with
     ERROR_PROC_NOT_FOUND even though every bundled file is present.
     """
-    import PySide6
-    source = os.path.dirname(PySide6.__file__)
-    target = os.path.join(app, '_internal')
+    from qt_compat import QT_LIB, IS_QT5
+    qt_mod = __import__(QT_LIB)
+    source = os.path.dirname(qt_mod.__file__)
+    target = runtime_dir(app)
     for name in ('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll', 'msvcp140_codecvt_ids.dll'):
         src = os.path.join(source, name)
         if os.path.isfile(src):
@@ -466,17 +468,19 @@ def stage_qml_runtime(app):
     empty. The frozen app then exits before showing a window (QtQuick missing).
     Keep only QtQml and QtQuick, matching prune()'s runtime policy.
     """
-    import PySide6
-    package_dir = os.path.dirname(PySide6.__file__)
-    source = os.path.join(HERE, 'qml_runtime') if WINDOWS else ''
+    from qt_compat import QT_LIB, IS_QT5
+    qt_mod = __import__(QT_LIB)
+    package_dir = os.path.dirname(qt_mod.__file__)
+    source = os.path.join(HERE, 'qml_runtime') if (WINDOWS and not IS_QT5) else ''
     if not all(os.path.isdir(os.path.join(source, name)) for name in ('QtQml', 'QtQuick')):
         source = next((c for c in (os.path.join(package_dir, 'qml'), os.path.join(package_dir, 'Qt', 'qml'))
                        if all(os.path.isdir(os.path.join(c, name)) for name in ('QtQml', 'QtQuick'))), '')
     qt_dir = package_dir
-    qt_target = os.path.join(runtime_dir(app), 'PySide6', 'Qt') if MAC else os.path.join(runtime_dir(app), 'PySide6')
+    qt_target = os.path.join(runtime_dir(app), QT_LIB, 'Qt') if MAC else os.path.join(runtime_dir(app), QT_LIB)
     target = os.path.join(qt_target, 'qml')
     os.makedirs(target, exist_ok=True)
-    for name in ('QtQml', 'QtQuick'):
+    qml_mods = ('QtQml', 'QtQuick', 'QtQuick.2', 'QtGraphicalEffects', 'Qt') if IS_QT5 else ('QtQml', 'QtQuick')
+    for name in qml_mods:
         src, dst = os.path.join(source, name), os.path.join(target, name)
         if os.path.isdir(src):
             shutil.rmtree(dst, ignore_errors=True)
@@ -486,6 +490,7 @@ def stage_qml_runtime(app):
     # QML plugins import Qt libraries dynamically; PyInstaller does not see those
     # imports when it scans Python modules. Copy the Qt DLL dependency closure.
     import pefile
+    qt_prefix = 'qt5' if IS_QT5 else 'qt6'
     pending = [os.path.join(root, name) for root, _, files in os.walk(target) for name in files if name.lower().endswith('.dll')]
     checked = set()
     while pending:
@@ -501,7 +506,7 @@ def stage_qml_runtime(app):
         except (OSError, pefile.PEFormatError):
             continue
         for name in imports:
-            if not name.lower().startswith('qt6') or not name.lower().endswith('.dll'):
+            if not name.lower().startswith(qt_prefix) or not name.lower().endswith('.dll'):
                 continue
             dst = os.path.join(qt_target, name)
             if not os.path.isfile(dst):
@@ -539,17 +544,21 @@ def release_tag(argv, version):
 def main():
     import PyInstaller.__main__
     import gui
+    from qt_compat import QT_LIB, IS_QT5
+    is_legacy = (WINDOWS and IS_QT5) or ('--legacy' in sys.argv)
+    out_dir = os.path.join(HERE, 'dist_legacy') if is_legacy else OUT
+    work_dir = os.path.join(HERE, 'build_app_legacy') if is_legacy else WORK
     release = release_tag(sys.argv, gui.VERSION)
     with open(os.path.join(HERE, 'compat.json'), encoding='utf-8') as f:
         loose = unconfirmed(json.load(f), os.path.join(ROOT, 'games'))
     if loose:
         sys.exit('Complete in compat.json, but with no confirmed shader list (shaderlogs.py --confirm): ' + ', '.join(loose))
-    os.makedirs(WORK, exist_ok=True)
-    ico = os.path.join(WORK, 'icon.ico' if WINDOWS else ('icon.icns' if MAC else 'icon.png'))
+    os.makedirs(work_dir, exist_ok=True)
+    ico = os.path.join(work_dir, 'icon.ico' if WINDOWS else ('icon.icns' if MAC else 'icon.png'))
     make_icon(ico)
     app_name = (NAME + '.app') if MAC else NAME
-    args = [os.path.join(HERE, 'app.py'), '--name', NAME, '--windowed', '--onedir', '--noconfirm', '--clean', '--distpath', OUT,
-            '--workpath', WORK, '--specpath', WORK, '--icon', ico, '--paths', HERE,
+    args = [os.path.join(HERE, 'app.py'), '--name', NAME, '--windowed', '--onedir', '--noconfirm', '--clean', '--distpath', out_dir,
+            '--workpath', work_dir, '--specpath', work_dir, '--icon', ico, '--paths', HERE,
             '--add-data', f'{os.path.join(HERE, "ui")}{os.pathsep}ui',
             '--add-data', f'{os.path.join(HERE, "compat.json")}{os.pathsep}.',
             '--add-data', f'{os.path.join(HERE, "catalog_3ds.json")}{os.pathsep}.',
@@ -560,7 +569,9 @@ def main():
             '--add-data', f'{os.path.join(HERE, "HOMEBREW_GUIDE.txt")}{os.pathsep}.',
             '--add-data', f'{os.path.join(HERE, "multiplayer-defaults.json")}{os.pathsep}.',
             '--add-data', f'{MAKEROM}{os.pathsep}bin',
-            '--collect-submodules', 'pyctr', '--hidden-import', 'gui', '--hidden-import', 'i18n', '--hidden-import', 'compat_i18n', '--hidden-import', 'compat_sync', '--hidden-import', 'covers', '--hidden-import', 'mk7_online_id', '--hidden-import', 'cia_to_decrypted_3ds', '--hidden-import', 'transfer_tools', '--hidden-import', 'jingle', '--hidden-import', 'homebrew', '--hidden-import', 'wup_update', '--hidden-import', 'multiplayer', '--hidden-import', 'aroma_support', '--hidden-import', 'ctgp7', '--hidden-import', 'romfs_builder', '--hidden-import', 'oot3d_freecam_patch', '--hidden-import', 'texpack', '--hidden-import', 'xdelta', '--hidden-import', 'modsite', '--hidden-import', 'saveedit']
+            '--collect-submodules', 'pyctr', '--hidden-import', 'qt_compat', '--hidden-import', 'gui', '--hidden-import', 'i18n', '--hidden-import', 'compat_i18n', '--hidden-import', 'compat_sync', '--hidden-import', 'covers', '--hidden-import', 'mk7_online_id', '--hidden-import', 'cia_to_decrypted_3ds', '--hidden-import', 'transfer_tools', '--hidden-import', 'jingle', '--hidden-import', 'homebrew', '--hidden-import', 'wup_update', '--hidden-import', 'multiplayer', '--hidden-import', 'aroma_support', '--hidden-import', 'ctgp7', '--hidden-import', 'romfs_builder', '--hidden-import', 'oot3d_freecam_patch', '--hidden-import', 'texpack', '--hidden-import', 'xdelta', '--hidden-import', 'modsite', '--hidden-import', 'saveedit']
+    if is_legacy:
+        args += ['--collect-data', 'certifi']
     if MAC:
         args += ['--target-architecture', 'x86_64']
     for m in SCRIPT_MODULES:
@@ -568,12 +579,14 @@ def main():
     for m in EXCLUDE:
         args += ['--exclude-module', m]
     PyInstaller.__main__.run(args)
-    shutil.rmtree(WORK, ignore_errors=True)
-    app = os.path.join(OUT, app_name)
+    shutil.rmtree(work_dir, ignore_errors=True)
+    app = os.path.join(out_dir, app_name)
     runtime = runtime_dir(app)
+    meta_dir = os.path.join(app, '_internal') if (WINDOWS and not os.path.isdir(os.path.join(app, '_internal'))) else runtime
+    os.makedirs(meta_dir, exist_ok=True)
     if WINDOWS:
         stage_qt_runtime(app)
-    qt_runtime = os.path.join(runtime, 'PySide6', 'Qt') if MAC else os.path.join(runtime, 'PySide6')
+    qt_runtime = os.path.join(runtime, QT_LIB, 'Qt') if MAC else os.path.join(runtime, QT_LIB)
     freed = prune(qt_runtime)
     stage_qml_runtime(app)
     if MAC and os.path.isdir(os.path.join(app, 'Contents', 'Resources', 'PySide6', 'Qt')):
@@ -594,13 +607,13 @@ def main():
     leaked = user_files.bundled(app)
     if leaked:  # keys and console dumps are each user's own: an app carrying one must never ship
         sys.exit('The app holds files only a user may supply, so it was not packed:\n  ' + '\n  '.join(leaked))
-    shutil.copyfile(os.path.join(engine_dir(app), 'stamp.txt'), os.path.join(runtime, 'stamp.txt'))  # app.py: one version, not two mixed
+    shutil.copyfile(os.path.join(engine_dir(app), 'stamp.txt'), os.path.join(meta_dir, 'stamp.txt'))  # app.py: one version, not two mixed
     # Remove invalid Windows bfd-plugin libdep.a before counting files.txt and zipping
     bad_libdep = os.path.join(engine_dir(app), 'devkitpro', 'devkitPPC', 'lib', 'bfd-plugins', 'libdep.a')
     if os.path.exists(bad_libdep):
         os.remove(bad_libdep)
     if release:  # updater.py: the release this app is, which an older app checks before it takes it
-        with open(os.path.join(runtime, 'release.txt'), 'w') as f:
+        with open(os.path.join(meta_dir, 'release.txt'), 'w') as f:
             f.write(release)
     if MAC:
         import plistlib
@@ -616,38 +629,41 @@ def main():
                 plistlib.dump(pl, pf)
         sign_macos_app(app)
     files = sum(len(fs) for _, _, fs in os.walk(app)) + 1  # and files.txt, which app.py checks by that a tester unzipped the whole app
-    with open(os.path.join(runtime, 'files.txt'), 'w') as f:
+    with open(os.path.join(meta_dir, 'files.txt'), 'w') as f:
         f.write(str(files))
     if MAC:
         sign_macos_app(app)
         actual_files = sum(len(fs) for _, _, fs in os.walk(app))
         if actual_files != files:
-            with open(os.path.join(runtime, 'files.txt'), 'w') as f:
+            with open(os.path.join(meta_dir, 'files.txt'), 'w') as f:
                 f.write(str(actual_files))
             sign_macos_app(app)
         sign_macos_app(app, verify=True)
-    for old in glob.glob(os.path.join(OUT, '*.zip')):  # one zip, this build's
+    for old in glob.glob(os.path.join(out_dir, '*.zip')):  # one zip, this build's
         os.remove(old)
     # a release's zip is named after its tag, which is how the updater knows the build (updater.NAMED), with no spaces for GitHub to change
     ver_clean = gui.VERSION.replace(' MOD', '').strip()
     if MAC:
         import subprocess
-        zip_path = os.path.join(OUT, f'3Dii-U-Builder-MOD-{ver_clean}-macOS.zip')
+        zip_path = os.path.join(out_dir, f'3Dii-U-Builder-MOD-{ver_clean}-macOS.zip')
         subprocess.run(['/usr/bin/ditto', '-c', '-k', '--keepParent', app, zip_path], check=True)
         print(f'for updater (macOS zip): {zip_path} ({os.path.getsize(zip_path) >> 20} MB)')
-        dmg_path = os.path.join(OUT, f'3Dii-U Builder MOD {ver_clean} macOS.dmg')
+        dmg_path = os.path.join(out_dir, f'3Dii-U Builder MOD {ver_clean} macOS.dmg')
         make_macos_dmg(app, dmg_path, f'{NAME} {ver_clean}')
         print(f'macOS installer (.dmg): {dmg_path} ({os.path.getsize(dmg_path) >> 20} MB)')
     elif LINUX:
-        z = shutil.make_archive(os.path.join(OUT, f'3Dii-U-Builder-MOD-{ver_clean}-Linux'), 'zip', OUT, app_name)
+        z = shutil.make_archive(os.path.join(out_dir, f'3Dii-U-Builder-MOD-{ver_clean}-Linux'), 'zip', out_dir, app_name)
         print(f'for updater (Linux zip): {z} ({os.path.getsize(z) >> 20} MB)')
         if shutil.which('dpkg-deb'):
-            deb_path = os.path.join(OUT, f'3Dii-U-Builder-MOD-{ver_clean}-amd64.deb')
+            deb_path = os.path.join(out_dir, f'3Dii-U-Builder-MOD-{ver_clean}-amd64.deb')
             make_linux_deb(app, deb_path, ver_clean, os.path.join(HERE, 'logo_emblem.png'))
             print(f'Linux installer (.deb): {deb_path} ({os.path.getsize(deb_path) >> 20} MB)')
     else:
-        zip_name = release.replace('builder-', '3Dii-U-Builder-', 1) if release.startswith('builder-') else f'{NAME} {ver_clean}'
-        z = shutil.make_archive(os.path.join(OUT, zip_name), 'zip', OUT, app_name)
+        if is_legacy:
+            zip_name = f'{NAME} {ver_clean} Windows-Legacy'
+        else:
+            zip_name = release.replace('builder-', '3Dii-U-Builder-', 1) if release.startswith('builder-') else f'{NAME} {ver_clean}'
+        z = shutil.make_archive(os.path.join(out_dir, zip_name), 'zip', out_dir, app_name)
         print(f'for testers: {z} ({os.path.getsize(z) >> 20} MB)')
 
 

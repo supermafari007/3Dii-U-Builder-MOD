@@ -45,10 +45,12 @@ EXE = (os.path.join('Contents', 'MacOS', TOP_NAME) if sys.platform == 'darwin'
 TAG = re.compile(r'builder-([0-9]+(?:\.[0-9]+)*)(?:-[a-z]+)?-([0-9]{4})-([0-9]{2})-([0-9]{2})(?:\.([0-9]+))?')
 SEMVER_TAG = re.compile(r'v([0-9]+\.[0-9]+\.[0-9]+)(?:[-_]?mod)?', re.IGNORECASE)
 DIGEST = re.compile(r'sha256:([0-9a-f]{64})')
+_IS_WIN_LEGACY = (os.name == 'nt' and sys.version_info < (3, 9))
 ASSET = re.compile(
     r'3Dii[-. ]U[-. ]Builder.*macOS.*\.zip' if sys.platform == 'darwin'
     else (r'3Dii[-. ]U[-. ]Builder.*Linux.*\.zip' if sys.platform.startswith('linux')
-          else r'3Dii[-. ]U[-. ]Builder(?!.*(?:macOS|Linux)).*\.zip'),
+          else (r'3Dii[-. ]U[-. ]Builder.*Legacy.*\.zip' if _IS_WIN_LEGACY
+                else r'3Dii[-. ]U[-. ]Builder(?!.*(?:macOS|Linux|Legacy)).*\.zip')),
     re.IGNORECASE,
 )
 NAMED = re.compile(r'3Dii-U-Builder-(.+)\.zip')  # a zip named after its build's tag, as make_app.py names a release's

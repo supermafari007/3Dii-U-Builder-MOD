@@ -84,10 +84,20 @@ def sharp_icon(icon, size=128):
     return out
 
 
+def _qt_mods():
+    try:
+        from PySide6 import QtCore, QtGui
+        return QtCore, QtGui
+    except ImportError:
+        from PySide2 import QtCore, QtGui
+        return QtCore, QtGui
+
+
 def vc_icon_pixels(icon):
     """Each game's SMDH under Walegy's VC-inspired bands (issue #45); no game art is bundled."""
-    from PySide6.QtCore import Qt
-    from PySide6.QtGui import QImage, QPainter
+    QtCore, QtGui = _qt_mods()
+    Qt = QtCore.Qt
+    QImage, QPainter = QtGui.QImage, QtGui.QPainter
     data = bytes(channel for row in sharp_icon(icon) for pixel in row for channel in pixel)
     canvas = QImage(data, 128, 128, 128 * 3, QImage.Format_RGB888).copy()  # its own pixels: data goes when this returns
     frame = QImage(os.path.join(os.path.dirname(__file__), 'art', 'vc_icon_frame.png'))
@@ -142,7 +152,7 @@ def unpacked_shared_font(archive):
 def strip_right_3ds_flap(img, case_scan=False, source_path=''):
     """Hide the white vertical 'Nintendo 3DS' strip on the right edge of 3DS retail box covers by cropping from the right side only,
     leaving the full game illustration cleanly framed (never double-cropping images already cleaned by the Builder)."""
-    from PySide6.QtGui import QImage
+    _, QtGui = _qt_mods(); QImage = QtGui.QImage
     if img.isNull():
         return img
     if source_path:
@@ -188,8 +198,7 @@ def strip_right_3ds_flap(img, case_scan=False, source_path=''):
 def art_pixels(path, w, h, background, strip_flap=False, fill=False):
     """A picture (cover art, say) as rows of (r, g, b), scaled to fit (or fill) w x h and centred on the background. Read with Qt, which the builder
     carries; None if it can't be read."""
-    from PySide6.QtCore import Qt
-    from PySide6.QtGui import QColor, QImage, QPainter
+    QtCore, QtGui = _qt_mods(); Qt = QtCore.Qt; QColor, QImage, QPainter = QtGui.QColor, QtGui.QImage, QtGui.QPainter
     src = QImage(path)
     if src.isNull():
         return None
@@ -235,8 +244,7 @@ def console_screens(art, smdh_path, released='', case_scan=False, top_screen=Fal
     other, of which the top one shows), else its art or SMDH icon. A GameTDB cover (case_scan: 768x680, the case's front) gives the case without
     the strip with the console's name down its side, shown whole. Returns both boot textures, or None if no usable art or icon was supplied."""
     global _qt
-    from PySide6.QtCore import QRectF, Qt
-    from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage, QLinearGradient, QPainter, QPainterPath, QPen
+    QtCore, QtGui = _qt_mods(); QRectF, Qt = QtCore.QRectF, QtCore.Qt; QColor, QFont, QGuiApplication, QImage, QLinearGradient, QPainter, QPainterPath, QPen = QtGui.QColor, QtGui.QFont, QtGui.QGuiApplication, QtGui.QImage, QtGui.QLinearGradient, QtGui.QPainter, QtGui.QPainterPath, QtGui.QPen
     _qt = QGuiApplication.instance() or QGuiApplication([sys.argv[0]])
     cover = QImage(art) if art else QImage()
     if cover.isNull():
@@ -313,8 +321,7 @@ def minimal_3ds_screens(art, name, publisher='', fallback_icon=None, released=''
     """Compose the custom 3Dii-U Builder MOD Nintendo 3DS Virtual Console template for TV (1280x720) and GamePad (854x480),
     cropping any right-side Nintendo 3DS retail flap so the illustration fills the left frame cleanly."""
     global _qt
-    from PySide6.QtCore import Qt, QRectF
-    from PySide6.QtGui import QColor, QFont, QFontMetricsF, QGuiApplication, QImage, QPainter, QPainterPath
+    QtCore, QtGui = _qt_mods(); Qt, QRectF = QtCore.Qt, QtCore.QRectF; QColor, QFont, QFontMetricsF, QGuiApplication, QImage, QPainter, QPainterPath = QtGui.QColor, QtGui.QFont, QtGui.QFontMetricsF, QtGui.QGuiApplication, QtGui.QImage, QtGui.QPainter, QtGui.QPainterPath
     _qt = QGuiApplication.instance() or QGuiApplication([sys.argv[0]])
     template = QImage(THREEDS_TEMPLATE)
     if template.isNull():
@@ -407,7 +414,7 @@ class RGBRows:
 def write_art_tga(path, rows, bpp):
     """rows of (r, g, b), top first, as the TGA the Wii U Menu expects (write_tga's layout)"""
     if isinstance(rows, RGBRows) and bpp == 24:
-        from PySide6.QtGui import QImage
+        _, QtGui = _qt_mods(); QImage = QtGui.QImage
         image = rows.image.convertToFormat(QImage.Format_BGR888)
         stride, data = image.bytesPerLine(), bytes(image.constBits())
         row_bytes = rows.width * 3
@@ -432,8 +439,7 @@ PAD_W, PAD_H = 854, 480  # the GamePad's screen
 def bezel_pixels(path):
     """A picture for the GamePad where it shows no screen (gx2_backend.cpp, pad_bezel), filling 854x480 (scaled to cover it, centred, the
     overflow cut off) over black, as RGBA bytes row by row; None if it can't be read. Read with Qt, which the builder carries."""
-    from PySide6.QtCore import Qt
-    from PySide6.QtGui import QColor, QImage, QPainter
+    QtCore, QtGui = _qt_mods(); Qt = QtCore.Qt; QColor, QImage, QPainter = QtGui.QColor, QtGui.QImage, QtGui.QPainter
     src = QImage(path)
     if src.isNull():
         return None

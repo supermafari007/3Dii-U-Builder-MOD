@@ -166,7 +166,9 @@ def _vanilla_slots_from_romfs(romfs_files: dict[str, tuple[int, int]]) -> list[t
     course_ci: dict[str, str] = {}
     for p in romfs_files:
         if p.startswith("/Sound/stream/STRM_") and p.endswith(".bcstm"):
-            stem = Path(p).stem.removeprefix("STRM_")
+            stem = Path(p).stem
+            if stem.startswith("STRM_"):
+                stem = stem[5:]
             if stem.endswith(("_N", "_F")):
                 streams.setdefault(_normalize_mk7(stem[:-2]), {})[stem[-1]] = p
         elif p.startswith("/Course/") and p.endswith(".szs"):
@@ -504,7 +506,9 @@ def extract_ctgp7_pack(
                     pmap[course_msbt_id] = tid
                 else:
                     # Bonus track without Text.txt entry (e.g. Ctgp_CrystalValley -> Crystal Valley)
-                    pretty = Path(course_rel).stem.removeprefix("Ctgp_")
+                    pretty = Path(course_rel).stem
+                    if pretty.startswith("Ctgp_"):
+                        pretty = pretty[5:]
                     pretty = "".join((" " + ch if ch.isupper() else ch) for ch in pretty).strip()
                     pmap[course_msbt_id] = "LITERAL:" + pretty
 
@@ -580,7 +584,7 @@ def extract_ctgp7_pack(
         # 2) UI & Menu Music overlay (independent toggle)
         ui_overrides = 0
         for ui_rel in ui_files:
-            sub = ui_rel.removeprefix("gamefs/")
+            sub = ui_rel[7:] if ui_rel.startswith("gamefs/") else ui_rel
             romfs_target = resolve_romfs_path("/" + sub)
             if romfs_target:
                 to_extract[ui_rel] = sub
@@ -599,7 +603,7 @@ def extract_ctgp7_pack(
         # 3) Custom Karts / Tires / Gliders overlay (independent toggle)
         kart_overrides = 0
         for k_rel in kart_files:
-            sub = k_rel.removeprefix("MyStuff/Karts/")
+            sub = k_rel[14:] if k_rel.startswith("MyStuff/Karts/") else k_rel
             romfs_target = resolve_romfs_path("/" + sub)
             if romfs_target:
                 to_extract[k_rel] = sub
@@ -743,7 +747,7 @@ def extract_ctgp7_pack(
                     extra_romfs["/Sound/stream/" + fp.name] = (fp.stat().st_size, rel_host)
             # Replace Title Screen logos & title music with exact real sizes
             for ui_rel in ui_files:
-                sub = ui_rel.removeprefix("gamefs/")
+                sub = ui_rel[7:] if ui_rel.startswith("gamefs/") else ui_rel
                 romfs_target = resolve_romfs_path("/" + sub)
                 fp = dst / sub
                 if romfs_target and fp.is_file():
