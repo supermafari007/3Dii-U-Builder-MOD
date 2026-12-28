@@ -9,6 +9,7 @@ namespace wiiu::network {
 inline constexpr const char *kDefaultWebApi = "http://88.198.47.46:5000";
 struct Config {
     bool enabled = false;
+    bool lan_mode = false;
     std::string host, nickname = "auto", console_id = "auto", password;
     unsigned port = 24872;
     std::string web_api_url = kDefaultWebApi, web_api_username, network_token;
@@ -60,6 +61,8 @@ inline bool parse(const std::string &text, Config &out, std::string &error) {
         if (key == "enabled") {
             if (value != "0" && value != "1") { error = "enabled must be 0 or 1."; return false; }
             c.enabled = value == "1";
+        } else if (key == "lan_mode") {
+            c.lan_mode = (value == "1");
         } else if (key == "host") c.host = value;
         else if (key == "port") {
             if (!port_number(value, c.port)) { error = "Invalid room port."; return false; }
@@ -80,7 +83,7 @@ inline bool parse(const std::string &text, Config &out, std::string &error) {
 inline std::string serialize(const Config &c) {
     std::ostringstream s;
     s << "# Shared 3Dii U network settings. Keep account tokens private.\n"
-      << "enabled=" << (c.enabled ? 1 : 0) << "\nhost=" << c.host << "\nport=" << c.port
+      << "enabled=" << (c.enabled ? 1 : 0) << "\nlan_mode=" << (c.lan_mode ? 1 : 0) << "\nhost=" << c.host << "\nport=" << c.port
       << "\nnickname=" << c.nickname << "\nconsole_id=" << c.console_id << "\npassword=" << c.password
       << "\nchat_side=" << c.chat_side << "\nweb_api_url=" << c.web_api_url << "\nweb_api_username=" << c.web_api_username << "\nnetwork_token=" << c.network_token << '\n';
     for (const auto &[k, v] : c.extra) s << k << '=' << v << '\n';

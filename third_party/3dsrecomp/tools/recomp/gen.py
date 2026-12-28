@@ -229,6 +229,18 @@ class Analyzer:
             return self.relative_word_table(i) or self.pc_relative_jump(i)
         rm = w & 15
         if kind == 'add':
+            # libgcc ARM division skips directly to one of 32 unrolled
+            # CMP/ADC/SUBCS groups. Each group shifts the divisor one bit less.
+            if w in (0x108FF102, 0x108FF103):
+                cmp, adc, sub = ((0xE1530001, 0xE0A00000, 0x20433001) if rm == 2 else
+                                 (0xE1500001, 0xE0A22002, 0x20400001))
+                groups = [a + 8 + 12 * k for k in range(32)]
+                if all(self.img.in_text(t + 8) and
+                       self.img.read32(t) == cmp | (shift << 7) and
+                       self.img.read32(t + 4) == adc and
+                       self.img.read32(t + 8) == sub | (shift << 7)
+                       for shift, t in enumerate(reversed(groups))):
+                    return groups
             t = self.byte_table(a, rm)
             if t is not None:
                 return t
@@ -441,21 +453,33 @@ class Analyzer:
         return any(pat.search(line) for line in i.code)
 
     def byte_table(self, a, rm):
-        """GCC's compressed switch: `ldr[s]b rm, [rb, rx]` then `add pc, pc, rm, lsl #2`, the byte table at a
+        """GCC's compressed switch: byte or halfword load then `add pc, pc, rm, lsl #2`, the table at a
         literal-pool address in rb, its size from an earlier `cmp rx, #n` + `bhi`/`bcs` to the default case."""
         img = self.img
         p = img.read32(a - 4)
         if p is None or p >> 28 != 14 or (p >> 12) & 15 != rm:
             return None
+        width = 1
+        first = 2
         if (p & 0x0FF00FF0) == 0x07D00000:
             signed = False
         elif (p & 0x0FF00FF0) == 0x019000D0:
             signed = True
+        elif (p & 0x0FF00FF0) in (0x019000B0, 0x019000F0):
+            # GCC scales a halfword index by adding it to the base or itself.
+            signed = bool(p & 0x40)
+            width = 2
+            first = 3
+            rb, rx = (p >> 16) & 15, p & 15
+            add = img.read32(a - 8)
+            if rb == rx or add not in (0xE0800000 | rb << 16 | rb << 12 | rx,
+                                        0xE0800000 | rx << 16 | rx << 12 | rx):
+                return None
         else:
             return None
         rb, rx = (p >> 16) & 15, p & 15
         n = base = None
-        for back in range(2, 40):
+        for back in range(first, 40):
             q = a - 4 * back
             w = img.read32(q)
             if w is None:
@@ -472,9 +496,23 @@ class Analyzer:
             elif n is None and self.writes(q, rx):
                 return None
             if base is None and self.writes(q, rb):
-                if (w & 0x0FFFF000) != (0x059F0000 | (rb << 12)) or w >> 28 != 14:
+                if (w & 0x0F7FF000) != (0x051F0000 | (rb << 12)) or w >> 28 != 14:
                     return None
-                base = img.ro_read(q + 8 + (w & 0xFFF))
+                slot = q + 8 + ((w & 0xFFF) if w & 0x800000 else -(w & 0xFFF))
+                if (width == 2 or not w & 0x800000) and not any(
+                        lo <= q <= a < hi for lo, hi in getattr(img, 'mod_added', ())):
+                    return None
+                base = img.ro_read(slot)
+                # Injected GCC switches may live entirely in writable data.
+                # Use the initial pointer for discovery only. Keep the actual
+                # load and computed jump dynamic, including the default path.
+                if base is None and n is not None and slot not in img.volatile:
+                    for lo, hi in getattr(img, 'mod_added', ()):
+                        if lo <= q <= a < hi and lo <= slot <= hi - 4 and not slot & 3:
+                            ptr = img.read32(slot)
+                            if ptr is not None and lo <= ptr <= hi - n * width:
+                                base = ptr
+                            break
                 if base is None:
                     return None
             if n is not None and base is not None:
@@ -483,12 +521,14 @@ class Analyzer:
             return None
         targets = []
         for k in range(n):
-            s = img.seg_of(base + k)
+            addr = base + k * width
+            s = img.seg_of(addr)
             if s is None:
                 return None
-            v = s.data[base + k - s.addr]
-            if signed and v >= 0x80:
-                v -= 0x100
+            off = addr - s.addr
+            if off + width > len(s.data):
+                return None
+            v = int.from_bytes(s.data[off:off + width], 'little', signed=signed)
             t = a + 8 + 4 * v
             if not img.in_text(t):
                 return None
@@ -802,6 +842,8 @@ class Emitter:
         # mode its functions alone are generated the safe way, with every register through memory at calls and a resume point at every
         # return site, so one decoder doesn't cost the whole game the fast code.
         self.safe_ranges = []
+        self.safe_seen = {}
+        self.mod_functions = set()  # protect_mod
         self.cur_abi = False
         self.bulk_copy = True
         # Experimental dispatcher-boundary execution. This removes generated guest
@@ -809,7 +851,63 @@ class Emitter:
         self.resumable = False
 
     def is_safe(self, addr):
-        return any(lo <= (addr & ~1) < hi for lo, hi in self.safe_ranges)
+        safe = self.safe_seen.get(addr)
+        if safe is None:
+            safe = self.safe_seen[addr] = any(lo <= (addr & ~1) < hi for lo, hi in self.safe_ranges)
+        return safe
+
+    def protect_mod(self, keys):
+        """A mod's patch calls its own code from the middle of a function, with values in any register and flags it may pass on: the functions it
+        changed and its own code are generated the safe way, and keep their flags."""
+        img = self.an.img
+        changed = {a for lo, hi in img.mod_changed for a in range(lo, hi, 2)}
+        starts = {k & ~1 for k in keys}
+        todo = [k for k in keys if any(lo <= k & ~1 < hi for lo, hi in img.mod_added) or not changed.isdisjoint(self.an.explore(k)[0])]
+        ranges = list(img.mod_added)
+        while todo:
+            k = todo.pop()
+            if k in self.mod_functions:
+                continue
+            self.mod_functions.add(k)
+            insts, _ = self.an.explore(k)
+            start, th = k & ~1, k & 1
+            # The rest of a function cut in pieces returns for it, with another sp than it was entered with: it goes the same way. A branch to
+            # code that saves lr is a call to another function.
+            for a, i in insts.items():
+                follows = ([i.target] if i.kind == B else []) + ([t & ~1 for t in i.jt] if i.kind == JMP and i.jt else [])
+                # An injected ARM hook can resume the original function via
+                # ldr pc, [pc, +/-imm]. Its epilogue restores the caller's
+                # registers. Keep the dynamic load (mod data is writable),
+                # but protect its initial continuation like a direct branch.
+                if (not th and i.kind == JMP and (i.word & 0x0F7FF000) == 0x051FF000
+                        and any(lo <= a < hi for lo, hi in img.mod_added)):
+                    offset = i.word & 0xFFF
+                    slot = a + 8 + (offset if i.word & 0x800000 else -offset)
+                    dest = img.read32(slot)
+                    if dest is not None and not dest & 3 and img.in_text(dest):
+                        follows.append(dest)
+                if i.falls_through and a + i.size not in insts:
+                    follows.append(a + i.size)
+                todo += [t | th for t in follows if t != start and (t | th) in self.an.funcs and not self.an.saves_lr(t | th)]
+            end = start
+            while end in insts and (end == start or end not in starts):
+                end += insts[end].size
+            ranges.append((start, max(end, start + 2)))
+        if self.abi:  # (a resumable or safe build passes every register through memory already)
+            merged = []
+            for lo, hi in sorted(ranges + self.safe_ranges):
+                if merged and lo <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(hi, merged[-1][1]))
+                else:
+                    merged.append((lo, hi))
+            self.safe_ranges = merged
+            self.safe_seen = {}
+        print('mod: %d functions of its own or changed by it' % len(self.mod_functions))
+
+    def back(self, key, target):
+        """BACK, less what a helper outside the calling convention hands back to a function a mod changed"""
+        out = mask_regs(self.custom_out.get(target, 0)) if key in self.mod_functions else ()
+        return ' '.join('c->r[%d] = k%d;' % (r, r) for r in self.KEPT if r not in out) if out else self.BACK
 
     def has_indirect_arm_target(self, addr):
         if addr not in self.arm_forwarders:
@@ -834,6 +932,7 @@ class Emitter:
     # has it preserve (r4-r11 and sp: it keeps them in C locals). So where safe-mode code hands over to fast code, by a call or a tail jump,
     # those slots are kept across it. A target inside the safe ranges is left alone: its pieces may hand values back in any register.
     KEPT = (4, 5, 6, 7, 8, 9, 10, 11, 13)
+    INLINE_RANGES = 4  # more than these are looked up (table.c), not compared in place
     KEEP = 'u32 ' + ', '.join('k%d = c->r[%d]' % (r, r) for r in KEPT) + ';'
     BACK = ' '.join('c->r[%d] = k%d;' % (r, r) for r in KEPT)
 
@@ -843,7 +942,25 @@ class Emitter:
 
     def in_safe_c(self, expr):
         """C for: this guest address is inside a safe range"""
+        if len(self.safe_ranges) > self.INLINE_RANGES:
+            return 'guest_in_safe(%s)' % expr
         return '(' + ' || '.join('((%s) & ~1u) - 0x%xu < 0x%xu' % (expr, lo, hi - lo) for lo, hi in self.safe_ranges) + ')'
+
+    def safe_table(self):
+        """guest_in_safe: a bit for each 4 KB page with safe code, as most indirect calls go elsewhere, then the ranges"""
+        ranges = sorted(self.safe_ranges)
+        first = ranges[0][0] >> 12
+        pages = bytearray(((ranges[-1][1] >> 12) - first >> 3) + 1)
+        for lo, hi in ranges:
+            for p in range((lo >> 12) - first, (hi - 1 >> 12) - first + 1):
+                pages[p >> 3] |= 1 << (p & 7)
+        return ('\nstatic const u8 safe_pages[] = {%s};\nstatic const u32 safe_ranges[][2] = {%s};\n'
+                'int guest_in_safe(u32 addr) {\n  addr &= ~1u;\n  const u32 p = (addr >> 12) - 0x%xu;\n'
+                '  if (p >= sizeof safe_pages * 8 || !(safe_pages[p >> 3] >> (p & 7) & 1)) return 0;\n'
+                '  u32 lo = 0, hi = %d;\n  while (lo < hi) {\n    const u32 mid = (lo + hi) / 2;\n'
+                '    if (safe_ranges[mid][1] <= addr) lo = mid + 1;\n    else hi = mid;\n  }\n'
+                '  return lo < %d && addr >= safe_ranges[lo][0];\n}\n' % (
+                    ','.join(map(str, pages)), ','.join('{0x%xu,0x%xu}' % r for r in ranges), first, len(ranges), len(ranges)))
 
     def emit_function(self, key):
         if self.resumable and (self.abi or self.safe_ranges):
@@ -856,7 +973,7 @@ class Emitter:
         addrs = sorted(insts)
         out_mask = self.custom_out.get(key, 0) if abi else 0
         self.override = {}
-        fused = self.fuse_compares(insts, th, start) if self.flag_opt and not self.resumable else {}
+        fused = self.fuse_compares(insts, th, start) if self.flag_opt and not self.resumable and key not in self.mod_functions else {}
         try:
             return self._emit_function(key, insts, addrs, th, start, out_mask, fused)
         finally:
@@ -899,7 +1016,7 @@ class Emitter:
         abi = self.cur_abi
         an = self.an
         bulk_copy = self.bulk_copy and not abi and not th and matches_copy32(getattr(an, 'img', None), start, addrs)
-        if self.flag_opt and not self.resumable:
+        if self.flag_opt and not self.resumable and key not in self.mod_functions:
             lo = flags.liveness(insts, th, start, an.funcs, key in self.flag_returning, self.flag_reading_entries)
             for a, i in insts.items():
                 c = flags.strip_dead(i, lo[a])
@@ -930,6 +1047,9 @@ class Emitter:
                 if nxt in insts:
                     if i.kind != SVC or self.resumable:
                         resume.append(nxt)
+                    if i.kind == CALL and key in self.mod_functions and any(lo <= i.target < hi for lo, hi in an.img.mod_added):
+                        # a mod's code can skip some of what follows its call, with `add lr, lr, #n`
+                        resume += [a for a in range(nxt + 4, nxt + 20, 4) if a in insts and not th]
             if self.resumable and i.kind == B and i.target in insts and i.target <= a:
                 resume.append(i.target)
             if i.falls_through:
@@ -1060,7 +1180,7 @@ class Emitter:
                     elif (nxt | th) in self.lazy_externals:
                         out.append('  SO(); c->pc = 0x%xu; __attribute__((musttail)) return rt_dispatch(c, 0);' % (nxt | th))
                     elif self.leaves_safe() and not self.is_safe(nxt):
-                        out.append('  { SO(); %s %s(c, 0); %s return; }' % (self.KEEP, fname(nxt | th), self.BACK))
+                        out.append('  { SO(); %s %s(c, 0); %s return; }' % (self.KEEP, fname(nxt | th), self.back(key, nxt | th)))
                     else:
                         out.append('  SO(); __attribute__((musttail)) return %s(c, 0);' % fname(nxt | th))
                     self.stats['fallthrough_tail'] += 1
@@ -1092,7 +1212,7 @@ class Emitter:
             if (t | th) in self.lazy_externals and t != (key & ~1):
                 body.append('SO(); c->pc = 0x%xu; __attribute__((musttail)) return rt_dispatch(c, 0);' % (t | th))
             elif (t | th) in an.funcs and t != (key & ~1) and self.leaves_safe() and not self.is_safe(t):
-                body.append('{ SO(); %s %s(c, 0); %s return; }' % (self.KEEP, fname(t | th), self.BACK))
+                body.append('{ SO(); %s %s(c, 0); %s return; }' % (self.KEEP, fname(t | th), self.back(key, t | th)))
             elif (t | th) in an.funcs and t != (key & ~1):
                 body.append('SO(); __attribute__((musttail)) return %s(c, 0);' % fname(t | th))
             elif t <= i.addr:
@@ -1116,7 +1236,7 @@ class Emitter:
             self.stats['calls_into_safe'] += 1
         elif i.kind == CALL and self.leaves_safe() and not self.is_safe(i.target):
             body.append('{ SO(); %s %s(c, 0); %s if (__builtin_expect(c->pc != 0x%xu, 0)) return; SI(); }' % (
-                self.KEEP, fname(i.target), self.BACK, i.link | th))
+                self.KEEP, fname(i.target), self.back(key, i.target), i.link | th))
             self.stats['calls_out_of_safe'] += 1
         elif i.kind == ICALL and self.leaves_safe():
             body.append('{ SO(); c->pc = tpc; if (%s) rt_dispatch(c, 0); else { %s rt_dispatch(c, 0); %s } '
@@ -1440,6 +1560,8 @@ class Emitter:
                 pending.update(tail_callers.get(k, ()))
 
     def run(self, keys):
+        if getattr(getattr(self.an, 'img', None), 'mod_changed', ()) or getattr(getattr(self.an, 'img', None), 'mod_added', ()):
+            self.protect_mod(keys)
         if self.flag_opt and not self.resumable:
             self.find_flag_returning(keys)
         os.makedirs(self.outdir, exist_ok=True)
@@ -1472,6 +1594,8 @@ class Emitter:
         flush()
         with open(os.path.join(self.outdir, 'guest.h'), 'w') as f:
             f.write('#pragma once\n#include "cpu.h"\n\n')
+            if len(self.safe_ranges) > self.INLINE_RANGES:
+                f.write('int guest_in_safe(u32 addr);\n')
             for k in keys:
                 f.write('void %s(CPU *c, u32 entry);\n' % fname(k))
         ents = sorted(set(self.entries))  # a resume site shared by several functions: the same pick every run
@@ -1487,6 +1611,8 @@ class Emitter:
                 cnt += 1
             f.write('};\nconst u32 guest_entry_count = %d;\n' % cnt)
             f.write('const u32 guest_resumable = %d;\n' % self.resumable)
+            if len(self.safe_ranges) > self.INLINE_RANGES:
+                f.write(self.safe_table())
             cros = self.an.img.cros
             if cros:
                 f.write('\nconst u32 guest_has_static_module = 1;\n')

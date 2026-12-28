@@ -5,6 +5,7 @@
 #include "azl/room_client.hpp"
 #include "azl/dlp_hub.hpp"
 #include "azl/dlp_real_net.hpp"
+#include "../../../../port/wiiu/lan_uds.h"
 
 namespace wiiu::network { struct Config; struct Live; struct ChatLine; bool wireless_enabled(); }
 namespace kernel {
@@ -24,19 +25,35 @@ struct UdsContext {
     azl::UdsEngine engine{
         &events, {
             [this](azl::WifiPacket &packet) {
-                if (!wiiu::network::wireless_enabled() || !room.joined()) return;
+                if (!wiiu::network::wireless_enabled()) return;
+                if (lan.active()) {
+                    packet.transmitter_address = lan.mac();
+                    lan.SendWifiPacket(packet);
+                    return;
+                }
+                if (!room.joined()) return;
                 packet.transmitter_address = room.mac();
                 room.SendWifiPacket(packet);
             },
-            [this] { return room.mac(); }
+            [this] { return active_mac(); }
         }
     };
     std::unique_ptr<azl::RealDlpNet> dlp_network;
     std::unique_ptr<azl::DlpHub> dlp;
-    // Destroy the worker before the engine and DLP objects its callbacks use.
+    // Destroy the workers before the engine and DLP objects their callbacks use.
     azl::RoomClient room;
+    wiiu::lan_uds::LanTransport lan;
+
+    bool transport_joined() const { return lan.active() || room.joined(); }
+    azl::Mac active_mac() const { return lan.active() ? lan.mac() : room.mac(); }
+
     UdsContext() {
-        room.SetWifiCallback([this](const azl::WifiPacket &packet) { if(wiiu::network::wireless_enabled())engine.OnWifiPacket(packet); });
+        room.SetWifiCallback([this](const azl::WifiPacket &packet) {
+            if (wiiu::network::wireless_enabled() && !lan.active()) engine.OnWifiPacket(packet);
+        });
+        lan.SetWifiCallback([this](const azl::WifiPacket &packet) {
+            if (wiiu::network::wireless_enabled() && lan.active()) engine.OnWifiPacket(packet);
+        });
     }
 };
 

@@ -859,7 +859,8 @@ def link_game(g, rt, code, link_flags=None):
     # relative paths: a space in the project's path would break the specs file's -T
     # every file call goes to port/wiiu/fsa_direct.cpp first, the C library's too
     wraps = ['-Wl,--wrap=' + f for f in ('FSAOpenFileEx', 'FSACloseFile', 'FSAReadFile', 'FSAWriteFile', 'FSASetPosFile', 'FSAGetStatFile', 'FSAGetStat', 'FSAFlushFile', 'FSATruncateFile',
-                                         'FSARemove', 'FSAMakeDir', 'FSARename', 'FSAOpenDir', 'FSAReadDir', 'FSARewindDir', 'FSACloseDir')]
+                                         'FSARemove', 'FSAMakeDir', 'FSARename', 'FSAOpenDir', 'FSAReadDir', 'FSARewindDir', 'FSACloseDir',
+                                         'GX2GetSystemDRCMode')]
     argv = [BIN + 'g++' + EXE, '-mcpu=750', '-meabi', '-mhard-float', '-specs=rpx/rpx.specs', '-Wl,--relax', '-Wl,--no-warn-rwx-segments', f'@link/{g.name}.rsp'] + wraps + aac + extra
     argv += ['-Wl,--start-group']
     if FFL_TRIAL:
@@ -877,7 +878,7 @@ def link_game(g, rt, code, link_flags=None):
         run([BIN + 'nm' + EXE, '-n', elf], cwd=WORK, stdout=f)
     with open(g.nm, encoding='utf-8', errors='replace') as f:
         validate_native_gs_symbols(f.read(), os.path.isfile(code + '/gs_native.o'))
-    r = run(['elf2rpl' + EXE, elf, os.path.relpath(out, WORK).replace('\\', '/')], cwd=WORK, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+    r = run(['elf2rpl' + EXE, elf, rel(out)], cwd=WORK, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
     if r.returncode:
         sys.exit('elf2rpl failed:\n' + r.stdout[-1000:])
     size = run([BIN + 'size' + EXE, elf], cwd=WORK, capture_output=True, text=True).stdout.splitlines()[-1][:70]
@@ -1077,6 +1078,51 @@ def _store_cached_shader(cache_dir, key, header, end, head_blk, prog_blk):
         pass
 
 
+def skip_crashing_shaders(out, batches, vs, ps, jobs):
+    """Isolate single shaders that crash CafeGLSL (e.g. r600 scheduler exception), drop their keys from
+    shaders.idx so the console compiles them at runtime, and substitute a working program in the batch."""
+    glsl, tmp = out + '/glsl', out + '/batches'
+    tries = []
+    for label, argv, cwd, _ in batches:
+        for flag, name in zip(argv[1:-2:2], argv[2:-2:2]):
+            tries.append((name, [GLSLC, flag, name, '-o', f'{tmp}/alone_{name}.gsh'], cwd, None))
+    print(f'shaders: trying the {len(tries)} shaders of {len(batches)} failed batches one by one', flush=True)
+    crashed = set(run_jobs(tries, jobs, 'shaders alone'))
+    if not crashed:
+        sys.exit('shader compiler failed on ' + ', '.join(b[0] for b in batches) + ', though each shader compiles alone')
+    idx_path = out + '/shaders.idx'
+    d = bytearray(open(idx_path, 'rb').read())
+    num_ps, num_vs, passthrough_vs, blit_vs, blit_ps, fallback_ps = struct.unpack_from('>IIIIII', d, 8)
+    drop_ps = {ps.index(n) for n in crashed if n in ps}
+    drop_vs = {vs.index(n) for n in crashed if n in vs}
+    needed = drop_ps & {blit_ps, fallback_ps, fallback_ps + 1} or drop_vs & {passthrough_vs, blit_vs}
+    if needed:
+        sys.exit('shader compiler failed on shaders the renderer cannot do without: ' + ', '.join(sorted(crashed)))
+    rerun = []
+    for label, argv, cwd, after in batches:
+        names = argv[2:-2:2]
+        ok = [n for n in names if n not in crashed]
+        if not ok:
+            ok = [n for n in (vs if names[0] in vs else ps) if n not in crashed][:1]
+            if not ok:
+                sys.exit('shader compiler failed on every shader of ' + label)
+        argv = argv[:1] + [x for flag, n in zip(argv[1:-2:2], names) for x in (flag, ok[0] if n in crashed else n)] + argv[-2:]
+        rerun.append((label, argv, cwd, after))
+    still = run_jobs(rerun, jobs, 'shaders again')
+    if still:
+        sys.exit('shader compiler failed on ' + ', '.join(still))
+    entries = [d[p:p + 16] for p in range(32, 32 + 16 * (num_ps + num_vs), 16)]
+    keep_ps = [e for e in entries[:num_ps] if struct.unpack_from('>I', e, 8)[0] not in drop_ps]
+    keep_vs = [e for e in entries[num_ps:] if struct.unpack_from('>I', e, 8)[0] not in drop_vs]
+    struct.pack_into('>II', d, 8, len(keep_ps), len(keep_vs))
+    open(idx_path, 'wb').write(bytes(d[:32]) + b''.join(keep_ps + keep_vs) + bytes(d[32 + 16 * (num_ps + num_vs):]))
+    with open(out + '/shader-compiler-crashes.txt', 'w', encoding='utf-8', newline='\n') as f:
+        f.write(''.join(n + '\n' for n in sorted(crashed)))
+    print(f'shaders: the compiler crashed on {len(crashed)} ({", ".join(sorted(crashed))}); the console compiles their '
+          f'{num_ps - len(keep_ps) + num_vs - len(keep_vs)} states itself', flush=True)
+    return crashed
+
+
 def compile_shaders(out, jobs):
     """out/glsl/list.txt, from shadergen, names every shader in order. All GLSL here declares its uniforms in blocks, and the renderer keeps the GPU in block mode."""
     glsl = out + '/glsl'
@@ -1130,10 +1176,11 @@ def compile_shaders(out, jobs):
             batches.append((os.path.basename(o), argv, glsl, None))
             batch_meta.append((o, flag, hk, pk, chunk))
 
+    crashed_shaders = set()
     if batches:
         failed = run_jobs(batches, jobs, 'shaders')
         if failed:
-            sys.exit('shader compiler failed on ' + ', '.join(failed))
+            crashed_shaders = skip_crashing_shaders(out, [b for b in batches if b[0] in failed], vs, ps, jobs)
 
     # Populate in-memory compiled blocks from batches and persist into shadercache
     compiled_blocks = {}
@@ -1148,7 +1195,8 @@ def compile_shaders(out, jobs):
             gfd_header, gfd_end = hdr, end
         for n, (hblk, pblk) in zip(chunk, pairs):
             compiled_blocks[(flag, n)] = (hblk, pblk)
-            _store_cached_shader(cache_dir, keys[(flag, n)], hdr, end, hblk, pblk)
+            if n not in crashed_shaders:
+                _store_cached_shader(cache_dir, keys[(flag, n)], hdr, end, hblk, pblk)
 
     # Assemble final shaders.gsh in exact original order (vs then ps)
     res = []

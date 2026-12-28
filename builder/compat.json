@@ -313,7 +313,7 @@
     "000400000011C500": {
       "name": "Pokémon Alpha Sapphire",
       "status": "Plays",
-      "note": "Verified on real Wii U hardware. Runs at a stable 30 fps with saving and battles working cleanly."
+      "note": "Verified on real Wii U hardware (~30 fps, saving works); some users report battle visual glitches on the EUR edition with update."
     },
     "0004000000123400": {
       "name": "Persona Q: Shadow of the Labyrinth",
@@ -755,6 +755,161 @@
       "pid_codes": [
         "AH6E"
       ]
+    },
+    "0004000000030200": {
+      "name": "Kid Icarus: Uprising",
+      "status": "Limited",
+      "note": "Playtest report #156: played well. Only FPS issues with lots of projectiles on screen Playtest report #300: didn't work. I've tried installing it on the NAND and on a SSD. at worst it crashes on the user selection, at best it crashes during the flight section of the first stage"
+    },
+    "0004000000030700": {
+      "name": "MARIO KART 7",
+      "status": "Plays",
+      "note": "Playtest report #303: didn't work. When I launch Mario Kart 7 on my Wii U, it works perfectly at first, but after a while, the music starts repeating every second, indefinitely. Then, if I try to do anything, the game either crashes or just stays stuck like that—so I’m forced to perform a hard shut… Playtest report #413: played well. It worked very well; at first, the FPS was low, but I disabled ftpiiu and sdcaffine, and now the game is running perfectly."
+    },
+    "000400000004A100": {
+      "name": "Cave Story 3D",
+      "status": "Limited",
+      "note": "Playtest report #516: didn't work. The game is rendering and running for me, but i cant open the home menu to exit, aswell as i cannot register inputs to play the game"
+    },
+    "0004000000061300": {
+      "name": "TALES OF THE ABYSS",
+      "status": "Limited",
+      "note": "Playtest report #173: didn't work."
+    },
+    "000400000008C500": {
+      "name": "トモダチコレクション　新生活",
+      "status": "Plays",
+      "note": "Playtest report #480: played with issues. It freezes occasionally, and it's very inconvenient that I can't type Japanese using the keyboard when choosing a name while creating a Mii. It also froze when I was finalizing the name. Please fix this."
+    },
+    "000400000009B200": {
+      "name": "Bomb Monkey",
+      "status": "Plays",
+      "note": "Playtest report #504: played with issues. Runs perfectly but the game is played book-style. While 3Dii U supports rotating the screen, it doesn't support rotating the controls, meaning you have to either deal with a sideways screen to get accurate input, or a rotated screen with wrong directional i…"
+    },
+    "00040000000F1600": {
+      "name": "KORG M01D",
+      "status": "Plays",
+      "note": "Playtest report #496: played well. Plays great at ~60 FPS. Best played in Stacked mode with a stylus."
+    },
+    "00040000000F4E00": {
+      "name": "NLP+: Date Manaka, Nene, or Rinko and share everyday life together.",
+      "status": "Limited",
+      "note": "Playtest report #492: didn't work. Used the North American translation rom hack (rc5.4). Game boots to a black screen with the text \"undefined instruction ea16ec43 at 001d4c94 (lr=00129000). Results may be different with original japanese rom."
+    },
+    "0004000000100600": {
+      "name": "Professor Layton vs Phoenix Wright: Ace Attorney",
+      "status": "Plays",
+      "note": "Playtest report #535: played well. Everything is fine, but in some parts of Phoenix, the dialogue can't be seen; other than that, it's playable."
+    },
+    "0004000000137500": {
+      "name": "Winx Club: Saving Alfea",
+      "status": "Plays",
+      "note": "Playtest report #539: played well. some graphic issues but playable"
+    },
+    "0004000000149F00": {
+      "name": "Persona Q: Shadow of the Labyrinth",
+      "status": "Plays",
+      "note": "Playtest report #414: played well. perfect work"
+    },
+    "000400000014DB00": {
+      "name": "Rytmik Ultimate",
+      "status": "Limited",
+      "note": "Playtest report #497: didn't work. The game got stuck loading, crashed, and gave me this error message"
+    },
+    "000400000016F600": {
+      "name": "METROID PRIME BLAST BALL",
+      "status": "Limited",
+      "note": "Playtest report #501: didn't work. Hi! Thanks again for all the continued work on 3Dii U. Here is a quick standalone compatibility report for the eShop release Metroid Prime: Blast Ball (USA) tested on v2.3.0: Issues found (present since at least v2.0.1): • White screen / broken 3D rendering: The e…"
+    },
+    "000400000018A500": {
+      "name": "Rhythm Paradise Megamix",
+      "status": "Plays",
+      "note": "Playtest report #493: played with issues. The same that has been said for the North American version also applies to the european rom. Solid 60fps gameplay with little to no graphical issues but is unplayable due to the music track of each minigame desyncing overtime from the audio cues/gameplay Playtest report #506: played well. Hi! Thanks again for all your continued work on 3Dii U. Here is a quick positive compatibility report for Rhythm Paradise Megamix (Europe) (CTR-P-BPJP · 000400000018A500) tested on v2.3.0: • Gameplay & Performance: The game runs great on Wii U (Aroma) with smooth…"
+    },
+    "000400000018E800": {
+      "name": "BOXBOXBOY!",
+      "status": "Plays",
+      "note": "Playtest report #485: played well. The game seems to play perfectly with no issues."
+    },
+    "0004000000197100": {
+      "name": "MONSTER HUNTER XX",
+      "status": "Limited",
+      "note": "Playtest report #511: didn't work. It starts up fine, but it freezes when I try to create a character."
+    },
+    "00040000001C3200": {
+      "name": "Alchemic Dungeons",
+      "status": "Plays",
+      "note": "Playtest report #531: played well. It worked perfectly."
+    },
+    "000400000F8B2700": {
+      "name": "Built with devkitARM & libctru",
+      "status": "Limited",
+      "note": "Playtest report #302: didn't work. When I launched the game on my Wii U, a black screen appeared with white text stating that there was no compiled code at a location called \"0x003e4848\". (Note that this is not an actual Wii U game, but rather a CIA homebrew.)"
+    },
+    "0004000000031B00": {
+      "name": "Pilotwings Resort",
+      "status": "Limited",
+      "note": "Playtest report #555: didn't work. After a Virtual Console title launches, the screen goes black and stays that way—it doesn't respond at all."
+    },
+    "0004000000051B00": {
+      "name": "SENRAN KAGURA",
+      "status": "Limited",
+      "note": "Playtest report #580: didn't work. Immediately crashes to black screen with the following error - [svc] Break(0) from thread 1, lr=00194d58"
+    },
+    "0004000000068E00": {
+      "name": "Pushmo",
+      "status": "Plays",
+      "note": "Playtest report #546: played well. The game runs really well, though it won't even open if FTPiiU and SDCafiine are running. However, I've only tested the first few levels."
+    },
+    "00040000000F4200": {
+      "name": "aikatsu!my two princesses",
+      "status": "Limited",
+      "note": "Playtest report #582: didn't work. 起動はできるが、タイトル画面から先に進めない errorcode: no recompiled code at 0x00215bec (1r-00210260 sp-0ffff9e0 r0-12 00000001 00000001 Offffa60 00000000 以下は見えないため省略"
+    },
+    "00040000000FEC00": {
+      "name": "ファイナルファンタジーIII",
+      "status": "Plays",
+      "note": "Playtest report #583: played with issues. Only when I try to play using data backed up with the Virtual Console's backup feature do the background music and sound effects stop playing entirely. Also, I'd like to be able to customize the screen layout however I want."
+    },
+    "000400000015CB00": {
+      "name": "New Atelier Rorona Story of the beginning",
+      "status": "Plays",
+      "note": "Playtest report #558: played with issues. Character outlines fill the entire character. Approaching interactable object blows up the outlines and causes slowdown."
+    },
+    "0004000000165000": {
+      "name": "SENRAN KAGURA 2: Deep Crimson",
+      "status": "Limited",
+      "note": "Playtest report #581: didn't work. After entering the name for the save file the game goes to a blue screen. After a few minutes it crashes completely with the readout from this included screenshot."
+    },
+    "0004000000178800": {
+      "name": "Miitopia",
+      "status": "Plays",
+      "note": "Playtest report #562: played with issues. If I have even just one mod installed, the game freezes when I go from the title screen to the map selection screen, or when I move from an inn to a map. I want to play with mods installed, so please fix this somehow. Playtest report #584: played with issues. When I change a Mii's role, its name is automatically set to “Player.” Please fix this and optimize the game."
+    },
+    "0004000000179800": {
+      "name": "Fire Emblem Fates",
+      "status": "Plays",
+      "note": "Playtest report #549: played with issues. Tudo funciona bem até a parte das batalhas em 3d. Só aparece uma tela branca nestas partes. É possível zerar assim, mas não é possível ver nenhuma animação de batalha."
+    },
+    "0004000000187D00": {
+      "name": "Picross 3D: Round 2",
+      "status": "Limited",
+      "note": "Playtest report #571: didn't work. It just shows a black screen with a fatal error. Here are the contents of the log: 0 [loader] build 2026-12-23 02:32 g_bbpe 0 [stage] starting the watchdog at 0 ms 0 [stage] initializing system libraries at 0 ms 0 [stage] mounting save storage at 0 ms 0 [note] sav…"
+    },
+    "0004000000191000": {
+      "name": "Yokai Watch 3 SUSHI",
+      "status": "Plays",
+      "note": "Playtest report #561: played with issues. 妖怪を友達にする際モデルの読み込みや、背景のぼかし処理により重くなっている"
+    },
+    "00040000001B9000": {
+      "name": "Mario & Luigi: Superstar Saga + Bowser's Minions",
+      "status": "Plays",
+      "note": "Playtest report #560: played with issues. On my Pal Wii U the Game freezes up after a few minutes of playtime, only solution is to cut the Power"
+    },
+    "00040000001BC500": {
+      "name": "MONSTER HUNTER STORIES",
+      "status": "Limited",
+      "note": "Playtest report #552: didn't work. Abre as primeiras cutscenes e apresenta um erro de decompilação desconhecido com código que não pude pegar a tempo. Testando novamente com nova build;"
     }
   },
   "_cemu": {

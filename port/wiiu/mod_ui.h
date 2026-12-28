@@ -10,7 +10,8 @@ enum class CtrlMode : int {
     Classic = 2,
     Nunchuk = 3,
     Wiimote = 4,
-    Count = 5
+    GameCube = 5,
+    Count = 6
 };
 
 // Active controller mode & live connection bitmask (bit i = CtrlMode(i) connected)
@@ -68,6 +69,7 @@ struct Strings {
     const char *restart_game;
     const char *confirm_restart;
     const char *quit_to_wiiu;
+    const char *confirm_quit;
     // Tab 1: Display
     const char *tv_display;
     const char *pad_display;
@@ -94,12 +96,12 @@ struct Strings {
     const char *foot_tab;
     const char *foot_change;
     // TV/Pad layouts
-    const char *tv_layouts[7];
-    const char *pad_layouts[6];
+    const char *tv_layouts[9];
+    const char *pad_layouts[10];
     // R3 Controller Switcher
     const char *ctrl_title;
     const char *ctrl_sub;
-    const char *ctrl_names[5];
+    const char *ctrl_names[6];
     const char *ctrl_active;
     const char *ctrl_connected;
     const char *ctrl_available;
@@ -124,19 +126,19 @@ inline const Strings kStrings[8] = {
         "L3 · Menú   |   R3 · Controles",
         {"Juego", "Pantalla", "Sistema", "Red"},
         "Volver al juego", "Guardar estado", "Cargar estado", "Cargar estado (Vacío)",
-        "Velocidad del juego", "Reiniciar juego", "Confirmar reinicio", "Salir al Menú Wii U",
+        "Velocidad del juego", "Reiniciar juego", "Confirmar reinicio", "Salir al Menú Wii U", "Confirmar salida al Menú Wii U",
         "Pantalla TV", "Pantalla GamePad", "Resolución interna", "Filtro de pantalla", "Suave", "Nítido",
         "Contador de FPS", "Límite de FPS", "Modo de renderizado", "Sí", "No",
         "Volumen", "Idioma del juego", "Respaldar partida en SD", "Restaurar respaldo SD", "Confirmar restauración",
         "Abrir Salas / Red Multijugador",
         "Cerrar", "Elegir", "Pestaña", "Cambiar",
-        {"Superior", "Lado a lado", "Apiladas", "Superior grande", "Inferior", "Inferior grande", "Superior 16:9"},
-        {"Inferior", "Superior", "Apiladas", "Lado a lado", "Superior 16:9", "Inferior 16:9"},
+        {"Superior", "Lado a lado", "Apiladas", "Superior grande", "Inferior", "Inferior grande", "Superior 16:9", "Libro (Der.)", "Libro (Izq.)"},
+        {"Inferior", "Superior", "Apiladas", "Lado a lado", "Superior 16:9", "Inferior 16:9", "Libro (Der.)", "Libro (Izq.)", "Inferior grande", "Superior grande"},
         "Control Activo (R3) · 3Dii-U Builder MOD",
         "Selecciona el mando · Micrófono físico siempre en GamePad",
-        {"Wii U GamePad", "Wii U Pro Controller", "Wii Classic Controller / Pro", "Wii Remote + Nunchuk", "Wii Remote (Horizontal)"},
+        {"Wii U GamePad", "Wii U Pro Controller", "Wii Classic Controller / Pro", "Wii Remote + Nunchuk", "Wii Remote (Horizontal)", "Nintendo GameCube (Adaptador USB)"},
         "ACTIVO", "Conectado · Completo", "Disponible vía Wii Remote", "No recomendado en este juego 3D",
-        "A · Seleccionar     B / R3 · Cerrar",
+        "A · Seleccionar     X · Botones     B / R3 · Cerrar",
         "Teclado · 3Dii-U Builder MOD", "Táctil en GamePad o D-Pad", "Escribe aquí",
         "Espacio", "Cancelar", "Aceptar", "ÁÉ / #+=", "ABC",
         "A · Escribir    B · Borrar    Y · Mayús    X · Espacio    + · Aceptar"
@@ -147,19 +149,19 @@ inline const Strings kStrings[8] = {
         "L3 · Menu   |   R3 · Controllers",
         {"Game", "Display", "System", "Network"},
         "Back to Game", "Save State", "Load State", "Load State (Empty)",
-        "Game Speed", "Restart Game", "Confirm Restart", "Return to Wii U Menu",
+        "Game Speed", "Restart Game", "Confirm Restart", "Return to Wii U Menu", "Confirm Return to Wii U Menu",
         "TV Display", "GamePad Display", "Internal Resolution", "Screen Filter", "Smooth", "Sharp",
         "FPS Counter", "Frame Limit", "Rendering Mode", "On", "Off",
         "Volume", "Game Language", "Back Up Save to SD", "Restore SD Backup", "Confirm Restore",
         "Open Multiplayer / Network Rooms",
         "Close", "Choose", "Tab", "Change",
-        {"Top Screen", "Side by Side", "Stacked", "Big Top + Small", "Bottom Screen", "Big Bottom", "Top 16:9"},
-        {"Bottom Screen", "Top Screen", "Stacked", "Side by Side", "Top 16:9", "Bottom 16:9"},
+        {"Top Screen", "Side by Side", "Stacked", "Big Top + Small", "Bottom Screen", "Big Bottom", "Top 16:9", "Book (Right)", "Book (Left)"},
+        {"Bottom Screen", "Top Screen", "Stacked", "Side by Side", "Top 16:9", "Bottom 16:9", "Book (Right)", "Book (Left)", "Big Bottom", "Big Top"},
         "Active Controller (R3) · 3Dii-U Builder MOD",
         "Choose active controller · Physical mic always on GamePad",
-        {"Wii U GamePad", "Wii U Pro Controller", "Wii Classic Controller / Pro", "Wii Remote + Nunchuk", "Wii Remote (Sideways)"},
+        {"Wii U GamePad", "Wii U Pro Controller", "Wii Classic Controller / Pro", "Wii Remote + Nunchuk", "Wii Remote (Sideways)", "Nintendo GameCube (USB Adapter)"},
         "ACTIVE", "Connected · Full controls", "Available via Wii Remote", "Not recommended for this 3D game",
-        "A · Select     B / R3 · Close",
+        "A · Select     X · Buttons     B / R3 · Close",
         "Keyboard · 3Dii-U Builder MOD", "GamePad Touch or D-Pad", "Enter text",
         "Space", "Cancel", "OK", "Sym / #+=", "ABC",
         "A · Type    B · Delete    Y · Shift    X · Space    + · OK"
@@ -170,19 +172,19 @@ inline const Strings kStrings[8] = {
         "L3 · Menu   |   R3 · Controles",
         {"Jogo", "Tela", "Sistema", "Rede"},
         "Voltar ao jogo", "Salvar estado", "Carregar estado", "Carregar estado (Vazio)",
-        "Velocidade do jogo", "Reiniciar jogo", "Confirmar reinício", "Voltar ao Menu Wii U",
+        "Velocidade do jogo", "Reiniciar jogo", "Confirmar reinício", "Voltar ao Menu Wii U", "Confirmar saída ao Menu Wii U",
         "Tela da TV", "Tela do GamePad", "Resolução interna", "Filtro de tela", "Suave", "Nítido",
         "Contador de FPS", "Limite de FPS", "Modo de renderização", "Sim", "Não",
         "Volume", "Idioma do jogo", "Backup de save no SD", "Restaurar backup SD", "Confirmar restauração",
         "Abrir Salas / Rede Multiplayer",
         "Fechar", "Escolher", "Aba", "Mudar",
-        {"Superior", "Lado a lado", "Empilhadas", "Superior grande", "Inferior", "Inferior grande", "Superior 16:9"},
-        {"Inferior", "Superior", "Empilhadas", "Lado a lado", "Superior 16:9", "Inferior 16:9"},
+        {"Superior", "Lado a lado", "Empilhadas", "Superior grande", "Inferior", "Inferior grande", "Superior 16:9", "Livro (Dir.)", "Livro (Esq.)"},
+        {"Inferior", "Superior", "Empilhadas", "Lado a lado", "Superior 16:9", "Inferior 16:9", "Livro (Dir.)", "Livro (Esq.)", "Inferior grande", "Superior grande"},
         "Controle Ativo (R3) · 3Dii-U Builder MOD",
         "Escolha o controle · Microfone físico sempre no GamePad",
-        {"Wii U GamePad", "Wii U Pro Controller", "Wii Classic Controller / Pro", "Wii Remote + Nunchuk", "Wii Remote (Horizontal)"},
+        {"Wii U GamePad", "Wii U Pro Controller", "Wii Classic Controller / Pro", "Wii Remote + Nunchuk", "Wii Remote (Horizontal)", "Nintendo GameCube (Adaptador USB)"},
         "ATIVO", "Conectado · Completo", "Disponível via Wii Remote", "Não recomendado neste jogo 3D",
-        "A · Selecionar     B / R3 · Fechar",
+        "A · Selecionar     X · Botões     B / R3 · Fechar",
         "Teclado · 3Dii-U Builder MOD", "Toque no GamePad ou D-Pad", "Digite aqui",
         "Espaço", "Cancelar", "Confirmar", "ÁÃ / #+=", "ABC",
         "A · Digitar    B · Apagar    Y · Maiús    X · Espaço    + · Confirmar"
@@ -193,19 +195,19 @@ inline const Strings kStrings[8] = {
         "L3 · Menu   |   R3 · Manettes",
         {"Jeu", "Écran", "Système", "Réseau"},
         "Reprendre le jeu", "Sauvegarder l'état", "Charger l'état", "Charger l'état (Vide)",
-        "Vitesse du jeu", "Redémarrer le jeu", "Confirmer redémarrage", "Menu Wii U",
+        "Vitesse du jeu", "Redémarrer le jeu", "Confirmer redémarrage", "Menu Wii U", "Confirmer retour Menu Wii U",
         "Écran TV", "Écran GamePad", "Résolution interne", "Filtre d'écran", "Lisse", "Net",
         "Compteur FPS", "Limite FPS", "Mode de rendu", "Oui", "Non",
         "Volume", "Langue du jeu", "Sauvegarder sur SD", "Restaurer depuis SD", "Confirmer restauration",
         "Ouvrir Salles / Multijoueur",
         "Fermer", "Choisir", "Onglet", "Changer",
-        {"Haut", "Côte à côte", "Empilés", "Grand haut", "Bas", "Grand bas", "Haut 16:9"},
-        {"Bas", "Haut", "Empilés", "Côte à côte", "Haut 16:9", "Bas 16:9"},
+        {"Haut", "Côte à côte", "Empilés", "Grand haut", "Bas", "Grand bas", "Haut 16:9", "Livre (Droite)", "Livre (Gauche)"},
+        {"Bas", "Haut", "Empilés", "Côte à côte", "Haut 16:9", "Bas 16:9", "Livre (Droite)", "Livre (Gauche)", "Grand bas", "Grand haut"},
         "Manette Active (R3) · 3Dii-U Builder MOD",
         "Choisir la manette · Micro physique toujours sur GamePad",
-        {"Wii U GamePad", "Wii U Pro Controller", "Manette Classique / Pro", "Wii Remote + Nunchuk", "Wii Remote (Horizontal)"},
+        {"Wii U GamePad", "Wii U Pro Controller", "Manette Classique / Pro", "Wii Remote + Nunchuk", "Wii Remote (Horizontal)", "Nintendo GameCube (Adaptateur USB)"},
         "ACTIF", "Connectée · Complète", "Disponible via Wii Remote", "Non recommandé pour ce jeu 3D",
-        "A · Choisir     B / R3 · Fermer",
+        "A · Choisir     X · Boutons     B / R3 · Fermer",
         "Clavier · 3Dii-U Builder MOD", "Tactile GamePad ou Croix", "Saisir le texte",
         "Espace", "Annuler", "Valider", "ÉÈ / #+=", "ABC",
         "A · Écrire    B · Effacer    Y · Maj    X · Espace    + · Valider"
@@ -216,19 +218,19 @@ inline const Strings kStrings[8] = {
         "L3 · Menü   |   R3 · Controller",
         {"Spiel", "Anzeige", "System", "Netzwerk"},
         "Zurück zum Spiel", "Spielstand speichern", "Spielstand laden", "Spielstand laden (Leer)",
-        "Spielgeschwindigkeit", "Spiel neu starten", "Neustart bestätigen", "Zum Wii U-Menü",
+        "Spielgeschwindigkeit", "Spiel neu starten", "Neustart bestätigen", "Zum Wii U-Menü", "Beenden bestätigen",
         "TV-Anzeige", "GamePad-Anzeige", "Interne Auflösung", "Bildschirmfilter", "Weich", "Scharf",
         "FPS-Zähler", "FPS-Limit", "Rendermodus", "Ein", "Aus",
         "Lautstärke", "Spielsprache", "Spielstand auf SD sichern", "SD-Backup wiederherstellen", "Wiederherstellen bestätigen",
         "Multiplayer / Räume öffnen",
         "Schließen", "Wählen", "Reiter", "Ändern",
-        {"Oben", "Nebeneinander", "Übereinander", "Groß oben", "Unten", "Groß unten", "Oben 16:9"},
-        {"Unten", "Oben", "Übereinander", "Nebeneinander", "Oben 16:9", "Unten 16:9"},
+        {"Oben", "Nebeneinander", "Übereinander", "Groß oben", "Unten", "Groß unten", "Oben 16:9", "Buch (Rechts)", "Buch (Links)"},
+        {"Unten", "Oben", "Übereinander", "Nebeneinander", "Oben 16:9", "Unten 16:9", "Buch (Rechts)", "Buch (Links)", "Groß unten", "Groß oben"},
         "Aktiver Controller (R3) · 3Dii-U Builder MOD",
         "Controller wählen · Physikalisches Mikrofon immer am GamePad",
-        {"Wii U GamePad", "Wii U Pro Controller", "Wii Classic Controller / Pro", "Wii-Fernbedienung + Nunchuk", "Wii-Fernbedienung (Quer)"},
+        {"Wii U GamePad", "Wii U Pro Controller", "Wii Classic Controller / Pro", "Wii-Fernbedienung + Nunchuk", "Wii-Fernbedienung (Quer)", "Nintendo GameCube (USB-Adapter)"},
         "AKTIV", "Verbunden · Vollständig", "Über Wii-Fernbedienung", "Für dieses 3D-Spiel nicht empfohlen",
-        "A · Auswählen     B / R3 · Schließen",
+        "A · Auswählen     X · Tasten     B / R3 · Schließen",
         "Tastatur · 3Dii-U Builder MOD", "GamePad-Touch oder Steuerkreuz", "Text eingeben",
         "Leertaste", "Abbrechen", "OK", "ÄÖ / #+=", "ABC",
         "A · Tippen    B · Löschen    Y · Umschalt    X · Leer    + · OK"
@@ -239,19 +241,19 @@ inline const Strings kStrings[8] = {
         "L3 · Menu   |   R3 · Controller",
         {"Gioco", "Schermo", "Sistema", "Rete"},
         "Torna al gioco", "Salva stato", "Carica stato", "Carica stato (Vuoto)",
-        "Velocità di gioco", "Riavvia gioco", "Conferma riavvio", "Torna al Menu Wii U",
+        "Velocità di gioco", "Riavvia gioco", "Conferma riavvio", "Torna al Menu Wii U", "Conferma uscita al Menu Wii U",
         "Schermo TV", "Schermo GamePad", "Risoluzione interna", "Filtro schermo", "Morbido", "Nitido",
         "Contatore FPS", "Limite FPS", "Modalità rendering", "Sì", "No",
         "Volume", "Lingua del gioco", "Backup salvataggio su SD", "Ripristina backup SD", "Conferma ripristino",
         "Apri Stanze / Multigiocatore",
         "Chiudi", "Scegli", "Scheda", "Cambia",
-        {"Superiore", "Affiancati", "Impilati", "Superiore grande", "Inferiore", "Inferiore grande", "Superiore 16:9"},
-        {"Inferiore", "Superiore", "Impilati", "Affiancati", "Superiore 16:9", "Inferiore 16:9"},
+        {"Superiore", "Affiancati", "Impilati", "Superiore grande", "Inferiore", "Inferiore grande", "Superiore 16:9", "Libro (Destra)", "Libro (Sinistra)"},
+        {"Inferiore", "Superiore", "Impilati", "Affiancati", "Superiore 16:9", "Inferiore 16:9", "Libro (Destra)", "Libro (Sinistra)", "Inferiore grande", "Superiore grande"},
         "Controller Attivo (R3) · 3Dii-U Builder MOD",
         "Scegli controller · Microfono fisico sempre sul GamePad",
-        {"Wii U GamePad", "Wii U Pro Controller", "Wii Classic Controller / Pro", "Telecomando Wii + Nunchuk", "Telecomando Wii (Orizz.)"},
+        {"Wii U GamePad", "Wii U Pro Controller", "Wii Classic Controller / Pro", "Telecomando Wii + Nunchuk", "Telecomando Wii (Orizz.)", "Nintendo GameCube (Adattatore USB)"},
         "ATTIVO", "Connesso · Completo", "Disponibile via Telecomando Wii", "Non consigliato per questo gioco 3D",
-        "A · Seleziona     B / R3 · Chiudi",
+        "A · Seleziona     X · Tasti     B / R3 · Chiudi",
         "Tastiera · 3Dii-U Builder MOD", "Touch GamePad o D-Pad", "Inserisci testo",
         "Spazio", "Annulla", "Conferma", "ÀÈ / #+=", "ABC",
         "A · Scrivi    B · Cancella    Y · Maiusc    X · Spazio    + · OK"
@@ -262,19 +264,19 @@ inline const Strings kStrings[8] = {
         "L3 · Menu   |   R3 · Controllers",
         {"Spel", "Scherm", "Systeem", "Netwerk"},
         "Terug naar spel", "Status opslaan", "Status laden", "Status laden (Leeg)",
-        "Spelsnelheid", "Spel herstarten", "Herstart bevestigen", "Naar Wii U-menu",
+        "Spelsnelheid", "Spel herstarten", "Herstart bevestigen", "Naar Wii U-menu", "Afsluiten bevestigen",
         "TV-scherm", "GamePad-scherm", "Interne resolutie", "Schermfilter", "Zacht", "Scherp",
         "FPS-teller", "FPS-limiet", "Rendermodus", "Aan", "Uit",
         "Volume", "Speltaal", "Save back-up naar SD", "SD back-up herstellen", "Herstel bevestigen",
         "Open Multiplayer / Kamers",
         "Sluiten", "Kiezen", "Tab", "Wijzigen",
-        {"Boven", "Naast elkaar", "Onder elkaar", "Groot boven", "Onder", "Groot onder", "Boven 16:9"},
-        {"Onder", "Boven", "Onder elkaar", "Naast elkaar", "Boven 16:9", "Onder 16:9"},
+        {"Boven", "Naast elkaar", "Onder elkaar", "Groot boven", "Onder", "Groot onder", "Boven 16:9", "Boek (Rechts)", "Boek (Links)"},
+        {"Onder", "Boven", "Onder elkaar", "Naast elkaar", "Boven 16:9", "Onder 16:9", "Boek (Rechts)", "Boek (Links)", "Groot onder", "Groot boven"},
         "Actieve Controller (R3) · 3Dii-U Builder MOD",
         "Kies controller · Fysieke microfoon altijd op GamePad",
-        {"Wii U GamePad", "Wii U Pro Controller", "Wii Classic Controller / Pro", "Wii-afstandsbediening + Nunchuk", "Wii-afstandsbediening (Kantel)"},
+        {"Wii U GamePad", "Wii U Pro Controller", "Wii Classic Controller / Pro", "Wii-afstandsbediening + Nunchuk", "Wii-afstandsbediening (Kantel)", "Nintendo GameCube (USB-adapter)"},
         "ACTIEF", "Verbonden · Volledig", "Beschikbaar via Wii Remote", "Niet aanbevolen voor dit 3D-spel",
-        "A · Kiezen     B / R3 · Sluiten",
+        "A · Kiezen     X · Knoppen     B / R3 · Sluiten",
         "Toetsenbord · 3Dii-U Builder MOD", "GamePad-touch of D-Pad", "Voer tekst in",
         "Spatie", "Annuleren", "OK", "ÉË / #+=", "ABC",
         "A · Typen    B · Wissen    Y · Shift    X · Spatie    + · OK"
@@ -285,23 +287,42 @@ inline const Strings kStrings[8] = {
         "L3 · Menu   |   R3 · Controller",
         {"Game", "Display", "System", "Network"},
         "Back to Game", "Save State", "Load State", "Load State (Empty)",
-        "Game Speed", "Restart Game", "Confirm Restart", "Return to Wii U Menu",
+        "Game Speed", "Restart Game", "Confirm Restart", "Return to Wii U Menu", "Confirm Return to Wii U Menu",
         "TV Display", "GamePad Display", "Internal Resolution", "Screen Filter", "Smooth", "Sharp",
         "FPS Counter", "Frame Limit", "Rendering Mode", "On", "Off",
         "Volume", "Game Language", "Back Up Save to SD", "Restore SD Backup", "Confirm Restore",
         "Open Multiplayer / Network Rooms",
         "Close", "Choose", "Tab", "Change",
-        {"Top Screen", "Side by Side", "Stacked", "Big Top + Small", "Bottom Screen", "Big Bottom", "Top 16:9"},
-        {"Bottom Screen", "Top Screen", "Stacked", "Side by Side", "Top 16:9", "Bottom 16:9"},
+        {"Top Screen", "Side by Side", "Stacked", "Big Top + Small", "Bottom Screen", "Big Bottom", "Top 16:9", "Book (Right)", "Book (Left)"},
+        {"Bottom Screen", "Top Screen", "Stacked", "Side by Side", "Top 16:9", "Bottom 16:9", "Book (Right)", "Book (Left)", "Big Bottom", "Big Top"},
         "Active Controller (R3) · 3Dii-U Builder MOD",
         "Choose controller · Physical mic always on GamePad",
-        {"Wii U GamePad", "Wii U Pro Controller", "Wii Classic Controller / Pro", "Wii Remote + Nunchuk", "Wii Remote (Sideways)"},
+        {"Wii U GamePad", "Wii U Pro Controller", "Wii Classic Controller / Pro", "Wii Remote + Nunchuk", "Wii Remote (Sideways)", "Nintendo GameCube (USB Adapter)"},
         "ACTIVE", "Connected · Full controls", "Available via Wii Remote", "Not recommended for this 3D game",
-        "A · Select     B / R3 · Close",
+        "A · Select     X · Buttons     B / R3 · Close",
         "Keyboard · 3Dii-U Builder MOD", "GamePad Touch or D-Pad", "Enter text",
         "Space", "Cancel", "OK", "Sym / #+=", "ABC",
         "A · Type    B · Delete    Y · Shift    X · Space    + · OK"
     },
+};
+
+// Per-controller button remapping strings (8 languages)
+struct RemapStrings {
+    const char *title_prefix;
+    const char *sub;
+    const char *none_txt;
+    const char *footer;
+};
+
+inline const RemapStrings kRemapStrings[8] = {
+    {"Botones · ", "Asigna qué botón de 3DS activa cada botón físico (por juego)", "Ninguno", "A / < > · Cambiar    Y · Restablecer    B · Guardar y volver"},
+    {"Buttons · ", "Choose which 3DS button each physical button triggers (per game)", "Off", "A / < > · Change    Y · Reset Defaults    B · Save & Back"},
+    {"Botões · ", "Escolha qual botão do 3DS cada botão físico ativa (por jogo)", "Nenhum", "A / < > · Mudar    Y · Padrão    B · Salvar e voltar"},
+    {"Boutons · ", "Choisissez le bouton 3DS associé à chaque touche (par jeu)", "Aucun", "A / < > · Changer    Y · Réinitialiser    B · Retour"},
+    {"Tasten · ", "Wähle für jede Taste die 3DS-Funktion (pro Spiel gespeichert)", "Aus", "A / < > · Ändern    Y · Standard    B · Speichern & Zurück"},
+    {"Tasti · ", "Scegli quale tasto 3DS attiva ogni pulsante fisico (per gioco)", "Nessuno", "A / < > · Cambia    Y · Ripristina    B · Salva e torna"},
+    {"Knoppen · ", "Kies welke 3DS-knop elke fysieke knop activeert (per spel)", "Uit", "A / < > · Wijzig    Y · Standaard    B · Opslaan & Terug"},
+    {"Buttons · ", "Choose which 3DS button each physical button triggers (per game)", "Off", "A / < > · Change    Y · Reset Defaults    B · Save & Back"},
 };
 
 // Keyboard 11-column x 4-row layouts per language: [page: 0=lower, 1=upper, 2=accents/symbols][row 0..3][col 0..10]

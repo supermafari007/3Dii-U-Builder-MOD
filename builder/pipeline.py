@@ -312,6 +312,8 @@ def main():
     ap.add_argument('--mod', action='append', default=[], help="a mod in Luma's layout (luma/titles/<title id>/: romfs, code.ips/.bps/.bin), .xdelta patch, or Citra/Azahar texture pack; several go on in order")
     ap.add_argument('--separate-mod', action='store_true', help='with --mod: install the modded build beside the original game with its own title ID and save')
     ap.add_argument('--vanilla-save', action='store_true', help='with --separate-mod: start the modded build with a copy of the original game save')
+    ap.add_argument('--hd-pack', help='precompiled TXP1 HD texture pack (tex_pack.bin) to integrate directly into the WUP')
+    ap.add_argument('--lan-multiplayer', action='store_true', help='enable experimental direct Wii U <-> Wii U LAN local multiplayer (UDP 24873) alongside Citra rooms')
     ap.add_argument('--ctgp7', help='CTGP-7 offline installer (.zip, .3dsx, or extracted folder) to integrate into Mario Kart 7')
     ap.add_argument('--keys', help='boot9.bin from your own 3DS and seeddb.bin if the dump uses seed encryption (default ~/.3ds)')
     ap.add_argument('--emulator', help='a 3DS emulator\'s user folder (Azahar, Citra) or the 0004009b folder GodMode9 copies off your 3DS '
@@ -496,7 +498,7 @@ def build(a):
             print(f'Native WUP title ID: {original_id:016X} -> {native_id:016X}. Existing legacy installs remain separate.',flush=True)
 
     vanilla = ''  # whose save the modded copy starts with (port/wiiu/quota_growth.cpp)
-    if a.separate_mod and mod_list:
+    if a.separate_mod and (mod_list or a.hd_pack):
         if a.vanilla_save and not a.save:
             original = (known or derived(game))['title_id'].upper()
             try:
@@ -684,8 +686,8 @@ def build(a):
             print('code entries: what this game\'s tested builds found', flush=True)
         else:
             env = dict(os.environ, RECOMP_CRO_BASE=b3.CRO_BASE)
-            for tool in ('find_entries.py', 'cro_entries.py'):
-                r = subprocess.run([sys.executable, os.path.join(ROOT, 'tools', tool), g.dir] + (['--write'] if tool == 'find_entries.py' else []), env=env,
+            for entry_tool in ('find_entries.py', 'cro_entries.py'):
+                r = subprocess.run([sys.executable, os.path.join(ROOT, 'tools', entry_tool), g.dir] + (['--write'] if entry_tool == 'find_entries.py' else []), env=env,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
                 print(r.stdout.strip()[-300:], flush=True)
                 if r.returncode:
@@ -827,6 +829,16 @@ def build(a):
             fail(f'No se pudo integrar CTGP-7: {e}')
     if textures:
         os.replace(textures, os.path.join(out, 'title', 'content', 'tex_pack.bin'))
+    elif a.hd_pack and os.path.isfile(a.hd_pack):
+        with open(a.hd_pack, 'rb') as _hf:
+            _hdr = _hf.read(8)
+        if len(_hdr) < 8 or _hdr[:4] != b'TXP1':
+            fail(f'Invalid HD texture pack (expected TXP1): {a.hd_pack}')
+        os.makedirs(os.path.join(out, 'title', 'content'), exist_ok=True)
+        shutil.copyfile(a.hd_pack, os.path.join(out, 'title', 'content', 'tex_pack.bin'))
+        _mb = os.path.getsize(a.hd_pack) / (1024 * 1024)
+        _cnt = int.from_bytes(_hdr[4:8], 'big')
+        print(f'HD Texture Pack integrated: {_cnt:,d} textures ({_mb:.1f} MB).', flush=True)
     if vanilla:
         os.makedirs(os.path.join(out, 'title', 'content'), exist_ok=True)
         with open(os.path.join(out, 'title', 'content', 'vanilla_save.txt'), 'w', encoding='utf-8', newline='\n') as f:
@@ -838,6 +850,10 @@ def build(a):
         except (saves.SaveError, OSError) as e:
             fail(f"The 3DS save couldn't be packed in: {e}")
     os.makedirs(os.path.join(out,'title','content'),exist_ok=True)
+    if a.lan_multiplayer:
+        with open(os.path.join(out, 'title', 'content', 'lan_uds_enabled.txt'), 'w', encoding='ascii', newline='\n') as f:
+            f.write('1\n')
+        print('LAN Local Multiplayer (Experimental, UDP 24873) enabled alongside Citra rooms.', flush=True)
     with open(os.path.join(out,'title','content','menu_enabled.txt'),'w',encoding='ascii',newline='\n') as f:
         f.write('0\n' if a.no_menu else '1\n')
     with open(os.path.join(out,'title','content','menu_shortcut.txt'),'w',encoding='ascii') as f:

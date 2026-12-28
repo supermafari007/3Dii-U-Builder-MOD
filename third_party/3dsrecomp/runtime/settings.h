@@ -40,6 +40,7 @@ struct Settings {
     int wiiu_render_mode = 2; // retain local Fast default; saved per-game choices take precedence
     bool stack_items = false;  // stacks in the pockets, for games whose profile has them (runtime/stacks.mm)
     bool smooth = true;       // Wii U: filter the presented game screens
+    unsigned char buttons[6][14] = {};  // Wii U: per-controller button remap (port/wiiu/button_map.h: a Row for each Kind)
 };
 
 extern Settings g_settings;

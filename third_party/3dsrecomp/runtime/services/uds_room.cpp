@@ -38,12 +38,12 @@ void publish_room_events() {
     if (!live_room || room_shutting_down.load(std::memory_order_acquire)) return;
     const bool enabled = wiiu::network::wireless_enabled();
     w8(mem::SHARED_PAGE + 0x67, enabled ? 1 : 0);
-    const bool joined = enabled && live_room->room.joined();
+    const bool joined = enabled && live_room->transport_joined();
     w8(mem::SHARED_PAGE + 0x66, joined ? 3 : 0);
     if (!enabled) return; // Off has no recurring timer or networking worker.
     live_room->events.Publish();
     if (joined) {
-        const auto mac = live_room->room.mac();
+        const auto mac = live_room->active_mac();
         std::copy(mac.begin(), mac.end(), gptr(mem::SHARED_PAGE + 0x60));
     }
     events_timer_pending = true;
@@ -127,17 +127,24 @@ void start_room_uds() {
     wiiu::network::start();
     if(!live_room)return;
     if(!room_chat){room_chat=new azl::ChatSink;live_room->room.SetChatSink(room_chat.load());}
-    if (live_room && !live_room->configuration.host.empty() && !live_room->room.Start(live_room->configuration))
+    if (live_room && wiiu::lan_uds::feature_enabled_in_content() && wiiu::network::view().config.lan_mode) {
+        if (live_room->lan.Start(live_room->configuration.game_id, live_room->configuration.nickname, live_room->configuration.console_id_hash)) {
+            wiiu::network::connection_changed(true);
+            wiiu::network::report(live_room->lan.status_text());
+        } else {
+            LOG("[lan-uds] LAN worker failed to start\n");
+        }
+    } else if (live_room && !live_room->configuration.host.empty() && !live_room->room.Start(live_room->configuration))
         LOG("[uds-room] worker failed to start\n");
 }
 
 bool room_wireless_available() {
-    return wiiu::network::wireless_enabled() && live_room && live_room->room.joined();
+    return wiiu::network::wireless_enabled() && live_room && live_room->transport_joined();
 }
 
 bool room_network_active() {
     // The service exists even for offline play.
-    return live_room && live_room->room.state() != azl::RoomClient::State::Idle;
+    return live_room && (live_room->lan.active() || live_room->room.state() != azl::RoomClient::State::Idle);
 }
 
 static std::string persistent_room_identity() {
@@ -182,7 +189,7 @@ bool register_room_uds() {
     if (config.game_id == 0x0004000000126300ULL)
         live_room->room.SetEarlyGameReceive(true);
     live_room->room.SetChatSink(room_chat.load());
-    live_room->room.SetTickCallback([](u64 now) {
+    auto tick_fn = [](u64 now) {
         if (room_shutting_down.load(std::memory_order_acquire) || !wiiu::network::wireless_enabled()) return;
         live_room->engine.Tick(now);
         // Resumable guest timeouts run on the sole dispatcher. A service
@@ -193,7 +200,9 @@ bool register_room_uds() {
             Lock lk(kmutex);
             live_room->dlp->Tick();
         }
-    });
+    };
+    live_room->room.SetTickCallback(tick_fn);
+    live_room->lan.SetTickCallback(tick_fn);
     live_room->room.SetStateCallback([](azl::RoomClient::State state, azl::RoomClient::Error error) {
         OSReport("[uds-room] %s: %s\n", azl::RoomClient::StateName(state), azl::RoomClient::ErrorName(error));
         wiiu::network::connection_changed(state==azl::RoomClient::State::Joined);
@@ -213,6 +222,17 @@ bool register_room_uds() {
 wiiu::network::Live room_menu_view() {
     wiiu::network::Live result;
     if (!live_room) {result.status="Room service is not initialized.";return result;}
+    if (live_room->lan.active()) {
+        result.joined = true;
+        result.name = "LAN Local (UDP 24873)";
+        {std::lock_guard lock(room_config_mutex); result.nickname = live_room->configuration.nickname;}
+        result.status = live_room->lan.status_text();
+        result.members.push_back(result.nickname + "  -  [Wii U - Local]");
+        for (const auto &p : live_room->lan.peers()) {
+            result.members.push_back(p.nickname + (p.from_3ds ? "  -  [3DS LAN]" : "  -  [Wii U LAN]"));
+        }
+        return result;
+    }
     result.joined=live_room->room.joined();
     const auto info=live_room->room.room_info();result.name=info.name;
     {std::lock_guard lock(room_config_mutex);result.nickname=live_room->configuration.nickname;}
@@ -244,13 +264,16 @@ void room_chat_send(const std::string &text) {
 std::string disconnect_room_uds() {
     checkpoint::Scope state_lock(checkpoint::gate());
     if (!live_room) return "Room service is unavailable.";
+    live_room->lan.Stop();
     if (!live_room->room.Stop()) return "Room worker did not stop; restart the game before reconnecting.";
     live_room->engine.OnTransportDown(azl::NetworkStatusChangeReason::ConnectionLost);
-    return "Disconnected from the room.";
+    wiiu::network::connection_changed(false);
+    return "Disconnected.";
 }
 std::string configure_room_uds(const wiiu::network::Config &settings, const std::string &authentication) {
     checkpoint::Scope state_lock(checkpoint::gate());
     if (!live_room || room_shutting_down.load()) return "Room service is shutting down.";
+    live_room->lan.Stop();
     if (!live_room->room.Stop()) return "Room worker did not stop; restart the game before reconnecting.";
     live_room->engine.OnTransportDown(azl::NetworkStatusChangeReason::ConnectionLost);
     azl::RoomClient::Config config;{std::lock_guard lock(room_config_mutex);config=live_room->configuration;}
@@ -266,6 +289,12 @@ std::string configure_room_uds(const wiiu::network::Config &settings, const std:
         if(settings.enabled && !events_timer_pending) publish_room_events();
     }
     if(!settings.enabled) return "Wireless communication is off.";
+    if(wiiu::lan_uds::feature_enabled_in_content() && settings.lan_mode) {
+        if(!live_room->lan.Start(config.game_id, config.nickname, config.console_id_hash))
+            return "Could not start LAN multiplayer (UDP 24873).";
+        wiiu::network::connection_changed(true);
+        return live_room->lan.status_text();
+    }
     if(config.host.empty()) return "Wireless is on. Enter a server or browse public rooms.";
     if(config.console_id_hash.empty()) return "Could not create the room identity in save storage.";
     if(!room_chat){room_chat=new azl::ChatSink;live_room->room.SetChatSink(room_chat.load());}
@@ -276,6 +305,7 @@ std::string configure_room_uds(const wiiu::network::Config &settings, const std:
 // Never hold kmutex here: the worker can be completing a DLP tick with it.
 void shutdown_room_uds() {
     if (!live_room || room_shutting_down.exchange(true, std::memory_order_acq_rel)) return;
+    live_room->lan.Stop();
     if(!wiiu::network::shutdown()) {live_room->room.RequestStop(true);return;}
     OSReport("[uds-room] shutdown: stopping room worker before process cleanup\n");
     const bool stopped = live_room->room.StopWithin(1000);

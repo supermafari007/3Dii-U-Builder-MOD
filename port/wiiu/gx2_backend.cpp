@@ -33,6 +33,7 @@
 #include <whb/gfx.h>
 
 #include "uber_family.h"
+#include "button_map.h"
 #include "ctgp7_native.h"
 #include "network_menu.h"
 #include "chat_border.h"
@@ -1078,7 +1079,11 @@ void *gpu_memalign(u32 align, u32 size) {
     return p;
 }
 
-void *alloc_surface_mem(u32 size, u32 align, bool &mem1, bool want_mem1) {
+static void *room_from_idle_targets(u32 align, u32 size);
+[[noreturn]] static void no_surface_memory(u32 size);
+
+// drop_idle: targets the game has left alone may go to make room. Only where nothing is going through the list of them (get_surface).
+void *alloc_surface_mem(u32 size, u32 align, bool &mem1, bool want_mem1, bool drop_idle = false) {
     if (want_mem1 && GfxHeapAllocMEM1) {
         void *p = GfxHeapAllocMEM1(size, align);
         if (!p && !mem1_relief) {  // the first time fast memory is full: make room, and try again
@@ -1092,7 +1097,10 @@ void *alloc_surface_mem(u32 size, u32 align, bool &mem1, bool want_mem1) {
     }
     mem1 = false;
     void *p = gpu_memalign(align, size);
-    if (!p) FATAL("out of memory for a %u byte surface\n", size);
+    if (!p && drop_idle) p = room_from_idle_targets(align, size);
+    if (!p && !want_mem1 && GfxHeapAllocMEM1 && (p = GfxHeapAllocMEM1(size, align))) mem1 = true;
+    if (!p && wiiu::heap_spend_reserve()) p = memalign(align, size);  // slow from here on, but the player can still save
+    if (!p) no_surface_memory(size);
     return for_gpu_writes(junk(p, size, 1), size);
 }
 
@@ -1242,7 +1250,7 @@ Surface *get_surface(u32 addr, u32 w, u32 h, u32 fmt, bool depth, const Surface 
         GX2CalcSurfaceSizeAndAlignment(&f);
         GX2InitDepthBufferRegs(&s->db);
         if (screen && mem1_relief && share_depth_block(f)) s->mem1 = s->shared_depth = true;
-        else f.image = alloc_surface_mem(f.imageSize, f.alignment, s->mem1, screen);
+        else f.image = alloc_surface_mem(f.imageSize, f.alignment, s->mem1, screen, true);
     } else {
         memset(&s->cb, 0, sizeof s->cb);
         GX2Surface &f = s->cb.surface;
@@ -1258,7 +1266,7 @@ Surface *get_surface(u32 addr, u32 w, u32 h, u32 fmt, bool depth, const Surface 
         s->cb.viewNumSlices = 1;
         GX2CalcSurfaceSizeAndAlignment(&f);
         GX2InitColorBufferRegs(&s->cb);
-        f.image = alloc_surface_mem(f.imageSize, f.alignment, s->mem1, screen);
+        f.image = alloc_surface_mem(f.imageSize, f.alignment, s->mem1, screen, true);
         memset(&s->tex, 0, sizeof s->tex);
         s->tex.surface = f;
         s->tex.viewNumMips = 1;
@@ -3850,13 +3858,21 @@ static std::atomic<bool> screen_smooth{true};
 volatile bool vblank_pending;
 
 // a quad on the current colour buffer showing a screen's surface: rotated, as the LCDs are mounted sideways
-void draw_screen(const Screen &s, u32 x, u32 y, u32 w, u32 h) {
+void draw_screen(const Screen &s, u32 x, u32 y, u32 w, u32 h, u32 turn = 0) {
     GX2SetViewport((float)x, (float)y, (float)w, (float)h, 0, 1);
     GX2SetScissor(x, y, w, h);
     float *q = (float *)ring_alloc(4 * 16 + 64, 64);
     // positions, then texture coordinates: u across the surface runs down the screen, v runs right to left
     const float v0 = s.flip ? s.v_lo : s.v_hi, v1 = s.flip ? s.v_hi : s.v_lo;
-    const float data[16] = {-1, 1, s.u_hi, v0, 1, 1, s.u_hi, v1, -1, -1, 0, v0, 1, -1, 0, v1};
+    float data[16] = {-1, 1, s.u_hi, v0, 1, 1, s.u_hi, v1, -1, -1, 0, v0, 1, -1, 0, v1};
+    if (turn) {
+        for (int c = 0; c < 4; c++) {
+            float sx, sy;
+            screens::screen_point(turn, (float)(c & 1), (float)(c >> 1), sx, sy);
+            data[c * 4 + 2] = s.u_hi * (1 - sy);
+            data[c * 4 + 3] = v0 + (v1 - v0) * sx;
+        }
+    }
     memcpy(q, data, sizeof data);
     DCFlushRange(q, sizeof data);
     GX2SetAttribBuffer(0, sizeof data, 16, q);
@@ -4113,6 +4129,57 @@ void forget_unused() {
     }
 }
 
+// No block for a new target, though the vertex and texture caches gave up theirs: drop oldest idle targets to recover from long-session OOM.
+static void *room_from_idle_targets(u32 align, u32 size) {
+    if (wiiu::menu_open()) return nullptr;
+    u32 dropped = 0, lost = 0;
+    u64 freed = 0;
+    void *p = nullptr;
+    for (const bool lossy : {false, true}) {
+        const u64 idle = lossy ? 120 : 8;
+        while (!p) {
+            size_t oldest = surfaces.size();
+            for (size_t i = 0; i < surfaces.size(); ++i) {
+                Surface &s = *surfaces[i];
+#ifdef RECOMP_RESUMABLE
+                if (s.checkpoint_pins) continue;
+#endif
+                if (s.mem1 || s.shared_depth || !s.image() || s.last_use + idle > use_counter || &s == cur_color || &s == cur_depth || s.in_list ||
+                    &s == depth_owner || transfer_source(s) || (oldest < surfaces.size() && surfaces[oldest]->last_use <= s.last_use)) continue;
+                if (!lossy && !s.depth && s.gpu_newer && !surface_readback::owned(s, surfaces).empty()) continue;
+                oldest = i;
+            }
+            if (oldest == surfaces.size()) break;
+            Surface &s = *surfaces[oldest];
+            if (!lossy) surface_readback::retire(s, surfaces);
+            flush_surface(s);
+            draw_done();
+            freed += s.image_size();
+            free(s.image());
+            surfaces.erase(surfaces.begin() + oldest);
+            ++dropped;
+            lost += lossy;
+            p = memalign(align, size);
+        }
+    }
+    if (dropped) {
+        state_sent_valid = false;
+        state_lost = true;
+    }
+    LOG("[gx2] %u idle targets let go for a %u byte surface (%u KB, %u with a picture only they held), %u left: %s\n", dropped, size,
+        (u32)(freed >> 10), lost, (u32)surfaces.size(), p ? "recovered" : "failed");
+    return p;
+}
+
+static void no_surface_memory(u32 size) {
+    u64 held = 0;
+    for (const auto &s : surfaces) held += s->mem1 || s->shared_depth ? 0 : s->image_size();
+    const MEMHeapHandle h = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2);
+    FATAL("out of memory for a %u byte surface\n%u KB free, the largest block %u KB; %u surfaces %u KB, textures %u KB, vertices %u KB\n", size,
+          (u32)(MEMGetTotalFreeSizeForExpHeap(h) >> 10), (u32)(MEMGetAllocatableSizeForExpHeapEx(h, 64) >> 10), (u32)surfaces.size(), (u32)(held >> 10),
+          (u32)(tex_memory >> 10), (u32)(vtx_cache_size >> 10));
+}
+
 void draw_fps();  // the frame rate counter (below, beside the text it draws)
 
 // Two clock reads per present, independent of the expensive draw timers. Average
@@ -4196,6 +4263,11 @@ void present() {
     publish_draw_trace();
     st_flips++;
     if (st_flips == 1) OSReport("[3dii-u startup] first GPU present submitted\n");
+    if (wiiu::heap_low.load(std::memory_order_acquire)) {
+        LOG("[gx2] the heap ran out: emptying the caches\n");
+        relieve_memory(8u << 20);
+        wiiu::heap_relieved();
+    }
     use_counter++;
     turn_budget = TURN_BYTES;
     forget_unused();
@@ -4259,6 +4331,10 @@ using screens::Rect;
 
 void draw_rect(u32 w, u32 h, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1);
 
+// Wii Remote IR pointer on TV (pixels) while over bottom screen; -1 otherwise
+std::atomic<int> pointer_tv_x{-1}, pointer_tv_y{-1};
+void draw_pointer(u32 w, u32 h, float x, float y);
+
 void show_screen(int which, GX2Texture *tex, bool flip, float v_lo = 0, float v_hi = 1, float u_hi = 1) {
     if (which == 0) top_shown = true, st_top_pictures++;
     else frame_cap_wait();
@@ -4281,7 +4357,9 @@ void show_screen(int which, GX2Texture *tex, bool flip, float v_lo = 0, float v_
         GX2SetColorBuffer(tv_cb, GX2_RENDER_TARGET_0);
         cur_color = nullptr;
         begin_blit();
-        draw_screen(sc, r.x, r.y, r.w, r.h);
+        draw_screen(sc, r.x, r.y, r.w, r.h, r.turn);
+        const int px = pointer_tv_x.load(std::memory_order_relaxed), py = pointer_tv_y.load(std::memory_order_relaxed);
+        if (which == 1 && px >= 0) draw_pointer(tv_cb->surface.width, tv_cb->surface.height, (float)px, (float)py);
         GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, tv_cb->surface.image, tv_cb->surface.imageSize);
     }
     const u32 dw = drc_cb->surface.width, dh = drc_cb->surface.height;
@@ -4304,7 +4382,7 @@ void show_screen(int which, GX2Texture *tex, bool flip, float v_lo = 0, float v_
         paint(rx1, own.y, ox1, oy1);    // right
         paint(r.x, own.y, rx1, r.y);    // above
         paint(r.x, ry1, rx1, oy1);      // below
-        draw_screen(sc, r.x, r.y, r.w, r.h);
+        draw_screen(sc, r.x, r.y, r.w, r.h, r.turn);
         GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, drc_cb->surface.image, drc_cb->surface.imageSize);
     }
     state_lost = true;
@@ -4421,6 +4499,22 @@ void make_shapes() {
         const float left = x - 4, top = (y - 4) - (x - 4) / 2, bottom = (28 - y) - (x - 4) / 2;
         return std::min({left, top * 0.894f, bottom * 0.894f}) + 0.5f;  // 0.894: 1/|(1, 1/2)|, a distance from the slanted sides
     });
+}
+
+void draw_pointer(u32 w, u32 h, float x, float y) {
+    GX2SetViewport(0, 0, (float)w, (float)h, 0, 1);
+    GX2SetScissor(0, 0, w, h);
+    GX2SetPixelTexture(&disk_tex, 0);
+    GX2SetPixelSampler(&blit_sampler, 0);
+    GX2SetColorControl(GX2_LOGIC_OP_COPY, 1, FALSE, TRUE);
+    GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD, FALSE, GX2_BLEND_MODE_ONE, GX2_BLEND_MODE_ZERO, GX2_BLEND_COMBINE_MODE_ADD);
+    const float s = h / 720.0f, outer = 12 * s, inner = 8 * s;
+    set_blit_colors(0, 0, 0, 0, 0, 0);
+    draw_rect(w, h, x - outer, y - outer, x + outer, y + outer, 0, 0, 1, 1);
+    set_blit_colors(1, 1, 1, 0, 0, 0);
+    draw_rect(w, h, x - inner, y - inner, x + inner, y + inner, 0, 0, 1, 1);
+    GX2SetColorControl(GX2_LOGIC_OP_COPY, 0, FALSE, TRUE);
+    set_blit_colors(1, 1, 1, 0, 0, 0);
 }
 
 // a rectangle with round corners of radius r, in the colour set_blit_colors gave, disk_tex bound
@@ -5818,11 +5912,117 @@ static bool menu_action_adjustable(int aid) {
 
 bool ctrl_menu_open() { return ctrl_menu_is_open; }
 
+static bool ctrl_remap_open = false;
+static int ctrl_remap_sel = 0;
+
+static buttons::Kind ctrl_mode_to_kind(int mode) {
+    switch ((mod_ui::CtrlMode)mode) {
+    case mod_ui::CtrlMode::Pro: return buttons::Pro;
+    case mod_ui::CtrlMode::GameCube: return buttons::GameCube;
+    case mod_ui::CtrlMode::Nunchuk: return buttons::Nunchuk;
+    case mod_ui::CtrlMode::Wiimote: return buttons::Sideways;
+    case mod_ui::CtrlMode::Classic: return buttons::Classic;
+    default: return buttons::GamePad;
+    }
+}
+
+static int ctrl_remap_keys(buttons::Kind kind, buttons::Key (&out)[buttons::kKeys]) {
+    int n = 0;
+    for (int i = 0; i < buttons::kKeys; i++) {
+        if (buttons::has(kind, (buttons::Key)i)) out[n++] = (buttons::Key)i;
+    }
+    return n;
+}
+
+static const char *ctrl_physical_name(buttons::Kind kind, buttons::Key k) {
+    using namespace buttons;
+    if (kind == GameCube) {
+        static const char *const n[kKeys] = {"A", "B", "X", "Y", "Start", "Z", "L", "R", "ZL", "ZR", "Up", "Down", "Left", "Right"};
+        return n[k];
+    }
+    if (kind == Nunchuk) {
+        static const char *const n[kKeys] = {"A", "B", "1", "2", "+", "-", "C", "Z", "ZL", "ZR", "Up", "Down", "Left", "Right"};
+        return n[k];
+    }
+    if (kind == Sideways) {
+        static const char *const n[kKeys] = {"2", "1", "A", "B", "+", "-", "L", "R", "ZL", "ZR", "Up", "Down", "Left", "Right"};
+        return n[k];
+    }
+    static const char *const n[kKeys] = {"A", "B", "X", "Y", "+", "-", "L", "R", "ZL", "ZR", "Up", "Down", "Left", "Right"};
+    return n[k];
+}
+
+static const char *ctrl_target_name(buttons::Target t, const char *none_txt) {
+    using namespace buttons;
+    switch (t) {
+    case AsA: return "3DS A";
+    case AsB: return "3DS B";
+    case AsX: return "3DS X";
+    case AsY: return "3DS Y";
+    case AsStart: return "Start";
+    case AsL: return "L";
+    case AsR: return "R";
+    case AsZL: return "ZL";
+    case AsZR: return "ZR";
+    case AsSelect: return "Select";
+    case AsUp: return "D-Up";
+    case AsDown: return "D-Down";
+    case AsLeft: return "D-Left";
+    case AsRight: return "D-Right";
+    default: return none_txt;
+    }
+}
+
 void ctrl_menu_input(u32 pressed, bool toggle) {
     if (!ctrl_menu_is_open) {
         if (menu_allowed && toggle && !menu_is_open) {
             ctrl_menu_sel = mod_ui::active_ctrl.load(std::memory_order_relaxed);
+            ctrl_remap_open = false;
+            ctrl_remap_sel = 0;
             ctrl_menu_is_open = true;
+            audio::menu_click();
+        }
+        return;
+    }
+    if (ctrl_remap_open) {
+        const buttons::Kind kind = ctrl_mode_to_kind(ctrl_menu_sel);
+        buttons::Key keys[buttons::kKeys];
+        const int count = ctrl_remap_keys(kind, keys);
+        if (ctrl_remap_sel >= count) ctrl_remap_sel = 0;
+        if (toggle) {
+            ctrl_remap_open = false;
+            ctrl_menu_is_open = false;
+            wiiu::settings_due = true;
+            audio::menu_click();
+            return;
+        }
+        if (pressed & VPAD_BUTTON_B) {
+            ctrl_remap_open = false;
+            wiiu::settings_due = true;
+            audio::menu_click();
+            return;
+        }
+        if (pressed & VPAD_BUTTON_UP) {
+            ctrl_remap_sel = (ctrl_remap_sel + count - 1) % count;
+            audio::menu_click();
+        } else if (pressed & VPAD_BUTTON_DOWN) {
+            ctrl_remap_sel = (ctrl_remap_sel + 1) % count;
+            audio::menu_click();
+        } else if (pressed & (VPAD_BUTTON_RIGHT | VPAD_BUTTON_A)) {
+            const buttons::Key k = keys[ctrl_remap_sel];
+            const buttons::Target cur = buttons::target(g_settings.buttons[kind], k);
+            buttons::choose(g_settings.buttons[kind], k, (buttons::Target)((cur + 1) % buttons::kTargets));
+            wiiu::settings_due = true;
+            audio::menu_click();
+        } else if (pressed & VPAD_BUTTON_LEFT) {
+            const buttons::Key k = keys[ctrl_remap_sel];
+            const buttons::Target cur = buttons::target(g_settings.buttons[kind], k);
+            buttons::choose(g_settings.buttons[kind], k, (buttons::Target)((cur + buttons::kTargets - 1) % buttons::kTargets));
+            wiiu::settings_due = true;
+            audio::menu_click();
+        } else if (pressed & VPAD_BUTTON_Y) {
+            memset(g_settings.buttons[kind], 0, sizeof g_settings.buttons[kind]);
+            wiiu::settings_due = true;
             audio::menu_click();
         }
         return;
@@ -5841,6 +6041,12 @@ void ctrl_menu_input(u32 pressed, bool toggle) {
         ctrl_menu_sel = (ctrl_menu_sel + 1) % count;
         audio::menu_click();
     }
+    if (pressed & VPAD_BUTTON_X) {
+        ctrl_remap_sel = 0;
+        ctrl_remap_open = true;
+        audio::menu_click();
+        return;
+    }
     if (pressed & VPAD_BUTTON_A) {
         mod_ui::active_ctrl.store(ctrl_menu_sel, std::memory_order_relaxed);
         ctrl_menu_is_open = false;
@@ -5850,11 +6056,38 @@ void ctrl_menu_input(u32 pressed, bool toggle) {
 
 void ctrl_menu_touch(int x, int y) {
     if (!ctrl_menu_is_open) return;
-    const int cx0 = 152, cy0 = 54, cx1 = 702;
+    if (ctrl_remap_open) {
+        const buttons::Kind kind = ctrl_mode_to_kind(ctrl_menu_sel);
+        buttons::Key keys[buttons::kKeys];
+        const int count = ctrl_remap_keys(kind, keys);
+        const int rows = (count + 1) / 2;
+        for (int i = 0; i < count; i++) {
+            const int col = i / rows;
+            const int row = i % rows;
+            const int bx0 = col == 0 ? 116 : 434;
+            const int bx1 = col == 0 ? 418 : 736;
+            const int by0 = 104 + row * 44;
+            if (x >= bx0 && x <= bx1 && y >= by0 && y <= by0 + 38) {
+                if (ctrl_remap_sel != i) {
+                    ctrl_remap_sel = i;
+                    audio::menu_click();
+                } else {
+                    const buttons::Key k = keys[i];
+                    const buttons::Target cur = buttons::target(g_settings.buttons[kind], k);
+                    buttons::choose(g_settings.buttons[kind], k, (buttons::Target)((cur + 1) % buttons::kTargets));
+                    wiiu::settings_due = true;
+                    audio::menu_click();
+                }
+                return;
+            }
+        }
+        return;
+    }
+    const int cx0 = 152, cy0 = 34, cx1 = 702;
     if (x < cx0 + 18 || x > cx1 - 18) return;
     for (int i = 0; i < (int)mod_ui::CtrlMode::Count; i++) {
-        const int y0 = cy0 + 72 + i * 52;
-        if (y >= y0 && y <= y0 + 44) {
+        const int y0 = cy0 + 66 + i * 50;
+        if (y >= y0 && y <= y0 + 42) {
             if (ctrl_menu_sel != i) {
                 ctrl_menu_sel = i;
                 audio::menu_click();
@@ -5953,13 +6186,14 @@ void menu_input(u32 pressed, bool toggle) {
         }
 #endif
         else if (aid == MA_BACKUP) save_backup::requests.request(save_backup::Action::Export);
-        else if (aid == MA_RESTORE || aid == MA_RESTART) {
+        else if (aid == MA_RESTORE || aid == MA_RESTART || aid == MA_QUIT) {
             if (menu_confirm == aid) {
                 if (aid == MA_RESTORE) save_backup::requests.request(save_backup::Action::StageRestore);
-                else menu_restart = true;
+                else if (aid == MA_RESTART) menu_restart = true;
+                else menu_quit = true;
                 menu_confirm = -1;
             } else menu_confirm = aid;
-        } else if (aid == MA_QUIT) menu_quit = true;
+        }
     }
 #else
     if (!menu_is_open) {
@@ -6094,8 +6328,11 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
     static const char *const k_languages[12] = {"JAPANESE", "ENGLISH", "FRENCH",  "GERMAN",     "ITALIAN", "SPANISH",
                                                 "CHINESE",  "KOREAN",  "DUTCH",   "PORTUGUESE", "RUSSIAN", "CHINESE (TW)"};
     static const char *const k_tv_layouts[screens::kTvLayouts] = {"TOP SCREEN",      "SIDE BY SIDE",  "STACKED",
-                                                                  "BIG TOP + SMALL", "BOTTOM SCREEN", "BIG BOTTOM + SMALL", "TOP SCREEN (16:9)"};
-    static const char *const k_pad_layouts[screens::kPadLayouts] = {"BOTTOM SCREEN", "TOP SCREEN", "STACKED", "SIDE BY SIDE", "TOP SCREEN (16:9)", "BOTTOM SCREEN (16:9)"};
+                                                                  "BIG TOP + SMALL", "BOTTOM SCREEN", "BIG BOTTOM + SMALL", "TOP SCREEN (16:9)",
+                                                                  "BOOK (RIGHT)",    "BOOK (LEFT)"};
+    static const char *const k_pad_layouts[screens::kPadLayouts] = {"BOTTOM SCREEN", "TOP SCREEN", "STACKED", "SIDE BY SIDE",
+                                                                    "TOP SCREEN (16:9)", "BOTTOM SCREEN (16:9)", "BOOK (RIGHT)", "BOOK (LEFT)",
+                                                                    "BIG BOTTOM", "BIG TOP"};
     char line[48], vol[32], lang[40], tv[40], pad[40], res[32], cap[40];
     snprintf(line, sizeof line, "GAME SPEED: %d%%", menu_speed);
     snprintf(vol, sizeof vol, "VOLUME: %d%%", menu_volume);
@@ -6282,7 +6519,7 @@ static void draw_menu_on(GX2ColorBuffer *cb) {
             break;
         case MA_SPEED: lbl = tr.game_speed; val = speed; break;
         case MA_RESTART: lbl = (confirm == MA_RESTART) ? tr.confirm_restart : tr.restart_game; danger = (confirm == MA_RESTART); break;
-        case MA_QUIT: lbl = tr.quit_to_wiiu; danger = true; break;
+        case MA_QUIT: lbl = (confirm == MA_QUIT) ? tr.confirm_quit : tr.quit_to_wiiu; danger = true; break;
         case MA_TV: lbl = tr.tv_display; val = tr.tv_layouts[tv_layout % screens::kTvLayouts]; break;
         case MA_PAD: lbl = tr.pad_display; val = tr.pad_layouts[pad_layout % screens::kPadLayouts]; break;
         case MA_RES: lbl = tr.resolution; val = res; break;
@@ -6423,18 +6660,71 @@ static void draw_ctrl_menu_on(GX2ColorBuffer *cb) {
     fill(0, 0, W, H);
 
     // Centered floating card
-    const float cx0 = at(152), cy0 = at(54), cx1 = W - at(152), cy1 = H - at(54);
+    if (ctrl_remap_open) {
+        const auto &rt = mod_ui::kRemapStrings[li];
+        const buttons::Kind kind = ctrl_mode_to_kind(sel);
+        buttons::Key keys[buttons::kKeys];
+        const int count = ctrl_remap_keys(kind, keys);
+        const int rows = (count + 1) / 2;
+        const float cx0 = at(96), cy0 = at(26), cx1 = W - at(96), cy1 = H - at(26);
+        paint(0.0f, 0.737f, 0.922f);
+        draw_round_rect(w, h, cx0 - at(2), cy0 - at(2), cx1 + at(2), cy1 + at(2), at(18));
+        paint(0.075f, 0.110f, 0.180f);
+        draw_round_rect(w, h, cx0, cy0, cx1, cy1, at(16));
+
+        char title_buf[128];
+        snprintf(title_buf, sizeof title_buf, "%s%s", rt.title_prefix, tr.ctrl_names[sel % (int)mod_ui::CtrlMode::Count]);
+        text(title_buf, cx0 + at(22), cy0 + at(12), 18, 0.96f, 0.97f, 1.0f);
+        text(rt.sub, cx0 + at(22), cy0 + at(38), 12, 0.57f, 0.63f, 0.74f);
+
+        for (int i = 0; i < count; i++) {
+            const int col = i / rows;
+            const int row = i % rows;
+            const float bx0 = at(col == 0 ? 116 : 434);
+            const float bx1 = at(col == 0 ? 418 : 736);
+            const float by0 = at(104 + row * 44);
+            const float by1 = by0 + at(38);
+            const bool is_sel = (i == ctrl_remap_sel);
+            const buttons::Key k = keys[i];
+            const buttons::Target t = buttons::target(g_settings.buttons[kind], k);
+            const bool custom = g_settings.buttons[kind][k] != 0;
+
+            if (is_sel) {
+                paint(0.0f, 0.737f, 0.922f);
+                draw_round_rect(w, h, bx0 - at(2), by0 - at(2), bx1 + at(2), by1 + at(2), at(10));
+                paint(0.063f, 0.176f, 0.243f);
+                draw_round_rect(w, h, bx0, by0, bx1, by1, at(8));
+            } else {
+                paint(0.106f, 0.149f, 0.231f);
+                draw_round_rect(w, h, bx0, by0, bx1, by1, at(8));
+            }
+
+            const char *pname = ctrl_physical_name(kind, k);
+            const char *tname = ctrl_target_name(t, rt.none_txt);
+            text(pname, bx0 + at(14), by0 + at(9), 15, is_sel ? 0.16f : 0.96f, is_sel ? 0.88f : 0.97f, 1.0f);
+            const float tw = text_w(tname, 15);
+            if (custom) text(tname, bx1 - at(14) - tw, by0 + at(9), 15, 0.133f, 0.847f, 0.667f);
+            else text(tname, bx1 - at(14) - tw, by0 + at(9), 15, is_sel ? 0.96f : 0.62f, is_sel ? 0.97f : 0.68f, is_sel ? 1.0f : 0.78f);
+        }
+
+        const float fw = text_w(rt.footer, 13);
+        text(rt.footer, cx0 + (cx1 - cx0 - fw) / 2, cy1 - at(28), 13, 0.57f, 0.63f, 0.74f);
+        GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, cb->surface.image, cb->surface.imageSize);
+        return;
+    }
+
+    const float cx0 = at(152), cy0 = at(34), cx1 = W - at(152), cy1 = H - at(34);
     paint(0.0f, 0.737f, 0.922f);
     draw_round_rect(w, h, cx0 - at(2), cy0 - at(2), cx1 + at(2), cy1 + at(2), at(18));
     paint(0.075f, 0.110f, 0.180f);
     draw_round_rect(w, h, cx0, cy0, cx1, cy1, at(16));
 
-    text(tr.ctrl_title, cx0 + at(22), cy0 + at(14), 19, 0.96f, 0.97f, 1.0f);
-    text(tr.ctrl_sub, cx0 + at(22), cy0 + at(41), 13, 0.57f, 0.63f, 0.74f);
+    text(tr.ctrl_title, cx0 + at(22), cy0 + at(12), 19, 0.96f, 0.97f, 1.0f);
+    text(tr.ctrl_sub, cx0 + at(22), cy0 + at(38), 13, 0.57f, 0.63f, 0.74f);
 
     for (int i = 0; i < (int)mod_ui::CtrlMode::Count; i++) {
-        const float y0 = cy0 + at(72 + i * 52);
-        const float y1 = y0 + at(44);
+        const float y0 = cy0 + at(66 + i * 50);
+        const float y1 = y0 + at(42);
         const bool is_sel = (i == sel);
         const bool is_act = (i == active);
         const bool is_conn = (conn & (1u << i)) != 0;
@@ -6892,21 +7182,11 @@ static int kb_press(int row, int col) {
     return 0;
 }
 
-static std::atomic<bool> kb_native{false};
-
-bool keyboard_open() { return kb_active || kb_native; }
+bool keyboard_open() { return kb_active; }
 
 void keyboard_input(u32 pressed, bool touch_began, u16 x, u16 y) {
     int choice = 0;
     std::string result;
-    if (kb_native) {  // Wii U system keyboard (or MOD overlay fallback in Cemu) has the game's text
-        bool ok = false;
-        if (network_keyboard::take(result, ok)) {
-            kb_native = false;
-            swkbd::finish(result, ok);
-            return;
-        }
-    }
     {
         std::lock_guard<std::mutex> lock(kb_m);
         if (!kb_active) {
@@ -6924,12 +7204,13 @@ void keyboard_input(u32 pressed, bool touch_began, u16 x, u16 y) {
                 kb_row = kb_req.numpad ? 0 : 1;
                 kb_col = 0;
                 kb_page = 0;
-            } else if (!kb_native && swkbd::pending(&kb_req)) {
+            } else if (swkbd::pending(&kb_req)) {
                 kb_network = false;
-                // Prefer native Wii U system keyboard by default (automatically falls back to MOD overlay in Cemu)
-                network_keyboard::request(kb_req.hint, kb_req.initial, kb_req.max_len > 0 ? kb_req.max_len : 63,
-                                          kb_req.password, kb_req.numpad, true);
-                kb_native = true;
+                kb_text = kb_req.initial;
+                kb_active = true;
+                kb_row = kb_req.numpad ? 0 : 1;
+                kb_col = 0;
+                kb_page = 0;
             }
             return;
         }
@@ -6991,15 +7272,6 @@ void keyboard_input(u32 pressed, bool touch_began, u16 x, u16 y) {
         if (kb_network) { kb_network = false; network_keyboard::fallback_finish(result, choice > 0); }
         else swkbd::finish(result, choice > 0);
     }
-}
-
-static void native_keyboard_target(bool tv) {
-    GX2ColorBuffer *cb = tv ? tv_cb : drc_cb;
-    GX2ClearColor(cb, 0.11f, 0.17f, 0.35f, 1);
-    restore_context();
-    GX2SetColorBuffer(cb, GX2_RENDER_TARGET_0);
-    GX2SetViewport(0, 0, (float)cb->surface.width, (float)cb->surface.height, 0, 1);
-    GX2SetScissor(0, 0, cb->surface.width, cb->surface.height);
 }
 
 static bool draw_keyboard() {
@@ -7719,9 +7991,6 @@ void gfx_pump(bool quiet) {
     } else if (ctrl_menu_is_open) {
         draw_ctrl_menu();
         screen_fresh = true;
-    } else if (kb_native && network_keyboard::active() && network_keyboard::draw(native_keyboard_target)) {
-        restore_context();
-        screen_fresh = true;
     } else if (draw_keyboard() || draw_mii_selector(mii_layout)) {
         screen_fresh = true;
     } else if (ctgp7_native::available() && ctgp7_native::active_screen() != ctgp7_native::Screen::None) {
@@ -8011,6 +8280,24 @@ static void write_report() {
     st_uploads = st_upload_bytes = st_gpu_decodes = 0;
     st_upload_ms = 0;
     report_draws_per_flip = draws / flips;
+}
+
+void gfx_relieve_heap() { gpu::relieve_memory(8u << 20); }
+void *gfx_memalign(u32 align, u32 size) { return gpu::gpu_memalign(align, size); }
+
+bool pointer_to_bottom(bool valid, float x, float y, u16 &tx, u16 &ty) {
+    u32 bx, by;
+    const u32 w = tv_cb ? tv_cb->surface.width : 0, h = tv_cb ? tv_cb->surface.height : 0;
+    const u32 px = (u32)std::clamp((x + 1) * 0.5f * w, 0.0f, w - 1.0f), py = (u32)std::clamp((y + 1) * 0.5f * h, 0.0f, h - 1.0f);
+    if (!valid || !w || !screens::tv_touch(tv_layout, px, py, w, h, bx, by)) {
+        pointer_tv_x.store(-1, std::memory_order_relaxed);
+        return false;
+    }
+    pointer_tv_y.store((int)py, std::memory_order_relaxed);
+    pointer_tv_x.store((int)px, std::memory_order_relaxed);
+    tx = (u16)bx;
+    ty = (u16)by;
+    return true;
 }
 
 void touch_to_bottom(u16 x, u16 y, bool &touch, u16 &tx, u16 &ty) {

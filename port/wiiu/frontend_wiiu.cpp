@@ -12,6 +12,7 @@
 #include <coreinit/time.h>
 #include <coreinit/title.h>
 #include <coreinit/userconfig.h>
+#include <gx2/display.h>
 #include <gx2/event.h>
 #include <proc_ui/procui.h>
 #include <sysapp/launch.h>
@@ -42,16 +43,20 @@
 
 #include "audio/host.h"
 #include "audio_iface.h"
+#include "button_map.h"
 #include "ctgp7_native.h"
 #include "frontend.h"
+#include "gc_adapter.h"
 #include "gpu_iface.h"
 #include "kernel.h"
 #include "loader.h"
 #include "menu_shortcut.h"
 #include "mod_ui.h"
+#include "motion_plus.h"
 #include "network_menu.h"
 #include "network_keyboard.h"
 #include "network_settings.h"
+#include "remote_map.h"
 #include "wup_update_guard.h"
 #include "motion_input.h"
 #include "service.h"
@@ -190,7 +195,7 @@ static OSThread *spawn(OSThreadEntryPointFn fn, int core, int prio, u32 stack_si
     return t;
 }
 
-static volatile bool quitting, quit_complete, gpu_parked, audio_parked, gfx_may_close, gpu_done;
+static volatile bool quitting, gpu_parked, audio_parked, gfx_may_close, gpu_done;
 static OSEvent video_job, video_done;
 static OSMutex video_mutex;
 static void (*video_work)(void *);
@@ -250,6 +255,22 @@ static uint32_t on_release(void *) {
     }
     home_release_ms = (int)OSTicksToMilliseconds(OSGetSystemTime() - t0);
     return 0;
+}
+
+// Closing, step by step: each has its own time limit, and past it the watchdog ends the process.
+static const char *volatile quit_step;
+static std::atomic<OSTime> quit_limit{0};
+static void closing(const char *step, u32 seconds) {
+    quit_step = step;
+    quit_limit.store(OSGetSystemTime() + OSSecondsToTicks(seconds));
+    OSReport("[3dii-u quit] %s\n", step);
+}
+
+// Allow turning on the GamePad after the game has already started (wrapped via -Wl,--wrap=GX2GetSystemDRCMode).
+extern "C" GX2DrcRenderMode __real_GX2GetSystemDRCMode();
+extern "C" GX2DrcRenderMode __wrap_GX2GetSystemDRCMode() {
+    const GX2DrcRenderMode mode = __real_GX2GetSystemDRCMode();
+    return mode == GX2_DRC_RENDER_MODE_DISABLED ? GX2_DRC_RENDER_MODE_SINGLE : mode;
 }
 
 static uint32_t on_acquire(void *) {
@@ -371,22 +392,152 @@ static int gpu_thread(int, void *) {
     return 0;
 }
 
-// A Wii U Pro Controller's buttons, as the GamePad's are mapped (map_buttons)
-static u32 map_pro(u32 h, bool z_too) {
-    u32 b = 0;
-    if (h & WPAD_PRO_BUTTON_A) b |= 1u << 0;
-    if (h & WPAD_PRO_BUTTON_B) b |= 1u << 1;
-    if (h & WPAD_PRO_BUTTON_MINUS) b |= 1u << 2;
-    if (h & WPAD_PRO_BUTTON_PLUS) b |= 1u << 3;
-    if (h & WPAD_PRO_BUTTON_RIGHT) b |= 1u << 4;
-    if (h & WPAD_PRO_BUTTON_LEFT) b |= 1u << 5;
-    if (h & WPAD_PRO_BUTTON_UP) b |= 1u << 6;
-    if (h & WPAD_PRO_BUTTON_DOWN) b |= 1u << 7;
-    if (h & (WPAD_PRO_BUTTON_R | (z_too ? WPAD_PRO_BUTTON_ZR : 0))) b |= 1u << 8;
-    if (h & (WPAD_PRO_BUTTON_L | (z_too ? WPAD_PRO_BUTTON_ZL : 0))) b |= 1u << 9;
-    if (h & WPAD_PRO_BUTTON_X) b |= 1u << 10;
-    if (h & WPAD_PRO_BUTTON_Y) b |= 1u << 11;
-    return b;
+// Convert GamePad / Pro / Classic / Nunchuk / Sideways buttons into buttons::Key bitmask (button_map.h)
+static u32 gamepad_to_keys(u32 h) {
+    using namespace buttons;
+    u32 k = 0;
+    if (h & VPAD_BUTTON_A) k |= bit(A);
+    if (h & VPAD_BUTTON_B) k |= bit(B);
+    if (h & VPAD_BUTTON_X) k |= bit(X);
+    if (h & VPAD_BUTTON_Y) k |= bit(Y);
+    if (h & VPAD_BUTTON_PLUS) k |= bit(Plus);
+    if (h & VPAD_BUTTON_MINUS) k |= bit(Minus);
+    if (h & VPAD_BUTTON_L) k |= bit(L);
+    if (h & VPAD_BUTTON_R) k |= bit(R);
+    if (h & VPAD_BUTTON_ZL) k |= bit(ZL);
+    if (h & VPAD_BUTTON_ZR) k |= bit(ZR);
+    if (h & VPAD_BUTTON_UP) k |= bit(Up);
+    if (h & VPAD_BUTTON_DOWN) k |= bit(Down);
+    if (h & VPAD_BUTTON_LEFT) k |= bit(Left);
+    if (h & VPAD_BUTTON_RIGHT) k |= bit(Right);
+    return k;
+}
+
+static u32 pro_to_keys(u32 h) {
+    using namespace buttons;
+    u32 k = 0;
+    if (h & WPAD_PRO_BUTTON_A) k |= bit(A);
+    if (h & WPAD_PRO_BUTTON_B) k |= bit(B);
+    if (h & WPAD_PRO_BUTTON_X) k |= bit(X);
+    if (h & WPAD_PRO_BUTTON_Y) k |= bit(Y);
+    if (h & WPAD_PRO_BUTTON_PLUS) k |= bit(Plus);
+    if (h & WPAD_PRO_BUTTON_MINUS) k |= bit(Minus);
+    if (h & WPAD_PRO_BUTTON_L) k |= bit(L);
+    if (h & WPAD_PRO_BUTTON_R) k |= bit(R);
+    if (h & WPAD_PRO_BUTTON_ZL) k |= bit(ZL);
+    if (h & WPAD_PRO_BUTTON_ZR) k |= bit(ZR);
+    if (h & WPAD_PRO_BUTTON_UP) k |= bit(Up);
+    if (h & WPAD_PRO_BUTTON_DOWN) k |= bit(Down);
+    if (h & WPAD_PRO_BUTTON_LEFT) k |= bit(Left);
+    if (h & WPAD_PRO_BUTTON_RIGHT) k |= bit(Right);
+    return k;
+}
+
+static u32 classic_to_keys(u32 h) {
+    using namespace buttons;
+    h = remote::classic_buttons(h);
+    u32 k = 0;
+    if (h & WPAD_CLASSIC_BUTTON_A) k |= bit(A);
+    if (h & WPAD_CLASSIC_BUTTON_B) k |= bit(B);
+    if (h & WPAD_CLASSIC_BUTTON_X) k |= bit(X);
+    if (h & WPAD_CLASSIC_BUTTON_Y) k |= bit(Y);
+    if (h & WPAD_CLASSIC_BUTTON_PLUS) k |= bit(Plus);
+    if (h & WPAD_CLASSIC_BUTTON_MINUS) k |= bit(Minus);
+    if (h & WPAD_CLASSIC_BUTTON_L) k |= bit(L);
+    if (h & WPAD_CLASSIC_BUTTON_R) k |= bit(R);
+    if (h & WPAD_CLASSIC_BUTTON_ZL) k |= bit(ZL);
+    if (h & WPAD_CLASSIC_BUTTON_ZR) k |= bit(ZR);
+    if (h & WPAD_CLASSIC_BUTTON_UP) k |= bit(Up);
+    if (h & WPAD_CLASSIC_BUTTON_DOWN) k |= bit(Down);
+    if (h & WPAD_CLASSIC_BUTTON_LEFT) k |= bit(Left);
+    if (h & WPAD_CLASSIC_BUTTON_RIGHT) k |= bit(Right);
+    return k;
+}
+
+static u32 nunchuk_to_keys(u32 wpad_h, u32 nun_h) {
+    using namespace buttons;
+    u32 k = 0;
+    if (wpad_h & WPAD_BUTTON_A) k |= bit(A);
+    if (wpad_h & WPAD_BUTTON_B) k |= bit(B);
+    if (wpad_h & WPAD_BUTTON_1) k |= bit(X);
+    if (wpad_h & WPAD_BUTTON_2) k |= bit(Y);
+    if (wpad_h & WPAD_BUTTON_PLUS) k |= bit(Plus);
+    if (wpad_h & WPAD_BUTTON_MINUS) k |= bit(Minus);
+    if (nun_h & WPAD_NUNCHUK_BUTTON_C) k |= bit(L);
+    if (nun_h & WPAD_NUNCHUK_BUTTON_Z) k |= bit(R);
+    if (wpad_h & WPAD_BUTTON_UP) k |= bit(Up);
+    if (wpad_h & WPAD_BUTTON_DOWN) k |= bit(Down);
+    if (wpad_h & WPAD_BUTTON_LEFT) k |= bit(Left);
+    if (wpad_h & WPAD_BUTTON_RIGHT) k |= bit(Right);
+    return k;
+}
+
+static u32 sideways_to_keys(u32 h) {
+    using namespace buttons;
+    u32 k = 0;
+    if (h & WPAD_BUTTON_2) k |= bit(A);
+    if (h & WPAD_BUTTON_1) k |= bit(B);
+    if (h & WPAD_BUTTON_A) k |= bit(X);
+    if (h & WPAD_BUTTON_B) k |= bit(Y);
+    if (h & WPAD_BUTTON_PLUS) k |= bit(Plus);
+    if (h & WPAD_BUTTON_MINUS) k |= bit(Minus);
+    if (h & WPAD_BUTTON_RIGHT) k |= bit(Up);
+    if (h & WPAD_BUTTON_LEFT) k |= bit(Down);
+    if (h & WPAD_BUTTON_UP) k |= bit(Left);
+    if (h & WPAD_BUTTON_DOWN) k |= bit(Right);
+    return k;
+}
+
+// Wii MotionPlus / Wii Remote Plus gyro support (motion_plus.h): safely disables gyro if Nunchuk data stops arriving
+static void motion_plus(int ch, u8 type) {
+    static MotionPlus state[4];
+    bool nunchuk_data = false;
+    if (type == WPAD_EXT_MPLUS_NUNCHUK) {
+        KPADUnifiedWpadStatus raw{};
+        KPADGetUnifiedWpadStatus((KPADChan)ch, &raw, 1);
+        constexpr u8 both = WPAD_MPLS_STATUS_ATTACHED | WPAD_MPLS_STATUS_EXT_VALID;
+        const auto *plus = (const WPADStatusMotionPlus *)&raw;
+        nunchuk_data = raw.format == WPAD_FMT_MPLUS && (plus->status & both) == both;
+    }
+    const MotionPlus::Do act = state[ch].step(type, nunchuk_data, (u32)OSTicksToMilliseconds(OSGetSystemTime()));
+    if (act == MotionPlus::NOTHING) return;
+    static void *work = [] {
+        void *w = memalign(64, KPADGetMplsWorkSize());
+        if (w) KPADSetMplsWorkarea(w);
+        return w;
+    }();
+    if (!work) return;
+    LOG("[pad] controller %d: MotionPlus %s (type %02x)\n", ch + 1, act == MotionPlus::ON ? "on" : "off", type);
+    if (act == MotionPlus::ON) KPADEnableMpls((KPADChan)ch, WPAD_MPLS_MODE_MPLS_NUNCHUK);
+    else KPADDisableMpls((KPADChan)ch);
+}
+
+static bool remote_motion(const KPADStatus &ks, s16 (&accel)[3], s16 (&gyro)[3]) {
+    struct V { float x, y, z; };
+    const u8 e = ks.extensionType;
+    if (e == WPAD_EXT_CLASSIC || e == WPAD_EXT_MPLUS_CLASSIC) return false;
+    const bool mpls = e == WPAD_EXT_MPLUS || e == WPAD_EXT_MPLUS_NUNCHUK;
+    const V a{ks.acc.x, ks.acc.y, ks.acc.z}, g = mpls ? V{ks.mplus.vel.x, ks.mplus.vel.y, ks.mplus.vel.z} : V{0, 0, 0};
+    const bool sideways = e == WPAD_EXT_CORE || e == WPAD_EXT_MPLUS;
+    auto turn = [&](const V &v) { return sideways ? remote::sideways(v) : remote::upright(v); };
+    wiiu::motion_input(turn(a), turn(g), accel, gyro);
+    return true;
+}
+
+// GameCube Controller (gc_adapter.h) mapped as Pro Controller; START + Z opens the L3 options menu
+static u32 gc_as_pro(const gc::Pad &p) {
+    static constexpr struct { u16 from; u32 to; } k_map[] = {
+        {gc::A, WPAD_PRO_BUTTON_A},       {gc::B, WPAD_PRO_BUTTON_B},         {gc::X, WPAD_PRO_BUTTON_X},
+        {gc::Y, WPAD_PRO_BUTTON_Y},       {gc::UP, WPAD_PRO_BUTTON_UP},       {gc::DOWN, WPAD_PRO_BUTTON_DOWN},
+        {gc::LEFT, WPAD_PRO_BUTTON_LEFT}, {gc::RIGHT, WPAD_PRO_BUTTON_RIGHT}, {gc::L, WPAD_PRO_BUTTON_L},
+        {gc::R, WPAD_PRO_BUTTON_R},       {gc::START, WPAD_PRO_BUTTON_PLUS},  {gc::Z, WPAD_PRO_BUTTON_MINUS},
+    };
+    u32 hold = 0;
+    for (const auto &m : k_map)
+        if (p.buttons & m.from) hold |= m.to;
+    constexpr u32 both = WPAD_PRO_BUTTON_PLUS | WPAD_PRO_BUTTON_MINUS;
+    if ((hold & both) == both) hold = (hold & ~both) | WPAD_PRO_BUTTON_STICK_L;
+    return hold;
 }
 
 // Its buttons as the GamePad's for the options menu, keyboard and Mii selector.
@@ -439,25 +590,8 @@ static bool overlay_pressed(u32 down, u32 held) {
     return (down & VPAD_BUTTON_STICK_L) != 0;
 }
 
-// Map Wii Classic Controller / Pro, Wii Remote + Nunchuk, and Wii Remote (Horizontal) to 3DS buttons
-static u32 map_classic(u32 h, bool z_too) {
-    u32 b = 0;
-    if (h & WPAD_CLASSIC_BUTTON_A) b |= 1u << 0;
-    if (h & WPAD_CLASSIC_BUTTON_B) b |= 1u << 1;
-    if (h & WPAD_CLASSIC_BUTTON_MINUS) b |= 1u << 2;
-    if (h & WPAD_CLASSIC_BUTTON_PLUS) b |= 1u << 3;
-    if (h & WPAD_CLASSIC_BUTTON_RIGHT) b |= 1u << 4;
-    if (h & WPAD_CLASSIC_BUTTON_LEFT) b |= 1u << 5;
-    if (h & WPAD_CLASSIC_BUTTON_UP) b |= 1u << 6;
-    if (h & WPAD_CLASSIC_BUTTON_DOWN) b |= 1u << 7;
-    if (h & (WPAD_CLASSIC_BUTTON_R | (z_too ? WPAD_CLASSIC_BUTTON_ZR : 0))) b |= 1u << 8;
-    if (h & (WPAD_CLASSIC_BUTTON_L | (z_too ? WPAD_CLASSIC_BUTTON_ZL : 0))) b |= 1u << 9;
-    if (h & WPAD_CLASSIC_BUTTON_X) b |= 1u << 10;
-    if (h & WPAD_CLASSIC_BUTTON_Y) b |= 1u << 11;
-    return b;
-}
-
 static u32 classic_as_gamepad(u32 t) {
+    t = remote::classic_buttons(t);
     u32 v = 0;
     if (t & WPAD_CLASSIC_BUTTON_A) v |= VPAD_BUTTON_A;
     if (t & WPAD_CLASSIC_BUTTON_B) v |= VPAD_BUTTON_B;
@@ -472,57 +606,6 @@ static u32 classic_as_gamepad(u32 t) {
     if (t & WPAD_CLASSIC_BUTTON_LEFT) v |= VPAD_BUTTON_LEFT;
     if (t & WPAD_CLASSIC_BUTTON_RIGHT) v |= VPAD_BUTTON_RIGHT;
     return v;
-}
-
-static u32 map_nunchuk(u32 wpad_h, u32 nun_h) {
-    u32 b = 0;
-    if (wpad_h & WPAD_BUTTON_A) b |= 1u << 0;
-    if (wpad_h & WPAD_BUTTON_B) b |= 1u << 1;
-    if (wpad_h & WPAD_BUTTON_MINUS) b |= 1u << 2;
-    if (wpad_h & WPAD_BUTTON_PLUS) b |= 1u << 3;
-    if (wpad_h & WPAD_BUTTON_RIGHT) b |= 1u << 4;
-    if (wpad_h & WPAD_BUTTON_LEFT) b |= 1u << 5;
-    if (wpad_h & WPAD_BUTTON_UP) b |= 1u << 6;
-    if (wpad_h & WPAD_BUTTON_DOWN) b |= 1u << 7;
-    if (nun_h & WPAD_NUNCHUK_BUTTON_Z) b |= 1u << 8;  // R
-    if (nun_h & WPAD_NUNCHUK_BUTTON_C) b |= 1u << 9;  // L
-    if (wpad_h & WPAD_BUTTON_1) b |= 1u << 10;        // X
-    if (wpad_h & WPAD_BUTTON_2) b |= 1u << 11;        // Y
-    return b;
-}
-
-static u32 map_wiimote_sideways(u32 h) {
-    u32 b = 0;
-    if (h & WPAD_BUTTON_2) b |= 1u << 0;      // A
-    if (h & WPAD_BUTTON_1) b |= 1u << 1;      // B
-    if (h & WPAD_BUTTON_MINUS) b |= 1u << 2;  // Select
-    if (h & WPAD_BUTTON_PLUS) b |= 1u << 3;   // Start
-    // Sideways D-Pad rotation (Wii Remote held horizontally)
-    if (h & WPAD_BUTTON_DOWN) b |= 1u << 4;   // Right
-    if (h & WPAD_BUTTON_UP) b |= 1u << 5;     // Left
-    if (h & WPAD_BUTTON_RIGHT) b |= 1u << 6;  // Up
-    if (h & WPAD_BUTTON_LEFT) b |= 1u << 7;   // Down
-    if (h & WPAD_BUTTON_A) b |= 1u << 10;     // X
-    if (h & WPAD_BUTTON_B) b |= 1u << 11;     // Y
-    return b;
-}
-
-// 3DS button bits as hid.cpp expects them: A B Select Start Right Left Up Down R L X Y
-static u32 map_buttons(u32 h, bool z_too) {
-    u32 b = 0;
-    if (h & VPAD_BUTTON_A) b |= 1u << 0;
-    if (h & VPAD_BUTTON_B) b |= 1u << 1;
-    if (h & VPAD_BUTTON_MINUS) b |= 1u << 2;
-    if (h & VPAD_BUTTON_PLUS) b |= 1u << 3;
-    if (h & VPAD_BUTTON_RIGHT) b |= 1u << 4;
-    if (h & VPAD_BUTTON_LEFT) b |= 1u << 5;
-    if (h & VPAD_BUTTON_UP) b |= 1u << 6;
-    if (h & VPAD_BUTTON_DOWN) b |= 1u << 7;
-    if (h & (VPAD_BUTTON_R | (z_too ? VPAD_BUTTON_ZR : 0))) b |= 1u << 8;
-    if (h & (VPAD_BUTTON_L | (z_too ? VPAD_BUTTON_ZL : 0))) b |= 1u << 9;
-    if (h & VPAD_BUTTON_X) b |= 1u << 10;
-    if (h & VPAD_BUTTON_Y) b |= 1u << 11;
-    return b;
 }
 
 // whether the last read found a GamePad, which the keyboard and the Mii list are drawn on
@@ -548,14 +631,15 @@ static int hid_thread(int, void *) {
     const bool hold_mii_picker = wiiu::debug_flag("hold_mii_picker");  // scripted capture of the picker itself
     // Pro Controllers beside the GamePad: what either holds counts, and the stick pushed further is the circle pad
     KPADInit();
+    wiiu::gc_adapter_start();
     WPADEnableURCC(TRUE);
     u32 tick = 0;
     bool touch_was = false, leaving = false;
     VPADStatus st{};
     VPADTouchData cal{};
-    u32 buttons = 0, pad_held = 0, pro_hold[4] = {};
-    float pad_x = 0, pad_y = 0, pro_x[4] = {}, pro_y[4] = {};
-    float pad_rx = 0, pad_ry = 0, pro_rx[4] = {}, pro_ry[4] = {};  // the right sticks: the C-stick
+    u32 buttons = 0, pad_held = 0, pro_hold[4] = {}, gc_hold[4] = {};
+    float pad_x = 0, pad_y = 0, pro_x[4] = {}, pro_y[4] = {}, gc_x[4] = {}, gc_y[4] = {};
+    float pad_rx = 0, pad_ry = 0, pro_rx[4] = {}, pro_ry[4] = {}, gc_rx[4] = {}, gc_ry[4] = {};  // the right sticks: the C-stick
     s16 cx = 0, cy = 0;
     bool touch = false;
     u16 tx = 0, ty = 0;
@@ -611,12 +695,19 @@ static int hid_thread(int, void *) {
             tap = down && !touch_was;
             touch_was = down;
         }
-        const bool z_too = !kernel::extra_pad_connected();
+        const bool extra_pad = kernel::extra_pad_connected();
         const int active_mode = wiiu::mod_ui::active_ctrl.load(std::memory_order_relaxed);
-        u32 pro_btns = 0, cls_btns = 0, nun_btns = 0, wii_btns = 0;
+        buttons::Pressed pro_p{}, cls_p{}, nun_p{}, wii_p{}, gc_p{};
         float cls_x = 0, cls_y = 0, cls_rx = 0, cls_ry = 0;
         float nun_x = 0, nun_y = 0;
-        bool cls_zl = false, cls_zr = false, cls_r = false;
+        bool pointed = false, remote_touch = false, remote_moved = false;
+        u16 r_touch_x = 0, r_touch_y = 0;
+        s16 remote_accel[3] = {0, 0, 0}, remote_gyro[3] = {0, 0, 0};
+        static remote::Steady pointer_smooth[4];
+        static OSTime last_kpad_time = 0;
+        const OSTime now_kpad = OSGetSystemTime();
+        const float dt_kpad = last_kpad_time ? (float)OSTicksToMicroseconds(now_kpad - last_kpad_time) / 1000000.0f : 0.016f;
+        last_kpad_time = now_kpad;
         for (int ch = 0; ch < 4; ch++) {
             KPADStatus ks{};
             KPADError kerr = KPAD_ERROR_OK;
@@ -634,68 +725,123 @@ static int hid_thread(int, void *) {
                 toggle_menu |= overlay_pressed(down, pro_as_gamepad(pro_hold[ch]));
                 toggle_ctrl |= (down & VPAD_BUTTON_STICK_R) != 0;
             } else {
-                if (read && ks.extensionType == WPAD_EXT_CLASSIC) {
-                    conn_mask |= (1u << (int)wiiu::mod_ui::CtrlMode::Classic);
-                    cls_btns |= map_classic(ks.classic.hold, z_too);
-                    cls_x = ks.classic.leftStick.x;
-                    cls_y = ks.classic.leftStick.y;
-                    cls_rx = ks.classic.rightStick.x;
-                    cls_ry = ks.classic.rightStick.y;
-                    cls_zl |= (ks.classic.hold & WPAD_CLASSIC_BUTTON_ZL) != 0;
-                    cls_zr |= (ks.classic.hold & WPAD_CLASSIC_BUTTON_ZR) != 0;
-                    cls_r |= (ks.classic.hold & WPAD_CLASSIC_BUTTON_R) != 0;
-                    presses |= classic_as_gamepad(ks.classic.trigger);
-                } else if (read && ks.extensionType == WPAD_EXT_NUNCHUK) {
-                    conn_mask |= (1u << (int)wiiu::mod_ui::CtrlMode::Nunchuk);
-                    nun_btns |= map_nunchuk(ks.hold, ks.nunchuk.hold);
-                    nun_x = ks.nunchuk.stick.x;
-                    nun_y = ks.nunchuk.stick.y;
-                } else if (read && ks.extensionType == WPAD_EXT_CORE) {
-                    conn_mask |= (1u << (int)wiiu::mod_ui::CtrlMode::Wiimote);
-                    wii_btns |= map_wiimote_sideways(ks.hold);
+                motion_plus(ch, read ? ks.extensionType : (u8)MotionPlus::GONE);
+                const bool is_cls = read && (ks.extensionType == WPAD_EXT_CLASSIC || ks.extensionType == WPAD_EXT_MPLUS_CLASSIC);
+                const bool is_nun = read && (ks.extensionType == WPAD_EXT_NUNCHUK || ks.extensionType == WPAD_EXT_MPLUS_NUNCHUK);
+                const bool is_core = read && (ks.extensionType == WPAD_EXT_CORE || ks.extensionType == WPAD_EXT_MPLUS);
+                if (is_cls || is_nun || is_core) {
+                    // Wii Remote IR pointer (steadied with remote::Steady): aim at bottom screen on TV and press A to touch
+                    u16 ptx = 0, pty = 0;
+                    bool on_bottom = false;
+                    if (!pointed && ks.posValid > 0) {
+                        pointer_smooth[ch].step(ks.pos.x, ks.pos.y, dt_kpad);
+                        on_bottom = wiiu::pointer_to_bottom(true, pointer_smooth[ch].x, pointer_smooth[ch].y, ptx, pty);
+                        pointed = true;
+                    } else if (ks.posValid <= 0) {
+                        pointer_smooth[ch].lost();
+                    }
+                    static bool a_touching[4];
+                    a_touching[ch] = (ks.hold & WPAD_BUTTON_A) && (a_touching[ch] || on_bottom);
+                    if (a_touching[ch] && on_bottom && !touch) remote_touch = true, r_touch_x = ptx, r_touch_y = pty;
+                    if (!remote_moved) remote_moved = remote_motion(ks, remote_accel, remote_gyro);
+                    const u32 w_hold = (a_touching[ch] || on_bottom) ? (ks.hold & ~(u32)WPAD_BUTTON_A) : ks.hold;
+                    if (is_cls) {
+                        conn_mask |= (1u << (int)wiiu::mod_ui::CtrlMode::Classic);
+                        buttons::press(g_settings.buttons[buttons::Classic], classic_to_keys(ks.classic.hold), extra_pad, cls_p);
+                        cls_x = ks.classic.leftStick.x;
+                        cls_y = ks.classic.leftStick.y;
+                        cls_rx = ks.classic.rightStick.x;
+                        cls_ry = ks.classic.rightStick.y;
+                        presses |= classic_as_gamepad(ks.classic.trigger);
+                        u32 chold = remote::classic_buttons(ks.classic.hold);
+                        if (remote::menu_chord(chold) && (remote::classic_buttons(ks.classic.trigger) & (remote::kPlus | remote::kMinus))) {
+                            toggle_menu = true;
+                        }
+                    } else if (is_nun) {
+                        conn_mask |= (1u << (int)wiiu::mod_ui::CtrlMode::Nunchuk);
+                        buttons::press(g_settings.buttons[buttons::Nunchuk], nunchuk_to_keys(w_hold, ks.nunchuk.hold), extra_pad, nun_p);
+                        nun_x = ks.nunchuk.stick.x;
+                        nun_y = ks.nunchuk.stick.y;
+                    } else if (is_core) {
+                        conn_mask |= (1u << (int)wiiu::mod_ui::CtrlMode::Wiimote);
+                        buttons::press(g_settings.buttons[buttons::Sideways], sideways_to_keys(w_hold), extra_pad, wii_p);
+                    }
+                    // + and - together on a Wii Remote open the L3 options menu
+                    if ((ks.hold & (WPAD_BUTTON_PLUS | WPAD_BUTTON_MINUS)) == (WPAD_BUTTON_PLUS | WPAD_BUTTON_MINUS) &&
+                        (ks.trigger & (WPAD_BUTTON_PLUS | WPAD_BUTTON_MINUS))) {
+                        toggle_menu = true;
+                    }
+                } else {
+                    pointer_smooth[ch].lost();
                 }
                 if (read || kerr == KPAD_ERROR_INVALID_CONTROLLER) {
                     pro_hold[ch] = 0;
                     pro_x[ch] = pro_y[ch] = pro_rx[ch] = pro_ry[ch] = 0;
                 }
             }
-            pro_btns |= map_pro(pro_hold[ch], z_too);
+            buttons::press(g_settings.buttons[buttons::Pro], pro_to_keys(pro_hold[ch]), extra_pad, pro_p);
+        }
+        if (!pointed) wiiu::pointer_to_bottom(false, 0, 0, r_touch_x, r_touch_y);
+        if (remote_touch) touch = true, tx = r_touch_x, ty = r_touch_y;
+
+        // GameCube Controller Adapter (up to 4 ports); START + Z opens L3 menu
+        for (int port = 0; port < 4; port++) {
+            gc::Pad gp{};
+            const bool gc_ok = wiiu::gc_pad(port, gp);
+            if (gc_ok) conn_mask |= (1u << (int)wiiu::mod_ui::CtrlMode::GameCube);
+            const u32 hold = gc_ok ? gc_as_pro(gp) : 0;
+            const u32 down = pro_as_gamepad(hold & ~gc_hold[port]);
+            gc_hold[port] = hold;
+            gc_x[port] = gp.x; gc_y[port] = gp.y; gc_rx[port] = gp.cx; gc_ry[port] = gp.cy;
+            presses |= down;
+            toggle_menu |= overlay_pressed(down, pro_as_gamepad(hold));
+            buttons::press(g_settings.buttons[buttons::GameCube], pro_to_keys(hold), extra_pad, gc_p);
         }
         wiiu::mod_ui::connected_ctrls.store(conn_mask, std::memory_order_relaxed);
 
-        // Route active controller inputs based on R3 selector
+        // Route active controller inputs based on R3 selector (respecting per-controller button_map)
         float sx = 0, sy = 0, rx = 0, ry = 0;
         bool zl = false, zr = false, r = false;
         if (active_mode == (int)wiiu::mod_ui::CtrlMode::Pro) {
-            buttons = pro_btns;
+            buttons = pro_p.pad; zl = pro_p.zl; zr = pro_p.zr; r = pro_p.r;
             for (int ch = 0; ch < 4; ch++) {
                 if (std::fabs(pro_x[ch]) + std::fabs(pro_y[ch]) > std::fabs(sx) + std::fabs(sy)) { sx = pro_x[ch]; sy = pro_y[ch]; }
                 if (std::fabs(pro_rx[ch]) + std::fabs(pro_ry[ch]) > std::fabs(rx) + std::fabs(ry)) { rx = pro_rx[ch]; ry = pro_ry[ch]; }
-                zl |= (pro_hold[ch] & WPAD_PRO_BUTTON_ZL) != 0;
-                zr |= (pro_hold[ch] & WPAD_PRO_BUTTON_ZR) != 0;
-                r |= (pro_hold[ch] & WPAD_PRO_BUTTON_R) != 0;
+            }
+        } else if (active_mode == (int)wiiu::mod_ui::CtrlMode::GameCube) {
+            buttons = gc_p.pad; zl = gc_p.zl; zr = gc_p.zr; r = gc_p.r;
+            for (int port = 0; port < 4; port++) {
+                if (std::fabs(gc_x[port]) + std::fabs(gc_y[port]) > std::fabs(sx) + std::fabs(sy)) { sx = gc_x[port]; sy = gc_y[port]; }
+                if (std::fabs(gc_rx[port]) + std::fabs(gc_ry[port]) > std::fabs(rx) + std::fabs(ry)) { rx = gc_rx[port]; ry = gc_ry[port]; }
             }
         } else if (active_mode == (int)wiiu::mod_ui::CtrlMode::Classic) {
-            buttons = cls_btns; sx = cls_x; sy = cls_y; rx = cls_rx; ry = cls_ry;
-            zl = cls_zl; zr = cls_zr; r = cls_r;
+            buttons = cls_p.pad; zl = cls_p.zl; zr = cls_p.zr; r = cls_p.r;
+            sx = cls_x; sy = cls_y; rx = cls_rx; ry = cls_ry;
         } else if (active_mode == (int)wiiu::mod_ui::CtrlMode::Nunchuk) {
-            buttons = nun_btns; sx = nun_x; sy = nun_y;
+            buttons = nun_p.pad; zl = nun_p.zl; zr = nun_p.zr; r = nun_p.r;
+            sx = nun_x; sy = nun_y;
+            if (remote_moved) { memcpy(accel, remote_accel, sizeof accel); memcpy(gyro, remote_gyro, sizeof gyro); have_motion = true; }
         } else if (active_mode == (int)wiiu::mod_ui::CtrlMode::Wiimote) {
-            buttons = wii_btns;
+            buttons = wii_p.pad; zl = wii_p.zl; zr = wii_p.zr; r = wii_p.r;
+            if (remote_moved) { memcpy(accel, remote_accel, sizeof accel); memcpy(gyro, remote_gyro, sizeof gyro); have_motion = true; }
         } else {
-            // GamePad (default) — also merges Pro Controller if pressed
-            buttons = map_buttons(pad_held, z_too) | pro_btns;
+            // GamePad (default) — also merges Pro Controller & GameCube if pressed
+            buttons::Pressed gp_p{};
+            buttons::press(g_settings.buttons[buttons::GamePad], gamepad_to_keys(pad_held), extra_pad, gp_p);
+            buttons = gp_p.pad | pro_p.pad | gc_p.pad;
+            zl = gp_p.zl || pro_p.zl || gc_p.zl;
+            zr = gp_p.zr || pro_p.zr || gc_p.zr;
+            r = gp_p.r || pro_p.r || gc_p.r;
             sx = pad_x; sy = pad_y; rx = pad_rx; ry = pad_ry;
-            zl = (pad_held & VPAD_BUTTON_ZL) != 0;
-            zr = (pad_held & VPAD_BUTTON_ZR) != 0;
-            r = (pad_held & VPAD_BUTTON_R) != 0;
             for (int ch = 0; ch < 4; ch++) {
                 if (std::fabs(pro_x[ch]) + std::fabs(pro_y[ch]) > std::fabs(sx) + std::fabs(sy)) { sx = pro_x[ch]; sy = pro_y[ch]; }
                 if (std::fabs(pro_rx[ch]) + std::fabs(pro_ry[ch]) > std::fabs(rx) + std::fabs(ry)) { rx = pro_rx[ch]; ry = pro_ry[ch]; }
-                zl |= (pro_hold[ch] & WPAD_PRO_BUTTON_ZL) != 0;
-                zr |= (pro_hold[ch] & WPAD_PRO_BUTTON_ZR) != 0;
-                r |= (pro_hold[ch] & WPAD_PRO_BUTTON_R) != 0;
             }
+            for (int port = 0; port < 4; port++) {
+                if (std::fabs(gc_x[port]) + std::fabs(gc_y[port]) > std::fabs(sx) + std::fabs(sy)) { sx = gc_x[port]; sy = gc_y[port]; }
+                if (std::fabs(gc_rx[port]) + std::fabs(gc_ry[port]) > std::fabs(rx) + std::fabs(ry)) { rx = gc_rx[port]; ry = gc_ry[port]; }
+            }
+            if (remote_moved && !have_motion) { memcpy(accel, remote_accel, sizeof accel); memcpy(gyro, remote_gyro, sizeof gyro); have_motion = true; }
         }
 
         // Internal Free Camera (First-Person Aim/Look) for Ocarina of Time 3D via Right Stick -> Gyro (works with GamePad & Pro Controller)
@@ -907,6 +1053,84 @@ static char *put_hex(char *p, u32 v) {
     return p;
 }
 
+static void report_stuck(const char *what);
+
+// OOM heap recovery (v2.4.0): 8 MB emergency reserve released by new_handler until GPU thread empties caches on next flip
+namespace wiiu {
+std::atomic<bool> heap_low{false};
+}
+static std::atomic<void *> heap_reserve{nullptr};
+static std::atomic<u32> heap_reliefs{0};
+constexpr size_t kHeapReserve = 8u << 20;
+
+void wiiu::heap_relieved() {
+    if (!heap_reserve.load()) heap_reserve.store(malloc(kHeapReserve));
+    heap_reliefs.fetch_add(1);
+    heap_low.store(!heap_reserve.load(), std::memory_order_release);
+}
+
+bool wiiu::heap_spend_reserve() {
+    void *r = heap_reserve.exchange(nullptr);
+    if (!r) return false;
+    free(r);
+    heap_low.store(true, std::memory_order_release);
+    return true;
+}
+
+static void on_out_of_memory() {
+    if (void *r = heap_reserve.exchange(nullptr)) {
+        free(r);
+        wiiu::heap_low.store(true, std::memory_order_release);
+        return;
+    }
+    static std::atomic<u32> seen{0}, tries{0};
+    static std::atomic<bool> relieving{false};
+    if (const u32 now = heap_reliefs.load(); seen.exchange(now) != now) tries = 0;
+    if (OSGetCurrentThread() == host_threads[1]) {
+        if (!relieving.exchange(true)) {
+            const bool again = ++tries <= 2;
+            if (again) wiiu::gfx_relieve_heap();
+            relieving.store(false);
+            if (again) return;
+        }
+    } else if (++tries <= 40) {
+        wiiu::heap_low.store(true, std::memory_order_release);
+        OSSleepTicks(OSMillisecondsToTicks(50));
+        return;
+    }
+    report_stuck("Out of memory.");
+}
+
+// Phase 4: Mirror tail of log.txt (~64 KB) to SD for Aroma 3DiiU_LogRelay.wps (zero NAND access required by plugin)
+static void mirror_log_to_sd(const char *reason) {
+    const u64 tid = wiiu::mod_ui::running_title_id.load(std::memory_order_relaxed);
+    if (!tid) return;
+    const std::string src_path = wiiu::data_dir() + "/log.txt";
+    FILE *in = fopen(src_path.c_str(), "rb");
+    if (!in) return;
+    fseek(in, 0, SEEK_END);
+    long sz = ftell(in);
+    if (sz <= 0) { fclose(in); return; }
+    constexpr long kMaxTail = 64 * 1024;
+    long start = sz > kMaxTail ? (sz - kMaxTail) : 0;
+    fseek(in, start, SEEK_SET);
+    char buf[4096];
+    std::error_code ec;
+    char dir[128];
+    snprintf(dir, sizeof dir, "/vol/external01/wiiu/3dii-u/logs/%016llX", (unsigned long long)tid);
+    std::filesystem::create_directories(dir, ec);
+    char dst_path[160];
+    snprintf(dst_path, sizeof dst_path, "%s/log.txt", dir);
+    FILE *out = fopen(dst_path, "wb");
+    if (out) {
+        if (reason && reason[0]) fprintf(out, "[3DiiU-MOD v2.4.0] reason=%s title=%016llX\n", reason, (unsigned long long)tid);
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, out);
+        fclose(out);
+    }
+    fclose(in);
+}
+
 static void report_stuck(const char *what) {
     static char msg[2048];
     char *p = put_text(msg, what);
@@ -964,6 +1188,8 @@ static void report_stuck(const char *what) {
         LOG("[report] %s\n", msg);
         OSSleepTicks(OSMillisecondsToTicks(500));
     }
+    // Mirror the fatal/stuck report to SD so 3DiiU_LogRelay.wps can auto-relay it from the Wii U Menu
+    mirror_log_to_sd("fatal");
     OSFatal(msg);
 }
 
@@ -984,7 +1210,11 @@ static int watchdog_thread(int, void *) {
             crash_pending = false;
             return 0;
         }
-        if (quit_complete) return 0;
+        if (const OSTime limit = quit_limit.load()) {  // closing: nothing below applies any more
+            if (OSGetSystemTime() < limit) continue;
+            OSReport("[3dii-u quit] stuck at: %s. Ending the process\n", quit_step);
+            _Exit(0);
+        }
         if (home_slow) {
             home_slow = false;
             LOG("[home] the GPU thread still hasn't stopped\n");
@@ -1215,11 +1445,12 @@ static int recovery_thread(int, void*) {
 
 // the last of the saves and what led up to the end are still in memory: give the card thread a moment, but the screen comes first. A save the game made that isn't
 // in storage yet gets as long as it takes, up to 30 s: the game showed the player it saved.
-static void let_card_catch_up() {
+static bool let_card_catch_up(u32 limit_ms = 30000) {
     const u32 seen = card_passes;
     want_log_sync = true;
-    const u32 ms = wiiu::save_pending() ? 30000 : 3000;
+    const u32 ms = wiiu::save_pending() ? limit_ms : std::min<u32>(limit_ms, 3000);
     for (const OSTime until = OSGetSystemTime() + OSMillisecondsToTicks(ms); card_passes == seen && OSGetSystemTime() < until;) OSSleepTicks(OSMillisecondsToTicks(5));
+    return card_passes != seen;
 }
 
 // Whether what a database slot held, as a 3DS game would read it, is a Mii: a name of printable characters, an author's name of them, the
@@ -1376,11 +1607,16 @@ void frontend_run() {
             if (quiet == 4) want_dump = true;
         }
     }
+    closing("the file readers", 10);
     kernel::shutdown_romfs_workers();
+    closing("the network", 10);
     kernel::shutdown_room_uds();
+    closing("the saves", 40);
+    const bool saved = let_card_catch_up();
+    closing("the threads' report", 10);
     want_hang_dump = 1;  // a player who shuts down a frozen game shows what it was stuck on
     for (int i = 0; i < 100 && want_hang_dump; i++) OSSleepTicks(OSMillisecondsToTicks(10));
-    let_card_catch_up();
+    closing("the graphics", 15);
     wiiu::profile_stop();
     quitting = true;
     gfx_may_close = true;
@@ -1389,25 +1625,25 @@ void frontend_run() {
     for (int i = 0; i < 1000 && !gpu_done; i++) OSSleepTicks(OSMillisecondsToTicks(2));
     if (gpu_done) OSJoinThread(gpu, nullptr);
 #ifdef RECOMP_RESUMABLE
+    closing("the save state", 60);
     checkpoint::finish_pending_write();
 #endif
     // The sound system is always shut down before the game goes: left running, its voices play from memory the system is about to take back, and
     // the Wii U Menu hangs as it starts (testers' NSMB2 and 3D Land, 2026-11-09). The audio thread used to get 100 ms to stop, and a late one
     // meant no shutdown at all, with nothing logged. A busy game's can be late, so it gets 2 s, and the shutdown happens either way.
+    closing("the sound", 10);
     const OSTime audio_asked = OSGetSystemTime();
     for (int i = 0; i < 1000 && !audio_parked; i++) OSSleepTicks(OSMillisecondsToTicks(2));
     LOG("[quit] audio thread %s after %d ms\n", audio_parked ? "stopped" : "still running", (int)OSTicksToMilliseconds(OSGetSystemTime() - audio_asked));
     audio::shutdown();
     wiiu::camera_shutdown();
     LOG("[quit] sound system shut down\n");
-    OSReport("[3dii-u quit] entering final log sync\n");
+    closing("the last of the storage", 40);
     wiiu::fs_begin(0xC001);
-    rt_log_sync();  // the lines since the card thread's last look, these [quit] ones among them: they never reached the file before
+    rt_log_sync();
     wiiu::fs_end();
-    OSReport("[3dii-u quit] final log sync complete; flushing streams\n");
     fflush(nullptr);
-    OSReport("[3dii-u quit] streams flushed; returning from frontend\n");
-    quit_complete = true;
+    let_card_catch_up(saved ? 30000 : 3000);
 }
 
 // a crash shows what happened on the screen, so it can be reported: the addresses can be looked up against build/game.nm
@@ -1460,10 +1696,12 @@ int main(int argc, char **argv) {
     OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_ISI, on_isi);
     OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_PROGRAM, on_program);
     // both end in abort otherwise, which on a console stops everything with nothing on the screen
-    std::set_new_handler([] { report_stuck("Out of memory."); });
+    heap_reserve.store(malloc(kHeapReserve));
+    std::set_new_handler(on_out_of_memory);
     std::set_terminate([] { report_stuck("The game stopped: terminate."); });
     g_fatal_hook = [](const char *m) {
         let_card_catch_up();
+        mirror_log_to_sd("fatal");
         OSFatal(m);
     };
     host_threads[0] = OSGetCurrentThread();
@@ -1642,9 +1880,10 @@ int main(int argc, char **argv) {
     kernel::start(bi);
     stage("game started");
     frontend_run();
-    OSReport("[3dii-u quit] entering WHBProcShutdown\n");
+    mirror_log_to_sd("exit");
+    closing("the system libraries", 10);
     WHBProcShutdown();
-    OSReport("[3dii-u quit] WHBProcShutdown complete; exiting process\n");
+    closing("the process", route_quit ? 3600 : 10);
     if (route_quit) OSExitThread(0);  // Cemu 2.6 spins in process exit, which prevents the runner from closing it.
     _exit(0);
     return 0;

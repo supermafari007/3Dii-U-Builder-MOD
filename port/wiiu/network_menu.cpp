@@ -2,6 +2,7 @@
 #include "network_menu_model.h"
 #include "network_settings.h"
 #include "network_keyboard.h"
+#include "lan_uds.h"
 #include "mod_ui.h"
 #include "wiiu.h"
 #include "../../third_party/3dsrecomp/runtime/loader.h"
@@ -85,7 +86,21 @@ View build(){
         {nt.connect_srv,nt.connect_hint},{nt.browse_rooms,""},{nt.current_room,network::live().status},
         {nt.nickname,c.nickname.empty()||c.nickname=="auto"||c.nickname=="mii"?nt.use_mii:c.nickname},
         {nt.web_api_url,c.web_api_url.empty()?nt.not_set:c.web_api_url},
-        {nt.web_api_user,c.web_api_username},{nt.net_token,c.network_token.empty()?nt.not_set:"********"},{nt.gamepad_chat,c.chat_side=="left"?nt.side_left:c.chat_side=="off"?tr.off_txt:nt.side_right}};break;
+        {nt.web_api_user,c.web_api_username},{nt.net_token,c.network_token.empty()?nt.not_set:"********"},{nt.gamepad_chat,c.chat_side=="left"?nt.side_left:c.chat_side=="off"?tr.off_txt:nt.side_right}};
+        if (lan_uds::feature_enabled_in_content()) {
+            static const char *const kLanRow[8][3] = {
+                {"Modo de red (Exp.)", "Sala Citra / Azahar", "LAN Local (Wii U ↔ Wii U / 3DS)"},
+                {"Network mode (Exp.)", "Citra / Azahar Room", "Local LAN (Wii U ↔ Wii U / 3DS)"},
+                {"Modo de rede (Exp.)", "Sala Citra / Azahar", "LAN Local (Wii U ↔ Wii U / 3DS)"},
+                {"Mode réseau (Exp.)", "Salon Citra / Azahar", "LAN Local (Wii U ↔ Wii U / 3DS)"},
+                {"Netzwerkmodus (Exp.)", "Citra-/Azahar-Raum", "Lokales LAN (Wii U ↔ Wii U / 3DS)"},
+                {"Modalità rete (Exp.)", "Stanza Citra / Azahar", "LAN Locale (Wii U ↔ Wii U / 3DS)"},
+                {"Netwerkmodus (Exp.)", "Citra / Azahar-kamer", "Lokaal LAN (Wii U ↔ Wii U / 3DS)"},
+                {"通信モード (実験的)", "Citra / Azahar ルーム", "ローカルLAN (Wii U ↔ Wii U / 3DS)"},
+            };
+            out.rows.push_back({kLanRow[li][0], c.lan_mode ? kLanRow[li][2] : kLanRow[li][1]});
+        }
+        break;
     case Page::Rooms:{
         auto rooms=filtered(v);out.title=std::string(nt.page_rooms)+" ("+std::to_string(rooms.size())+")";
         out.rows.push_back({nt.filters_row,""});out.rows.push_back({nt.refresh_rooms,""});
@@ -130,6 +145,13 @@ void activate(int dir=1,bool ping=false){
         const int current=c.chat_side=="left"?1:c.chat_side=="right"?2:0;
         c.chat_side=sides[(current+(dir<0?2:1))%3];network::apply(c);break;
     }
+    case 11:
+        if (lan_uds::feature_enabled_in_content()) {
+            c.lan_mode = !c.lan_mode;
+            if (c.lan_mode) c.enabled = true;
+            network::apply(c, c.enabled);
+        }
+        break;
     }}else if(page==Page::Rooms){
         if(selected==0){navigate(Page::Filters);return;}if(selected==1){
             if(c.web_api_url.empty())request(Edit::BrowseApi,"Public room Web API URL",c.web_api_url,512);
@@ -165,8 +187,8 @@ void buttons(uint32_t pressed){
     selected=std::clamp(selected,0,count-1);
     if(pressed&VPAD_BUTTON_DOWN){selected=std::min(count-1,selected+1);list.reveal(selected,count);}
     if(pressed&VPAD_BUTTON_UP){selected=std::max(0,selected-1);list.reveal(selected,count);}
-    if(pressed&VPAD_BUTTON_RIGHT){if(page==Page::Rooms||page==Page::Settings&&selected==1)activate(1,true);else if(page==Page::Filters||page==Page::Settings&&(selected==0||selected==10))activate(1);}
-    if(pressed&VPAD_BUTTON_LEFT&&(page==Page::Filters||page==Page::Settings&&(selected==0||selected==10)))activate(-1);
+    if(pressed&VPAD_BUTTON_RIGHT){if(page==Page::Rooms||page==Page::Settings&&selected==1)activate(1,true);else if(page==Page::Filters||page==Page::Settings&&(selected==0||selected==10||selected==11))activate(1);}
+    if(pressed&VPAD_BUTTON_LEFT&&(page==Page::Filters||page==Page::Settings&&(selected==0||selected==10||selected==11)))activate(-1);
     if(pressed&VPAD_BUTTON_A)activate();
 }
 void pointer(bool down,float x,float y,float right_y,float seconds){

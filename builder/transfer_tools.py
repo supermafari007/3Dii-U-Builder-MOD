@@ -817,6 +817,18 @@ def install_wiiu_transfer_tools_to_sd(sd_root: str) -> str:
             except OSError:
                 pass
             raise
+    # Also install bundled 3Dii-U Log Relay Aroma plugin (runs only in Wii U Menu, 0% overhead in games)
+    _here = Path(__file__).resolve().parent
+    for _cand in (
+        _here.parent / 'tools' / 'aroma_log_relay' / '3DiiU_LogRelay.wps',
+        _here.parent / 'engine' / 'tools' / 'aroma_log_relay' / '3DiiU_LogRelay.wps',
+    ):
+        if _cand.is_file():
+            try:
+                shutil.copy2(_cand, plugin_dest.parent / '3DiiU_LogRelay.wps')
+            except OSError:
+                pass
+            break
     return latest.get('version', DEFAULT_TT_VERSION)
 
 

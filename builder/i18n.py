@@ -2146,7 +2146,30 @@ def localize_edition(edition: str, lang: str) -> str:
     }.get(edition or '', edition or '')
 
 
+_LIVE_COMPAT_NOTES: dict[str, dict[tuple[str, str], str]] = {}
+
+
+def set_live_compat_notes(i18n_map: dict | None) -> None:
+    """Applies live OTA compatibility notes (lang -> {'platform:pid': note}) in memory."""
+    _LIVE_COMPAT_NOTES.clear()
+    if not isinstance(i18n_map, dict):
+        return
+    for lang, entries in i18n_map.items():
+        if not isinstance(entries, dict):
+            continue
+        parsed: dict[tuple[str, str], str] = {}
+        for k, v in entries.items():
+            if isinstance(k, str) and ':' in k and isinstance(v, str):
+                plat, pid = k.split(':', 1)
+                parsed[(plat, pid)] = v
+        if parsed:
+            _LIVE_COMPAT_NOTES[lang] = parsed
+
+
 def localize_compat_note(platform: str, pid: str, note_en: str, lang: str) -> str:
+    live_hit = _LIVE_COMPAT_NOTES.get(lang, {}).get((platform, pid))
+    if live_hit:
+        return live_hit
     if lang == 'es':
         hit = COMPAT_NOTES_ES.get((platform, pid))
         if hit:
@@ -3242,6 +3265,422 @@ _EXTRA_STRINGS_MODS_V230 = {
 }
 
 for _lang, _extra in _EXTRA_STRINGS_MODS_V230.items():
+    STRINGS[_lang].update(_extra)
+
+_EXTRA_STRINGS_HDPACK_V231 = {
+    'es': {
+        'hd_pack_title': 'Integrar Texturas HD',
+        'hd_pack_sub_on': 'Activado · {info}',
+        'hd_pack_sub_off': 'Pack HD local detectado ({info}) · Activar a voluntad',
+        'hd_pack_tag': 'Texturas HD',
+    },
+    'en': {
+        'hd_pack_title': 'Integrate HD Texture Pack',
+        'hd_pack_sub_on': 'Enabled · {info}',
+        'hd_pack_sub_off': 'Local HD pack detected ({info}) · Toggle at will',
+        'hd_pack_tag': 'HD Textures',
+    },
+    'pt': {
+        'hd_pack_title': 'Integrar Texturas HD',
+        'hd_pack_sub_on': 'Ativado · {info}',
+        'hd_pack_sub_off': 'Pacote HD local detectado ({info}) · Ativar quando quiser',
+        'hd_pack_tag': 'Texturas HD',
+    },
+    'fr': {
+        'hd_pack_title': 'Intégrer le Pack de Textures HD',
+        'hd_pack_sub_on': 'Activé · {info}',
+        'hd_pack_sub_off': 'Pack HD local détecté ({info}) · Activer à volonté',
+        'hd_pack_tag': 'Textures HD',
+    },
+    'de': {
+        'hd_pack_title': 'HD-Texturenpaket integrieren',
+        'hd_pack_sub_on': 'Aktiviert · {info}',
+        'hd_pack_sub_off': 'Lokales HD-Paket erkannt ({info}) · Nach Wunsch aktivieren',
+        'hd_pack_tag': 'HD-Texturen',
+    },
+    'it': {
+        'hd_pack_title': 'Integra Texture HD',
+        'hd_pack_sub_on': 'Attivato · {info}',
+        'hd_pack_sub_off': 'Pacchetto HD locale rilevato ({info}) · Attiva a scelta',
+        'hd_pack_tag': 'Texture HD',
+    },
+    'nl': {
+        'hd_pack_title': 'HD-texturepakket integreren',
+        'hd_pack_sub_on': 'Ingeschakeld · {info}',
+        'hd_pack_sub_off': 'Lokaal HD-pakket gevonden ({info}) · Naar wens inschakelen',
+        'hd_pack_tag': 'HD-textures',
+    },
+    'ja': {
+        'hd_pack_title': 'HDテクスチャパックを統合',
+        'hd_pack_sub_on': '有効 · {info}',
+        'hd_pack_sub_off': 'ローカルHDパック検出済み ({info}) · 任意で切替可能',
+        'hd_pack_tag': 'HDテクスチャ',
+    },
+}
+
+for _lang, _extra in _EXTRA_STRINGS_HDPACK_V231.items():
+    STRINGS[_lang].update(_extra)
+
+_EXTRA_STRINGS_LANMP_V231 = {
+    'es': {
+        'lan_mp_title': 'Multijugador Local en Red (Wii U ↔ Wii U / 3DS)',
+        'lan_mp_sub_on': 'Función Experimental · Activado (alterna con Salas Citra en L3 → Red)',
+        'lan_mp_sub_off': 'Función Experimental · Juega en red local entre consolas Wii U y 3DS sin PC',
+    },
+    'en': {
+        'lan_mp_title': 'Local LAN Multiplayer (Wii U ↔ Wii U / 3DS)',
+        'lan_mp_sub_on': 'Experimental Feature · Enabled (switch with Citra Rooms in L3 → Network)',
+        'lan_mp_sub_off': 'Experimental Feature · Play over local Wi-Fi/LAN between Wii U and 3DS consoles',
+    },
+    'pt': {
+        'lan_mp_title': 'Multijogador Local em Rede (Wii U ↔ Wii U / 3DS)',
+        'lan_mp_sub_on': 'Função Experimental · Ativado (alterne com Salas Citra em L3 → Rede)',
+        'lan_mp_sub_off': 'Função Experimental · Jogue em rede local entre consoles Wii U e 3DS sem PC',
+    },
+    'fr': {
+        'lan_mp_title': 'Multijoueur Local en Réseau (Wii U ↔ Wii U / 3DS)',
+        'lan_mp_sub_on': 'Fonction Expérimentale · Activé (basculez avec Salons Citra dans L3 → Réseau)',
+        'lan_mp_sub_off': 'Fonction Expérimentale · Jouez en réseau local entre consoles Wii U et 3DS',
+    },
+    'de': {
+        'lan_mp_title': 'Lokaler LAN-Mehrspieler (Wii U ↔ Wii U / 3DS)',
+        'lan_mp_sub_on': 'Experimentelle Funktion · Aktiviert (Umschalten mit Citra-Räumen in L3 → Netzwerk)',
+        'lan_mp_sub_off': 'Experimentelle Funktion · Lokal über WLAN/LAN zwischen Wii U und 3DS spielen',
+    },
+    'it': {
+        'lan_mp_title': 'Multigiocatore Locale in Rete (Wii U ↔ Wii U / 3DS)',
+        'lan_mp_sub_on': 'Funzione Sperimentale · Attivato (alterna con Stanze Citra in L3 → Rete)',
+        'lan_mp_sub_off': 'Funzione Sperimentale · Gioca in rete locale tra console Wii U e 3DS senza PC',
+    },
+    'nl': {
+        'lan_mp_title': 'Lokale LAN-multiplayer (Wii U ↔ Wii U / 3DS)',
+        'lan_mp_sub_on': 'Experimentele functie · Ingeschakeld (wissel met Citra-kamers in L3 → Netwerk)',
+        'lan_mp_sub_off': 'Experimentele functie · Speel via lokaal netwerk tussen Wii U- en 3DS-consoles',
+    },
+    'ja': {
+        'lan_mp_title': 'ローカルLANマルチプレイ (Wii U ↔ Wii U / 3DS)',
+        'lan_mp_sub_on': '実験的機能 · 有効（L3 → ネットワークでCitraルームと切替可能）',
+        'lan_mp_sub_off': '実験的機能 · 同一ネットワーク内のWii Uや3DS同士で直接通信プレイ',
+    },
+}
+
+for _lang, _extra in _EXTRA_STRINGS_LANMP_V231.items():
+    STRINGS[_lang].update(_extra)
+
+_EXTRA_STRINGS_WORK_V231 = {
+    'es': {
+        'work_card_title': 'Carpeta de trabajo y temporales',
+        'work_card_desc': 'Elige en qué disco se descomprimen y compilan tus juegos (ideal si C: tiene poco espacio).',
+        'work_btn_change': 'Cambiar carpeta',
+        'work_btn_clean': 'Limpiar temporales',
+        'work_free_label': '{free} libres · Temporales: {temp}',
+        'work_cleaned_title': 'Temporales limpiados',
+        'work_cleaned_msg': 'Se liberaron {freed} de builder_work. Tus cachés de shaders, claves y packs HD se conservaron intactos.',
+    },
+    'en': {
+        'work_card_title': 'Work Folder & Temporary Files',
+        'work_card_desc': 'Choose which drive is used to unpack and compile games (ideal if drive C: is low on space).',
+        'work_btn_change': 'Change folder',
+        'work_btn_clean': 'Clean temp files',
+        'work_free_label': '{free} free · Temp: {temp}',
+        'work_cleaned_title': 'Temporary files cleaned',
+        'work_cleaned_msg': 'Freed {freed} from builder_work. Your shader caches, keys, and HD packs were kept intact.',
+    },
+    'pt': {
+        'work_card_title': 'Pasta de trabalho e temporários',
+        'work_card_desc': 'Escolha em qual disco os jogos são descompactados e compilados (ideal se o disco C: estiver cheio).',
+        'work_btn_change': 'Alterar pasta',
+        'work_btn_clean': 'Limpar temporários',
+        'work_free_label': '{free} livres · Temporários: {temp}',
+        'work_cleaned_title': 'Temporários limpos',
+        'work_cleaned_msg': 'Liberados {freed} de builder_work. Seus caches de shaders, chaves e pacotes HD foram preservados.',
+    },
+    'fr': {
+        'work_card_title': 'Dossier de travail et fichiers temporaires',
+        'work_card_desc': 'Choisissez le disque utilisé pour décompresser et compiler vos jeux (idéal si C: manque d’espace).',
+        'work_btn_change': 'Changer de dossier',
+        'work_btn_clean': 'Nettoyer temporaires',
+        'work_free_label': '{free} libres · Temporaires : {temp}',
+        'work_cleaned_title': 'Fichiers temporaires nettoyés',
+        'work_cleaned_msg': '{freed} libérés dans builder_work. Vos caches de shaders, clés et packs HD ont été conservés.',
+    },
+    'de': {
+        'work_card_title': 'Arbeitsordner & temporäre Dateien',
+        'work_card_desc': 'Wähle das Laufwerk zum Entpacken und Kompilieren (ideal, wenn Laufwerk C: wenig Speicher hat).',
+        'work_btn_change': 'Ordner ändern',
+        'work_btn_clean': 'Temporäre bereinigen',
+        'work_free_label': '{free} frei · Temp: {temp}',
+        'work_cleaned_title': 'Temporäre Dateien bereinigt',
+        'work_cleaned_msg': '{freed} aus builder_work freigegeben. Shader-Caches, Keys und HD-Pakete blieben erhalten.',
+    },
+    'it': {
+        'work_card_title': 'Cartella di lavoro e file temporanei',
+        'work_card_desc': 'Scegli su quale disco decomprimere e compilare i giochi (ideale se il disco C: ha poco spazio).',
+        'work_btn_change': 'Cambia cartella',
+        'work_btn_clean': 'Pulisci temporanei',
+        'work_free_label': '{free} liberi · Temporanei: {temp}',
+        'work_cleaned_title': 'File temporanei puliti',
+        'work_cleaned_msg': 'Liberati {freed} da builder_work. Cache shader, chiavi e pacchetti HD sono rimasti intatti.',
+    },
+    'nl': {
+        'work_card_title': 'Werkmap en tijdelijke bestanden',
+        'work_card_desc': 'Kies welke schijf wordt gebruikt om games uit te pakken en te compileren (ideaal bij weinig ruimte op C:).',
+        'work_btn_change': 'Map wijzigen',
+        'work_btn_clean': 'Tijdelijke opschonen',
+        'work_free_label': '{free} vrij · Tijdelijk: {temp}',
+        'work_cleaned_title': 'Tijdelijke bestanden opgeschoond',
+        'work_cleaned_msg': '{freed} vrijgemaakt uit builder_work. Shaders, sleutels en HD-pakketten zijn behouden.',
+    },
+    'ja': {
+        'work_card_title': '作業フォルダと一時ファイル',
+        'work_card_desc': 'ゲームの展開・コンパイルに使用するドライブを選択します（Cドライブの空き容量が少ない場合に最適）。',
+        'work_btn_change': 'フォルダ変更',
+        'work_btn_clean': '一時ファイルを削除',
+        'work_free_label': '空き {free} · 一時ファイル: {temp}',
+        'work_cleaned_title': '一時ファイルを削除しました',
+        'work_cleaned_msg': 'builder_workから {freed} を解放しました。シェーダーキャッシュ・キー・HDパックは保持されています。',
+    },
+}
+
+for _lang, _extra in _EXTRA_STRINGS_WORK_V231.items():
+    STRINGS[_lang].update(_extra)
+
+_EXTRA_STRINGS_MODMENU_V231 = {
+    'es': {'mod_pick_file': 'Archivo (.zip / .7z / .rar / .xdelta)', 'mod_pick_folder': 'Carpeta de Mod / Texture Pack'},
+    'en': {'mod_pick_file': 'Archive / Patch (.zip / .7z / .rar / .xdelta)', 'mod_pick_folder': 'Mod / Texture Pack Folder'},
+    'pt': {'mod_pick_file': 'Arquivo (.zip / .7z / .rar / .xdelta)', 'mod_pick_folder': 'Pasta de Mod / Texture Pack'},
+    'fr': {'mod_pick_file': 'Archive / Patch (.zip / .7z / .rar / .xdelta)', 'mod_pick_folder': 'Dossier Mod / Texture Pack'},
+    'de': {'mod_pick_file': 'Archiv / Patch (.zip / .7z / .rar / .xdelta)', 'mod_pick_folder': 'Mod- / Texture-Pack-Ordner'},
+    'it': {'mod_pick_file': 'Archivio / Patch (.zip / .7z / .rar / .xdelta)', 'mod_pick_folder': 'Cartella Mod / Texture Pack'},
+    'nl': {'mod_pick_file': 'Archief / Patch (.zip / .7z / .rar / .xdelta)', 'mod_pick_folder': 'Mod- / Texture Pack-map'},
+    'ja': {'mod_pick_file': 'ファイル (.zip / .7z / .rar / .xdelta)', 'mod_pick_folder': 'Mod / テクスチャパックフォルダ'},
+}
+
+for _lang, _extra in _EXTRA_STRINGS_MODMENU_V231.items():
+    STRINGS[_lang].update(_extra)
+
+_EXTRA_STRINGS_UI_V231 = {
+    'es': {'lbl_work_dir': 'Carpeta de trabajo', 'tip_toggle_theme': 'Cambiar entre tema claro y oscuro'},
+    'en': {'lbl_work_dir': 'Work folder', 'tip_toggle_theme': 'Switch between light and dark theme'},
+    'pt': {'lbl_work_dir': 'Pasta de trabalho', 'tip_toggle_theme': 'Alternar entre tema claro e escuro'},
+    'fr': {'lbl_work_dir': 'Dossier de travail', 'tip_toggle_theme': 'Basculer entre le thème clair et sombre'},
+    'de': {'lbl_work_dir': 'Arbeitsordner', 'tip_toggle_theme': 'Zwischen hellem und dunklem Design wechseln'},
+    'it': {'lbl_work_dir': 'Cartella di lavoro', 'tip_toggle_theme': 'Alterna tra tema chiaro e scuro'},
+    'nl': {'lbl_work_dir': 'Werkmap', 'tip_toggle_theme': 'Wissel tussen licht en donker thema'},
+    'ja': {'lbl_work_dir': '作業フォルダ', 'tip_toggle_theme': 'ライト / ダークテーマを切替'},
+}
+
+for _lang, _extra in _EXTRA_STRINGS_UI_V231.items():
+    STRINGS[_lang].update(_extra)
+
+_EXTRA_STRINGS_LANPLUGIN_V231 = {
+    'es': {
+        'lan_plugin_btn': 'Descargar Plugin 3DS',
+        'lan_plugin_busy': 'Descargando...',
+        'lan_plugin_pick_title': 'Elige dónde guardar el Plugin Luma3DS (3Dii-U LAN Bridge)',
+        'lan_plugin_ok_title': 'Plugin 3DS descargado',
+        'lan_plugin_ok_msg': 'Se descargó la última versión ({tag}) en:\n{path}\n\nIncluye instrucciones paso a paso en los 8 idiomas.',
+        'lan_plugin_err_title': 'Error al descargar Plugin 3DS',
+    },
+    'en': {
+        'lan_plugin_btn': 'Download 3DS Plugin',
+        'lan_plugin_busy': 'Downloading...',
+        'lan_plugin_pick_title': 'Choose where to save the Luma3DS Plugin (3Dii-U LAN Bridge)',
+        'lan_plugin_ok_title': '3DS Plugin downloaded',
+        'lan_plugin_ok_msg': 'Downloaded latest version ({tag}) to:\n{path}\n\nIncludes step-by-step guides in all 8 languages.',
+        'lan_plugin_err_title': '3DS Plugin download failed',
+    },
+    'pt': {
+        'lan_plugin_btn': 'Baixar Plugin 3DS',
+        'lan_plugin_busy': 'Baixando...',
+        'lan_plugin_pick_title': 'Escolha onde salvar o Plugin Luma3DS (3Dii-U LAN Bridge)',
+        'lan_plugin_ok_title': 'Plugin 3DS baixado',
+        'lan_plugin_ok_msg': 'Última versão ({tag}) salva em:\n{path}\n\nInclui instruções passo a passo nos 8 idiomas.',
+        'lan_plugin_err_title': 'Erro ao baixar Plugin 3DS',
+    },
+    'fr': {
+        'lan_plugin_btn': 'Télécharger Plugin 3DS',
+        'lan_plugin_busy': 'Téléchargement...',
+        'lan_plugin_pick_title': 'Choisir où enregistrer le Plugin Luma3DS (3Dii-U LAN Bridge)',
+        'lan_plugin_ok_title': 'Plugin 3DS téléchargé',
+        'lan_plugin_ok_msg': 'Dernière version ({tag}) enregistrée dans :\n{path}\n\nInclut les guides dans les 8 langues.',
+        'lan_plugin_err_title': 'Échec du téléchargement du Plugin 3DS',
+    },
+    'de': {
+        'lan_plugin_btn': '3DS-Plugin herunterladen',
+        'lan_plugin_busy': 'Lädt herunter...',
+        'lan_plugin_pick_title': 'Zielordner für das Luma3DS-Plugin (3Dii-U LAN Bridge) wählen',
+        'lan_plugin_ok_title': '3DS-Plugin heruntergeladen',
+        'lan_plugin_ok_msg': 'Neueste Version ({tag}) gespeichert unter:\n{path}\n\nEnthält Anleitungen in allen 8 Sprachen.',
+        'lan_plugin_err_title': 'Download des 3DS-Plugins fehlgeschlagen',
+    },
+    'it': {
+        'lan_plugin_btn': 'Scarica Plugin 3DS',
+        'lan_plugin_busy': 'Download...',
+        'lan_plugin_pick_title': 'Scegli dove salvare il Plugin Luma3DS (3Dii-U LAN Bridge)',
+        'lan_plugin_ok_title': 'Plugin 3DS scaricato',
+        'lan_plugin_ok_msg': 'Ultima versione ({tag}) salvata in:\n{path}\n\nInclude le guide passo-passo in tutte le 8 lingue.',
+        'lan_plugin_err_title': 'Errore download Plugin 3DS',
+    },
+    'nl': {
+        'lan_plugin_btn': '3DS-plugin downloaden',
+        'lan_plugin_busy': 'Downloaden...',
+        'lan_plugin_pick_title': 'Kies waar je de Luma3DS-plugin (3Dii-U LAN Bridge) wilt opslaan',
+        'lan_plugin_ok_title': '3DS-plugin gedownload',
+        'lan_plugin_ok_msg': 'Nieuwste versie ({tag}) opgeslagen in:\n{path}\n\nBevat handleidingen in alle 8 talen.',
+        'lan_plugin_err_title': 'Downloaden van 3DS-plugin mislukt',
+    },
+    'ja': {
+        'lan_plugin_btn': '3DSプラグインを入手',
+        'lan_plugin_busy': 'ダウンロード中...',
+        'lan_plugin_pick_title': 'Luma3DSプラグイン (3Dii-U LAN Bridge) の保存先を選択',
+        'lan_plugin_ok_title': '3DSプラグインを保存しました',
+        'lan_plugin_ok_msg': '最新版 ({tag}) を保存しました:\n{path}\n\n全8言語のガイドを同梱しています。',
+        'lan_plugin_err_title': '3DSプラグインのダウンロードに失敗しました',
+    },
+}
+
+for _lang, _extra in _EXTRA_STRINGS_LANPLUGIN_V231.items():
+    STRINGS[_lang].update(_extra)
+
+_EXTRA_STRINGS_COMPAT_SYNC_V231 = {
+    'es': {
+        'compat_sync_btn': '↻ Actualizar lista',
+        'compat_syncing': 'Actualizando...',
+        'compat_sync_ok': 'Lista actualizada ({date})',
+        'compat_sync_uptodate': 'Al día ({date})',
+        'compat_sync_err': 'Sin conexión · usando lista local',
+    },
+    'en': {
+        'compat_sync_btn': '↻ Refresh list',
+        'compat_syncing': 'Refreshing...',
+        'compat_sync_ok': 'List updated ({date})',
+        'compat_sync_uptodate': 'Up to date ({date})',
+        'compat_sync_err': 'Offline · using local list',
+    },
+    'pt': {
+        'compat_sync_btn': '↻ Atualizar lista',
+        'compat_syncing': 'Atualizando...',
+        'compat_sync_ok': 'Lista atualizada ({date})',
+        'compat_sync_uptodate': 'Atualizada ({date})',
+        'compat_sync_err': 'Sem conexão · usando lista local',
+    },
+    'fr': {
+        'compat_sync_btn': '↻ Actualiser la liste',
+        'compat_syncing': 'Actualisation...',
+        'compat_sync_ok': 'Liste mise à jour ({date})',
+        'compat_sync_uptodate': 'À jour ({date})',
+        'compat_sync_err': 'Hors ligne · liste locale utilisée',
+    },
+    'de': {
+        'compat_sync_btn': '↻ Liste aktualisieren',
+        'compat_syncing': 'Aktualisiere...',
+        'compat_sync_ok': 'Liste aktualisiert ({date})',
+        'compat_sync_uptodate': 'Aktuell ({date})',
+        'compat_sync_err': 'Offline · lokale Liste aktiv',
+    },
+    'it': {
+        'compat_sync_btn': '↻ Aggiorna lista',
+        'compat_syncing': 'Aggiornamento...',
+        'compat_sync_ok': 'Lista aggiornata ({date})',
+        'compat_sync_uptodate': 'Aggiornata ({date})',
+        'compat_sync_err': 'Offline · lista locale in uso',
+    },
+    'nl': {
+        'compat_sync_btn': '↻ Lijst vernieuwen',
+        'compat_syncing': 'Vernieuwen...',
+        'compat_sync_ok': 'Lijst bijgewerkt ({date})',
+        'compat_sync_uptodate': 'Actueel ({date})',
+        'compat_sync_err': 'Offline · lokale lijst actief',
+    },
+    'ja': {
+        'compat_sync_btn': '↻ リストを更新',
+        'compat_syncing': '更新中...',
+        'compat_sync_ok': 'リストを更新しました ({date})',
+        'compat_sync_uptodate': '最新です ({date})',
+        'compat_sync_err': 'オフライン・ローカルリスト使用中',
+    },
+}
+
+for _lang, _extra in _EXTRA_STRINGS_COMPAT_SYNC_V231.items():
+    STRINGS[_lang].update(_extra)
+
+_EXTRA_STRINGS_SYSLOCKED_V240 = {
+    'es': {
+        'sys_locked_title': 'Archivos de sistema cifrados (se requiere boot9.bin o versión descifrada)',
+        'sys_locked_msg': (
+            'Esa es la carpeta correcta, pero los archivos .app dentro de 0004009b/000400db están cifrados.\n\n'
+            'Tienes dos opciones válidas:\n'
+            '• Selecciona la carpeta que contiene tu boot9.bin (de tu propia 3DS o de la carpeta sysdata/ de Azahar/Citra) en Ajustes → boot9.bin.\n'
+            '• O importa archivos de sistema ya descifrados (.app sin cifrado, .app.romfs o <TitleID>.romfs).'
+        ),
+    },
+    'en': {
+        'sys_locked_title': 'Encrypted system files (boot9.bin or decrypted archives required)',
+        'sys_locked_msg': (
+            'That is the right folder, but the .app files inside 0004009b/000400db are encrypted.\n\n'
+            'You have two valid options:\n'
+            '• Select the folder containing your boot9.bin (from your own 3DS or your Azahar/Citra sysdata/ folder) in Settings → boot9.bin.\n'
+            '• Or provide already-decrypted system archives (NoCrypto .app, .app.romfs, or <TitleID>.romfs).'
+        ),
+    },
+    'pt': {
+        'sys_locked_title': 'Arquivos de sistema criptografados (requer boot9.bin ou versão descriptografada)',
+        'sys_locked_msg': (
+            'Esta é a pasta correta, mas os arquivos .app em 0004009b/000400db estão criptografados.\n\n'
+            'Você tem duas opções válidas:\n'
+            '• Selecione a pasta com seu boot9.bin (do seu próprio 3DS ou da pasta sysdata/ do Azahar/Citra) em Ajustes → boot9.bin.\n'
+            '• Ou forneça arquivos de sistema já descriptografados (.app sem criptografia, .app.romfs ou <TitleID>.romfs).'
+        ),
+    },
+    'fr': {
+        'sys_locked_title': 'Fichiers système chiffrés (boot9.bin ou archives déchiffrées requis)',
+        'sys_locked_msg': (
+            'C’est le bon dossier, mais les fichiers .app dans 0004009b/000400db sont chiffrés.\n\n'
+            'Vous avez deux options valides :\n'
+            '• Sélectionnez le dossier contenant votre boot9.bin (de votre 3DS ou du dossier sysdata/ d’Azahar/Citra) dans Paramètres → boot9.bin.\n'
+            '• Ou fournissez des archives système déjà déchiffrées (.app NoCrypto, .app.romfs ou <TitleID>.romfs).'
+        ),
+    },
+    'de': {
+        'sys_locked_title': 'Verschlüsselte Systemdateien (boot9.bin oder entschlüsselte Archive erforderlich)',
+        'sys_locked_msg': (
+            'Das ist der richtige Ordner, aber die .app-Dateien in 0004009b/000400db sind verschlüsselt.\n\n'
+            'Du hast zwei gültige Optionen:\n'
+            '• Wähle unter Einstellungen → boot9.bin den Ordner mit deiner boot9.bin (von deinem eigenen 3DS oder dem sysdata/-Ordner von Azahar/Citra).\n'
+            '• Oder verwende bereits entschlüsselte Systemarchive (NoCrypto .app, .app.romfs oder <TitleID>.romfs).'
+        ),
+    },
+    'it': {
+        'sys_locked_title': 'File di sistema cifrati (richiede boot9.bin o archivi decifrati)',
+        'sys_locked_msg': (
+            'La cartella è corretta, ma i file .app in 0004009b/000400db sono cifrati.\n\n'
+            'Hai due opzioni valide:\n'
+            '• Seleziona la cartella con il tuo boot9.bin (dalla tua 3DS o dalla cartella sysdata/ di Azahar/Citra) in Impostazioni → boot9.bin.\n'
+            '• Oppure usa archivi di sistema già decifrati (.app NoCrypto, .app.romfs o <TitleID>.romfs).'
+        ),
+    },
+    'nl': {
+        'sys_locked_title': 'Versleutelde systeembestanden (boot9.bin of ontsleutelde archieven vereist)',
+        'sys_locked_msg': (
+            'Dit is de juiste map, maar de .app-bestanden in 0004009b/000400db zijn versleuteld.\n\n'
+            'Je hebt twee geldige opties:\n'
+            '• Kies bij Instellingen → boot9.bin de map met jouw boot9.bin (van je eigen 3DS of de sysdata/-map van Azahar/Citra).\n'
+            '• Of gebruik reeds ontsleutelde systeemarchieven (NoCrypto .app, .app.romfs of <TitleID>.romfs).'
+        ),
+    },
+    'ja': {
+        'sys_locked_title': '暗号化されたシステムファイル（boot9.bin または復号済みアーカイブが必要）',
+        'sys_locked_msg': (
+            'フォルダは正しいですが、0004009b/000400db 内の .app ファイルが暗号化されています。\n\n'
+            '次の2つの方法のいずれかを使用してください：\n'
+            '• 設定 → boot9.bin で、ご自身の3DSまたは Azahar/Citra の sysdata/ フォルダにある boot9.bin を指定する。\n'
+            '• または復号済みのシステムアーカイブ（NoCrypto .app、.app.romfs、または <TitleID>.romfs）を使用する。'
+        ),
+    },
+}
+
+for _lang, _extra in _EXTRA_STRINGS_SYSLOCKED_V240.items():
     STRINGS[_lang].update(_extra)
 
 def tr_stage(name: str, lang: str = 'es') -> str:

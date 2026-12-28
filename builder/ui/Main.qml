@@ -698,6 +698,38 @@ ApplicationWindow {
 
                 Item { Layout.preferredWidth: 6 }
 
+                // Quick Light / Dark Theme Toggle Button
+                Rectangle {
+                    id: topThemeBtn
+                    implicitHeight: 30; implicitWidth: 34; radius: 15
+                    color: topThemeMa.containsMouse ? win.pillHoverBg : win.inputBg
+                    border.width: 1; border.color: topThemeMa.containsMouse ? win.cyan : win.borderLight
+                    Behavior on color { ColorAnimation { duration: 120 } }
+                    Behavior on border.color { ColorAnimation { duration: 120 } }
+                    Text {
+                        anchors.centerIn: parent
+                        text: win.isDark ? "☾" : "☀"
+                        color: topThemeMa.containsMouse ? win.cyanBright : (win.isDark ? "#93C5FD" : "#D97706")
+                        font.pixelSize: 15
+                    }
+                    MouseArea {
+                        id: topThemeMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: app.setThemeMode(win.isDark ? "light" : "dark")
+                    }
+                    ToolTip {
+                        visible: topThemeMa.containsMouse
+                        delay: 220; timeout: 4000
+                        y: topThemeBtn.height + 6
+                        contentItem: Text {
+                            text: app.tr.tip_toggle_theme || "Cambiar entre tema claro y oscuro"
+                            color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 12
+                        }
+                        background: Rectangle { radius: 8; color: win.cardColor; border.width: 1; border.color: win.cyan }
+                    }
+                }
+
+                Item { Layout.preferredWidth: 6 }
+
                 // Compact 8-Language Selector Dropdown
                 Rectangle {
                     id: topLangBtn
@@ -1145,16 +1177,34 @@ ApplicationWindow {
                                             onClicked: app.hasDlc ? app.removeExtra("dlc") : app.chooseExtra("dlc")
                                         }
                                         ActionPill {
+                                            id: modPillBtn
                                             implicitHeight: 30
                                             label: "+ " + app.tr.btn_mod + (app.hasMod ? " ✓" : "")
                                             active: app.hasMod
-                                            onClicked: app.hasMod ? app.removeExtra("mod") : app.chooseMod("folder")
-                                        }
-                                        ActionPill {
-                                            implicitHeight: 30
-                                            visible: !app.hasMod
-                                            label: "+ " + (app.tr.btn_mod_file || "Mod .zip/.7z/.xdelta")
-                                            onClicked: app.chooseMod("file")
+                                            onClicked: app.hasMod ? app.removeExtra("mod") : modPickMenu.open()
+                                            Menu {
+                                                id: modPickMenu
+                                                y: modPillBtn.height + 4
+                                                background: Rectangle {
+                                                    implicitWidth: 270
+                                                    radius: 10
+                                                    color: win.cardColor
+                                                    border.width: 1
+                                                    border.color: win.borderLight
+                                                }
+                                                MenuItem {
+                                                    text: app.tr.mod_pick_file || "Archivo (.zip / .7z / .rar / .xdelta)"
+                                                    contentItem: Text { text: parent.text; color: win.textPrimary; font.pixelSize: 12; verticalAlignment: Text.AlignVCenter }
+                                                    background: Rectangle { radius: 6; color: parent.highlighted ? win.cyanPillBg : "transparent" }
+                                                    onTriggered: app.chooseMod("file")
+                                                }
+                                                MenuItem {
+                                                    text: app.tr.mod_pick_folder || "Carpeta de Mod / Texture Pack"
+                                                    contentItem: Text { text: parent.text; color: win.textPrimary; font.pixelSize: 12; verticalAlignment: Text.AlignVCenter }
+                                                    background: Rectangle { radius: 6; color: parent.highlighted ? win.cyanPillBg : "transparent" }
+                                                    onTriggered: app.chooseMod("folder")
+                                                }
+                                            }
                                         }
                                         ActionPill {
                                             implicitHeight: 30
@@ -1168,16 +1218,17 @@ ApplicationWindow {
                                             onClicked: app.hasSave ? app.removeSave() : app.bringSave()
                                         }
                                     }
-                                    // Separate WUP / Copy Vanilla Save options when a Mod / Texture Pack is loaded
+                                    // Separate WUP / Copy Vanilla Save options when a Mod or HD Texture Pack is active
                                     RowLayout {
-                                        visible: app.hasGame && app.hasMod
+                                        visible: app.hasGame && (app.hasMod || app.hdPackEnabled)
                                         Layout.fillWidth: true
                                         spacing: 14
                                         RowLayout {
                                             spacing: 6
                                             RedSwitch {
                                                 checked: app.separateMod
-                                                onToggled: app.setSeparateMod(checked)
+                                                switchEnabled: !app.building
+                                                onToggled: function(v) { app.setSeparateMod(v) }
                                             }
                                             Text {
                                                 text: app.tr.mod_separate_wup || "Instalar aparte (WUP separado)"
@@ -1190,7 +1241,8 @@ ApplicationWindow {
                                             spacing: 6
                                             RedSwitch {
                                                 checked: app.vanillaSave
-                                                onToggled: app.setVanillaSave(checked)
+                                                switchEnabled: !app.building
+                                                onToggled: function(v) { app.setVanillaSave(v) }
                                             }
                                             Text {
                                                 text: app.tr.mod_copy_vanilla_save || "Copiar partida del juego original"
@@ -1485,23 +1537,26 @@ ApplicationWindow {
                         // ---- CARD 3: BOTTOM ACTION BAR (EXACT MOCKUP 1) ----
                         Rectangle {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: (app.building || app.view === "done" || app.view === "failed" ? 110 : 66) + (app.isMarioKart7 ? 52 : 0)
+                            implicitHeight: bottomActionCol.implicitHeight + 20
+                            Layout.preferredHeight: implicitHeight
                             radius: 14
                             color: win.cardColor
                             border.width: 1
                             border.color: win.borderColor
 
                             ColumnLayout {
-                                anchors.fill: parent
+                                id: bottomActionCol
+                                anchors.left: parent.left; anchors.right: parent.right
+                                anchors.top: parent.top
                                 anchors.leftMargin: 16; anchors.rightMargin: 16
-                                anchors.topMargin: 10; anchors.bottomMargin: 10
+                                anchors.topMargin: 10
                                 spacing: 8
 
                                 // CTGP-7 Wii U Edition strip (paused — visible but disabled until full support is ready)
                                 Rectangle {
                                     visible: app.isMarioKart7
                                     Layout.fillWidth: true
-                                    Layout.preferredHeight: 42
+                                    Layout.preferredHeight: 40
                                     radius: 9
                                     color: win.inputBg
                                     border.width: 1
@@ -1534,6 +1589,116 @@ ApplicationWindow {
                                                 font.pixelSize: 10
                                                 elide: Text.ElideRight
                                                 Layout.fillWidth: true
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Compact side-by-side row for HD Texture Pack + Experimental LAN Local Multiplayer
+                                RowLayout {
+                                    visible: app.outputFormat !== "wup-update" && (app.hdPackAvailable || app.hasGame)
+                                    Layout.fillWidth: true
+                                    spacing: 10
+
+                                    // HD Texture Pack toggle (visible when a local TXP1 HD pack exists for this title)
+                                    Rectangle {
+                                        visible: app.hdPackAvailable
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 40
+                                        radius: 9
+                                        color: win.inputBg
+                                        border.width: 1
+                                        border.color: app.hdPackEnabled ? win.cyan : win.borderLight
+
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 10; anchors.rightMargin: 10
+                                            spacing: 8
+
+                                            RedSwitch {
+                                                checked: app.hdPackEnabled
+                                                switchEnabled: !app.building
+                                                onToggled: function(v) { app.setHdPackEnabled(v) }
+                                            }
+
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 0
+                                                Text {
+                                                    text: app.tr.hd_pack_title || "Integrar Texturas HD"
+                                                    color: app.hdPackEnabled ? win.cyanBright : win.textPrimary
+                                                    font.pixelSize: 11
+                                                    font.weight: Font.DemiBold
+                                                    elide: Text.ElideRight
+                                                    Layout.fillWidth: true
+                                                }
+                                                Text {
+                                                    text: (app.hdPackEnabled
+                                                        ? (app.tr.hd_pack_sub_on || "Activado · {info}")
+                                                        : (app.tr.hd_pack_sub_off || "Pack HD local detectado ({info}) · Activar a voluntad")
+                                                    ).replace("{info}", app.hdPackInfo || "")
+                                                    color: app.hdPackEnabled ? win.textPrimary : win.textMuted
+                                                    font.pixelSize: 10
+                                                    elide: Text.ElideRight
+                                                    Layout.fillWidth: true
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Experimental Direct LAN Local Multiplayer toggle (available for all games; coexists with Citra Rooms)
+                                    Rectangle {
+                                        visible: app.hasGame
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 40
+                                        radius: 9
+                                        color: win.inputBg
+                                        border.width: 1
+                                        border.color: app.lanMultiplayer ? win.cyan : win.borderLight
+
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 10; anchors.rightMargin: 10
+                                            spacing: 8
+
+                                            RedSwitch {
+                                                checked: app.lanMultiplayer
+                                                switchEnabled: !app.building
+                                                onToggled: function(v) { app.setLanMultiplayer(v) }
+                                            }
+
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 0
+                                                Text {
+                                                    text: app.tr.lan_mp_title || "Multijugador Local en Red (Wii U ↔ Wii U / 3DS)"
+                                                    color: app.lanMultiplayer ? win.cyanBright : win.textPrimary
+                                                    font.pixelSize: 11
+                                                    font.weight: Font.DemiBold
+                                                    elide: Text.ElideRight
+                                                    Layout.fillWidth: true
+                                                }
+                                                Text {
+                                                    text: app.lanMultiplayer
+                                                        ? (app.tr.lan_mp_sub_on || "Función Experimental · Activado (alterna con Salas Citra en L3 → Red)")
+                                                        : (app.tr.lan_mp_sub_off || "Función Experimental · Juega en red local entre consolas Wii U y 3DS sin PC")
+                                                    color: app.lanMultiplayer ? win.textPrimary : win.textMuted
+                                                    font.pixelSize: 10
+                                                    elide: Text.ElideRight
+                                                    Layout.fillWidth: true
+                                                }
+                                            }
+
+                                            // Download latest Luma3DS companion plugin (only visible when Local LAN Multiplayer is ON)
+                                            ActionPill {
+                                                visible: app.lanMultiplayer
+                                                implicitHeight: 28
+                                                primary: true
+                                                enabledBtn: !app.lanPluginBusy
+                                                label: app.lanPluginBusy
+                                                    ? (app.tr.lan_plugin_busy || "Descargando...")
+                                                    : (app.tr.lan_plugin_btn || "Descargar Plugin 3DS")
+                                                onClicked: app.downloadLanPlugin3ds()
                                             }
                                         }
                                     }
@@ -2389,74 +2554,64 @@ ApplicationWindow {
                                                 SoftButton { label: app.tr.btn_change; onClicked: app.chooseGamesDirectoryFromSettings() }
                                                 SoftButton { visible: app.gamesDir !== ""; label: app.tr.btn_remove; onClicked: app.clearGamesDirectory() }
                                             }
-                                            Rectangle {
-                                                Layout.fillWidth: true; implicitHeight: 36; radius: 9
-                                                opacity: !app.building ? 1.0 : 0.45
-                                                color: clrMa.containsMouse ? win.dangerBtnHover : win.dangerBtnBg
-                                                border.width: 1; border.color: win.dangerBorder
-                                                RowLayout {
-                                                    anchors.centerIn: parent; spacing: 8
-                                                    NavIcon { kind: "trash"; width: 16; height: 16; strokeColor: win.dangerText }
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 10
+                                                Text { text: app.tr.lbl_work_dir || "Carpeta de trabajo"; color: win.textMuted; font.pixelSize: 12; Layout.preferredWidth: 145; wrapMode: Text.WordWrap }
+                                                Rectangle {
+                                                    Layout.fillWidth: true; implicitHeight: 32; radius: 7
+                                                    color: win.inputBg; border.width: 1; border.color: win.borderColor
                                                     Text {
-                                                        text: app.tr.btn_clear_cache + " (" + app.cacheSizeText + ")"
-                                                        color: win.dangerText; font.family: win.fontBody; font.pixelSize: 13; font.weight: Font.Medium
+                                                        anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10
+                                                        verticalAlignment: Text.AlignVCenter
+                                                        text: app.workDirPath || "-"
+                                                        color: win.textPrimary
+                                                        font.pixelSize: 12; elide: Text.ElideMiddle
                                                     }
                                                 }
-                                                MouseArea {
-                                                    id: clrMa; anchors.fill: parent; hoverEnabled: true; enabled: !app.building
-                                                    cursorShape: Qt.PointingHandCursor; onClicked: app.clearCache()
-                                                }
+                                                SoftButton { label: app.tr.btn_change; onClicked: app.pickWorkDir() }
                                             }
-                                        }
-                                    }
-
-                                    // Card 3: Arte y Sonido por defecto
-                                    Rectangle {
-                                        Layout.fillWidth: true; implicitHeight: st3.implicitHeight + 32
-                                        radius: 14; color: win.cardColor; border.width: 1; border.color: win.borderColor
-                                        ColumnLayout {
-                                            id: st3; anchors.fill: parent; anchors.margins: 16; spacing: 12
-                                            Text { text: app.tr.card_art_sound; color: win.textPrimary; font.pixelSize: 16; font.weight: Font.Bold }
-                                            RowLayout {
-                                                Layout.fillWidth: true; spacing: 10
-                                                Text { text: app.tr.lbl_sgdb; color: win.textMuted; font.pixelSize: 12; Layout.preferredWidth: 145 }
-                                                Rectangle {
-                                                    Layout.fillWidth: true; implicitHeight: 32; radius: 7
-                                                    color: win.inputBg; border.width: 1; border.color: win.borderColor
-                                                    Text { anchors.fill: parent; anchors.leftMargin: 10; verticalAlignment: Text.AlignVCenter; text: app.artKeySet ? "sgdb_••••••••••••••" : app.tr.sgdb_unset; color: win.textPrimary; font.pixelSize: 12 }
-                                                }
-                                                SoftButton { label: app.tr.btn_configure; onClicked: app.setArtKey() }
+                                            Text {
+                                                text: app.workDirStats || ""
+                                                color: win.textMuted
+                                                font.family: win.fontBody; font.pixelSize: 11
+                                                Layout.fillWidth: true
                                             }
                                             RowLayout {
                                                 Layout.fillWidth: true; spacing: 10
-                                                Text { text: app.tr.lbl_boot_sound; color: win.textMuted; font.pixelSize: 12; Layout.preferredWidth: 145; wrapMode: Text.WordWrap }
                                                 Rectangle {
-                                                    Layout.fillWidth: true; implicitHeight: 32; radius: 7
-                                                    color: win.inputBg; border.width: 1; border.color: win.borderColor
-                                                    Text { anchors.fill: parent; anchors.leftMargin: 10; verticalAlignment: Text.AlignVCenter; text: app.soundCustom ? app.tr.sound_custom : app.tr.sound_default; color: win.textPrimary; font.pixelSize: 12 }
-                                                }
-                                                SoftButton { label: app.tr.btn_change; onClicked: app.chooseSound() }
-                                            }
-                                            RowLayout {
-                                                Layout.fillWidth: true; spacing: 10
-                                                Text { text: app.tr.lbl_art_style; color: win.textMuted; font.pixelSize: 12; Layout.preferredWidth: 145 }
-                                                Rectangle {
-                                                    Layout.fillWidth: true; implicitHeight: 34; radius: 8
-                                                    color: win.inputBg; border.width: 1; border.color: win.borderLight
+                                                    Layout.fillWidth: true; implicitHeight: 36; radius: 9
+                                                    opacity: !app.building ? 1.0 : 0.45
+                                                    color: clrMa.containsMouse ? win.dangerBtnHover : win.dangerBtnBg
+                                                    border.width: 1; border.color: win.dangerBorder
                                                     RowLayout {
-                                                        anchors.fill: parent; anchors.margins: 3; spacing: 3
-                                                        Rectangle {
-                                                            Layout.fillWidth: true; Layout.fillHeight: true; radius: 6
-                                                            color: app.artStyle === "console" ? win.cyan : "transparent"
-                                                            Text { anchors.centerIn: parent; text: app.tr.art_console; color: app.artStyle === "console" ? "#07131A" : win.textPrimary; font.pixelSize: 12; font.weight: Font.Bold }
-                                                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: app.setArtStyle("console") }
+                                                        anchors.centerIn: parent; spacing: 8
+                                                        NavIcon { kind: "trash"; width: 16; height: 16; strokeColor: win.dangerText }
+                                                        Text {
+                                                            text: app.tr.btn_clear_cache + " (" + app.cacheSizeText + ")"
+                                                            color: win.dangerText; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.Medium
                                                         }
-                                                        Rectangle {
-                                                            Layout.fillWidth: true; Layout.fillHeight: true; radius: 6
-                                                            color: app.artStyle === "picture" ? win.cyan : "transparent"
-                                                            Text { anchors.centerIn: parent; text: app.tr.art_banner; color: app.artStyle === "picture" ? "#07131A" : win.textPrimary; font.pixelSize: 12; font.weight: Font.Bold }
-                                                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: app.setArtStyle("picture") }
+                                                    }
+                                                    MouseArea {
+                                                        id: clrMa; anchors.fill: parent; hoverEnabled: true; enabled: !app.building
+                                                        cursorShape: Qt.PointingHandCursor; onClicked: app.clearCache()
+                                                    }
+                                                }
+                                                Rectangle {
+                                                    Layout.fillWidth: true; implicitHeight: 36; radius: 9
+                                                    opacity: !app.building ? 1.0 : 0.45
+                                                    color: tmpMa.containsMouse ? win.pillHoverBg : win.inputBg
+                                                    border.width: 1; border.color: win.borderLight
+                                                    RowLayout {
+                                                        anchors.centerIn: parent; spacing: 8
+                                                        NavIcon { kind: "trash"; width: 16; height: 16; strokeColor: win.cyanBright }
+                                                        Text {
+                                                            text: app.tr.work_btn_clean || "Limpiar temporales"
+                                                            color: win.textPrimary; font.family: win.fontBody; font.pixelSize: 12; font.weight: Font.Medium
                                                         }
+                                                    }
+                                                    MouseArea {
+                                                        id: tmpMa; anchors.fill: parent; hoverEnabled: true; enabled: !app.building
+                                                        cursorShape: Qt.PointingHandCursor; onClicked: app.cleanTempWork()
                                                     }
                                                 }
                                             }
@@ -2681,16 +2836,33 @@ ApplicationWindow {
                             return app.tr.compat_status_plays
                         }
 
-                        // Header
-                        ColumnLayout {
-                            Layout.fillWidth: true; spacing: 2
-                            Text {
-                                text: app.tr.compat_title
-                                color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 26; font.weight: Font.Bold
+                        // Header + Live OTA Refresh button
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 12
+                            ColumnLayout {
+                                Layout.fillWidth: true; spacing: 2
+                                Text {
+                                    text: app.tr.compat_title
+                                    color: win.textPrimary; font.family: win.fontDisplay; font.pixelSize: 26; font.weight: Font.Bold
+                                }
+                                Text {
+                                    text: app.tr.compat_sub
+                                    color: win.textMuted; font.family: win.fontBody; font.pixelSize: 13
+                                }
                             }
                             Text {
-                                text: app.tr.compat_sub
-                                color: win.textMuted; font.family: win.fontBody; font.pixelSize: 13
+                                visible: app.compatSyncStatus.length > 0
+                                text: app.compatSyncStatus
+                                color: win.textMuted; font.family: win.fontBody; font.pixelSize: 12
+                                Layout.alignment: Qt.AlignVCenter
+                            }
+                            ActionPill {
+                                implicitHeight: 34
+                                label: app.compatSyncing ? app.tr.compat_syncing : app.tr.compat_sync_btn
+                                enabledBtn: !app.compatSyncing
+                                active: app.compatSyncing
+                                onClicked: app.refreshCompatList()
+                                Layout.alignment: Qt.AlignVCenter
                             }
                         }
 

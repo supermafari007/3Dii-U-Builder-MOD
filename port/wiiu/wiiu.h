@@ -1,5 +1,6 @@
 // What the Wii U frontend and its graphics backend share.
 #pragma once
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -30,7 +31,7 @@ void save_resize(int fd, u64 size);
 bool ensure_save_capacity(const std::string &file, u64 incoming);  // grow native WUP quota before a write; SD Homebrew unchanged
 const std::string &save_account_dir();  // the player's storage, /vol/save/<persistent id>, or empty without one
 bool save_dir_lacks(const std::string &path, const char *first, const char *second, const char *third = nullptr);  // confirmed by a complete listing
-bool save_pending();                     // saved by the game and not flushed yet
+bool save_pending(bool include_in_flight = false);  // dirty saves; quitting also waits for active storage flushes
 bool save_copy_tree(const std::string &from, const std::string &to);
 bool save_migrate_common(const std::string &from, const std::string &to);
 void save_finish_migration(const std::string &to);  // confirm a published account save if its previous tree still exists
@@ -82,6 +83,12 @@ void gfx_vblank();
 // log timing and memory statistics; returns draws per flip since the last report
 float gfx_report();
 u64 gfx_flips();  // frames shown so far, from any thread
+// Heap OOM recovery: frontend_wiiu.cpp spends an emergency reserve and sets heap_low; GPU thread empties caches on next frame.
+extern std::atomic<bool> heap_low;
+void heap_relieved();
+bool heap_spend_reserve();
+void gfx_relieve_heap();  // (GPU thread only) empty renderer caches now
+void *gfx_memalign(u32 align, u32 size);  // (GPU thread only) memalign that empties caches when heap is full
 bool tv_shot(u32 step, std::vector<u8> &ppm, u32 addr = 0);  // (net thread) the TV or a target or texture at a guest address, at 1/step size, by the next present
 bool gfx_set(const char *name, u32 v);  // (net thread) a renderer switch: uberall, uberfb, cpuvs, trace
 void gfx_list();  // (net thread) every target, in the log
@@ -98,6 +105,8 @@ void set_diagnostics_level(u32 level);
 bool video_conversion_worker(void (*work)(void *), void *context);
 // GamePad touch position -> 3DS bottom-screen pixel, if the touch is on it
 void touch_to_bottom(u16 x, u16 y, bool &touch, u16 &tx, u16 &ty);
+// Wii Remote IR pointer (-1..1 across TV) -> 3DS bottom-screen pixel + TV cursor
+bool pointer_to_bottom(bool valid, float x, float y, u16 &tx, u16 &ty);
 // (input thread) the menu overlay takes input while it is open
 void input_override(u32 &buttons, bool &touch, u16 &tx, u16 &ty);
 // the options menu

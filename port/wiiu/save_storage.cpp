@@ -45,8 +45,10 @@ FSStatus (*flush_quota)(FSClient *, FSCmdBlock *, u8, FSErrorFlag);
 alignas(64) FSClient client;
 alignas(64) FSCmdBlock block;
 bool save_client_ready;
-volatile bool dirty;
-volatile OSTime first_change, last_change;
+u32 pending_flushes;
+std::mutex dirty_m;
+bool dirty;
+OSTime first_change, last_change;
 u8 account_slot = COMMON;
 std::string account_dir;
 
@@ -62,14 +64,14 @@ bool under(const std::string &path, const std::string &prefix) { return !path.co
 // Unknown storage keeps strict quota commits; only a verified ordinary directory
 // (Aroma's SD-backed homebrew save mapping) can omit them.
 bool checkpoint_quota_required = true;
-std::mutex quota_mutex;
 int flush_save_quota(const char *path, u8 slot) {
     int result;
     if (wiiu::fsa_direct_flush_quota(path, result)) return result;
     return flush_quota ? flush_quota(&client, &block, slot, FS_ERROR_FLAG_ALL) : -1;
 }
 int flush_save_quotas(bool now) {
-    std::lock_guard<std::mutex> lock(quota_mutex);
+    // The filesystem lock also serializes client/block, including a short-write
+    // retry that already owns it. A second lock here inverted that lock order.
     if (!flush_quota) return 0;
     const bool mine = !account_dir.empty() && !g_save_base.compare(0, account_dir.size(), account_dir);
     wiiu::fs_begin(0xC007);
@@ -259,6 +261,7 @@ bool save_dir_lacks(const std::string &path, const char *first, const char *seco
 }
 
 void save_dirty() {
+    std::lock_guard<std::mutex> lock(dirty_m);
     const OSTime now = OSGetSystemTime();
     if (!dirty) first_change = now;
     last_change = now;
@@ -266,8 +269,9 @@ void save_dirty() {
 }
 
 // something the game saved that isn't flushed yet: quitting waits for it
-bool save_pending() {
-    if (dirty) return true;
+bool save_pending(bool include_in_flight) {
+    std::lock_guard<std::mutex> lock(dirty_m);
+    if (dirty || (include_in_flight && pending_flushes)) return true;
     std::lock_guard<std::mutex> lk(cache_m);
     for (auto &e : cache)
         if (e.second->dirty) return true;
@@ -281,7 +285,6 @@ int flush_checkpoint_storage() {
     // directory or ask nn_save to flush an SD directory as a title quota.
     // fflush/fclose still check the actual file writes on every backend.
     if (!checkpoint_quota_required) return 0;
-    std::lock_guard<std::mutex> lock(quota_mutex);
     if (!flush_quota) return -1;
     fs_begin(0xC007);
     int result;
@@ -293,13 +296,20 @@ int flush_checkpoint_storage() {
 
 void save_flush(bool now) {
     if (!flush_quota) return;
-    const OSTime t = OSGetSystemTime();
-    if (!now && (!dirty || (OSTicksToMilliseconds(t - last_change) < 1000 && OSTicksToSeconds(t - first_change) < 5))) return;
-    dirty = false;
+    OSTime t;
+    {
+        std::lock_guard<std::mutex> lock(dirty_m);
+        t = OSGetSystemTime();
+        if (!now && (!dirty || (OSTicksToMilliseconds(t - last_change) < 1000 && OSTicksToSeconds(t - first_change) < 5))) return;
+        ++pending_flushes;
+        dirty = false;
+    }
     const bool written = write_out_all();
     const int r = flush_save_quotas(now);
     LOG("[save] flushed: %d, %u ms\n", r, (u32)OSTicksToMilliseconds(OSGetSystemTime() - t));
     if (r < 0 || !written) save_dirty();
+    std::lock_guard<std::mutex> lock(dirty_m);
+    --pending_flushes;
 }
 
 long save_write(int fd, const void *data, u32 len, u64 at) {
@@ -431,11 +441,30 @@ static bool import_path(const std::string &path, fs::file_type type, bool &prese
 
 static bool flush_content_import() { return flush_quota && flush_save_quotas(false) >= 0; }
 
-static bool write_import_result(const std::string &done, bool in) {
+// The marker beside the save: what became of the packed save ("taken", "failed", or "first", save_from_content says which), then the id the
+// builder gave that save. Markers from before the ids are the word alone, and an explicit restore's is a sentence.
+static bool write_import_result(const std::string &done, const char *what, const std::string &id) {
     FILE *f = fopen(done.c_str(), "wb");
     if (!f) return false;
-    const bool written = fputs(in ? "taken" : "failed", f) >= 0;
+    const bool written = fputs((id.empty() ? std::string(what) : std::string(what) + " " + id).c_str(), f) >= 0;
     return !fclose(f) && written;
+}
+
+static std::string first_line(const std::string &path) {
+    char line[80] = {};
+    if (FILE *f = fopen(path.c_str(), "rb")) {
+        line[fread(line, 1, sizeof line - 1, f)] = 0;
+        fclose(f);
+    }
+    line[strcspn(line, "\r\n")] = 0;
+    return line;
+}
+
+// the id of the save a marker is about, empty when it doesn't say
+static std::string marked_id(const std::string &marker) {
+    const size_t space = marker.find(' ');
+    const std::string what = marker.substr(0, space);
+    return space != std::string::npos && (what == "taken" || what == "failed" || what == "first") ? marker.substr(space + 1) : "";
 }
 
 bool recover_content_import(const std::string &save, const std::string &done) {
@@ -452,7 +481,7 @@ bool recover_content_import(const std::string &save, const std::string &done) {
     if (marked) {
         FILE *f = fopen(done.c_str(), "rb");
         if (!f) return false;
-        char marker[6];
+        char marker[5];
         const auto n = fread(marker, 1, sizeof marker, f);
         const bool read = !ferror(f);
         if (fclose(f) || !read) return false;
@@ -490,37 +519,66 @@ bool recover_content_import(const std::string &save, const std::string &done) {
 }
 
 // A 3DS save the builder packed into the game (builder/saves.py, the title's save_import), taken in once, before the game starts: its
-// files take the place of the game's save, which is kept as previous beside it first; nothing is replaced if that copy fails. It waits
-// for the game's save folder, there once the game has formatted on this console (services/fs.cpp, OpenArchive), whose first format would
-// wipe it: so the game starts once, then takes the save at its next start. done marks it taken, beside the save: it stays when the
-// software is deleted, as the save does, so a reinstall with the same save packed in leaves the progress made since alone.
+// files take the place of the game's save, which is kept as previous beside it first; nothing is replaced if that copy fails.
+// done marks it, beside the save, with the packed save's id: it stays when the software is deleted, as the save does, so a reinstall with
+// the same save packed in leaves the progress made since alone, and a build with another save takes that one in. A marker from before the
+// ids can't tell the two apart: the progress stays, and it gets this build's id.
+// With no save of the game's own yet the packed one goes in at once, marked "first". A game that doesn't take it as its own formats in that
+// same session, which wipes it and removes the marker (services/fs.cpp, FormatSaveData): it goes in again at the next start, now beside
+// the game's own format record. It used to wait for the game's first save, which a game that stopped before making one never got to
+// (Tomodachi Life, 2026-12-21).
 void save_from_content(const std::string &packed, const std::string &save, const std::string &done) {
     std::error_code ec;
-    if (!fs::is_directory(packed, ec) || fs::is_empty(packed, ec) || !fs::is_directory(save, ec) || fs::exists(done, ec)) return;
-    const std::string secure = save + ".secure";
+    if (!fs::is_directory(packed, ec) || fs::is_empty(packed, ec)) return;
+    const std::string id = first_line(packed + ".txt");
+    const std::string secure = save + ".secure", secure_previous = secure + "_previous";
     const std::string pending = (fs::path(save).parent_path() / save_import_pending).string();
-    bool paired, importing;
-    if (!import_path(secure, fs::file_type::directory, paired) ||
-        !import_path(pending, fs::file_type::directory, importing) || importing) return;
-    if (paired) {
-        bool old, retired, marked, staged;
-        if (!flush_quota || !import_path(save + "_old", fs::file_type::directory, old) || old ||
-            !import_path(save + "_new", fs::file_type::directory, staged) ||
-            !import_path(secure + "_previous", fs::file_type::directory, retired) || retired ||
-            !import_path(done, fs::file_type::regular, marked) || marked) return;
+    bool marked, live, paired, importing;
+    if (!import_path(done, fs::file_type::regular, marked) || !import_path(save, fs::file_type::directory, live)) return;
+    if (marked) {
+        const std::string marker = first_line(done), had = marked_id(marker);
+        if (had.empty() || id.empty() || had == id) {
+            if (marker.starts_with("first") || (had.empty() && !id.empty())) {
+                write_import_result(done, "taken", id.empty() ? had : id);
+                save_dirty();
+            }
+            LOG("[save] the 3DS save packed into the game: dealt with before (%s), the save on the console stays\n", marker.c_str());
+            return;
+        }
     }
-    if (!copy_into_place(save, save + "_previous")) return;
+    if (!import_path(secure, fs::file_type::directory, paired) ||
+        !import_path(pending, fs::file_type::directory, importing) || importing || (paired && !live)) {
+        LOG("[save] the 3DS save packed into the game: NOT TAKEN IN, the save folder is in an unexpected state\n");
+        return;
+    }
+    if (paired) {
+        bool old, staged;
+        if (!flush_quota || !import_path(save + "_old", fs::file_type::directory, old) || old ||
+            !import_path(save + "_new", fs::file_type::directory, staged)) {
+            LOG("[save] the 3DS save packed into the game: NOT TAKEN IN, an earlier copy is unfinished\n");
+            return;
+        }
+    }
+    if (live) {
+        if (!copy_into_place(save, save + "_previous")) return;
+        fs::remove_all(secure_previous, ec);  // they went with the previous save before this one
+        if (ec) return;
+    }
+    if (marked) {  // the marker of the save before must not vouch for this one if the copy is cut short (recover_content_import)
+        fs::remove(done, ec);
+        if (ec || (paired && !flush_content_import())) return;
+    }
     bool in;
     if (paired) {
         // Retiring the secure values is the recovery signal. The original raw directory stays until commit.
         fs::rename(secure, pending, ec);
         in = !ec && flush_content_import() && copy_into_place(packed, save, false, true) &&
-             flush_content_import() && write_import_result(done, true) && flush_content_import();
+             flush_content_import() && write_import_result(done, "taken", id) && flush_content_import();
         if (!in) {
-            bool marked;
-            if (!import_path(done, fs::file_type::regular, marked))
+            bool written;
+            if (!import_path(done, fs::file_type::regular, written))
                 FATAL("[save] Cannot verify the bundled save import marker at %s.\n", done.c_str());
-            if (marked) {
+            if (written) {
                 fs::remove(done, ec);
                 if (ec || !flush_content_import())
                     FATAL("[save] Cannot roll back the bundled save import at %s.\n", save.c_str());
@@ -535,8 +593,8 @@ void save_from_content(const std::string &packed, const std::string &save, const
         save_dirty();
         save_flush(true);
     }
-    if (!in || !paired) write_import_result(done, in);  // a failed copy is only tried once
-    LOG("[save] the 3DS save packed into the game: %s\n", in ? "taken in" : "COULD NOT BE COPIED, the game's own kept");
+    if (!in || !paired) write_import_result(done, !in ? "failed" : live ? "taken" : "first", id);  // a failed copy is only tried once
+    LOG("[save] the 3DS save packed into the game: %s\n", !in ? "COULD NOT BE COPIED, the game's own kept" : live ? "taken in" : "taken in before the game made one");
 }
 
 // A game's save file, from memory when it's been opened before: null for one too big to hold, which then goes to storage as before

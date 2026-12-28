@@ -42,10 +42,11 @@ import pipeline
 import reports
 import saves
 import transfer_tools
+import compat_sync
 import updater
 import user_files
 
-APP, VERSION = '3Dii-U Builder MOD', '2.3.0 MOD'
+APP, VERSION = '3Dii-U Builder MOD', '2.4.0 MOD'
 SETTINGS_DIR = '3Dii-U Builder MOD'
 LEGACY_SETTINGS_DIR = '3Dii U Builder'
 _HERE_RAW = os.path.dirname(os.path.abspath(__file__))
@@ -514,6 +515,7 @@ class App(QObject):
     gbResults = Signal(list, bool, str, bool)  # items, has_more, status, append
     gbDownloadDone = Signal(bool, str)
     gbProgress = Signal(str)
+    lanPluginDone = Signal(bool, str, str)
 
     def _p(kind, name, notify=changed):
         return Property(kind, lambda self: self._s[name], notify=notify)
@@ -537,6 +539,11 @@ class App(QObject):
     isMk7, mk7Online, mk7NeedUpdate, onlinePlayAvailable = _p(bool, 'isMk7'), _p(bool, 'mk7Online'), _p(bool, 'mk7NeedUpdate'), _p(bool, 'onlinePlayAvailable')
     isMarioKart7, ctgp7Enabled, ctgp7Valid = _p(bool, 'isMarioKart7'), _p(bool, 'ctgp7Enabled'), _p(bool, 'ctgp7Valid')
     ctgp7Summary, ctgp7Path = _p(str, 'ctgp7Summary'), _p(str, 'ctgp7Path')
+    hdPackAvailable, hdPackEnabled = _p(bool, 'hdPackAvailable'), _p(bool, 'hdPackEnabled')
+    hdPackPath, hdPackInfo = _p(str, 'hdPackPath'), _p(str, 'hdPackInfo')
+    lanMultiplayer = _p(bool, 'lanMultiplayer')
+    lanPluginBusy = _p(bool, 'lanPluginBusy')
+    workDirPath, workDirStats = _p(str, 'workDirPath'), _p(str, 'workDirStats')
     artKeySet, soundSet, soundCustom, artStyle, perfMode, perfJobs, perfMaxJobs, isMac = _p(bool, 'artKeySet'), _p(bool, 'soundSet'), _p(bool, 'soundCustom'), _p(str, 'artStyle'), _p(str, 'perfMode'), _p(int, 'perfJobs'), _p(int, 'perfMaxJobs'), _p(bool, 'isMac')
     library = _p('QVariantList', 'library')
     templateUrl = _p(str, 'templateUrl')
@@ -552,6 +559,7 @@ class App(QObject):
     compatItems = _p('QVariantList', 'compatItems')
     compatWiiuCount, compatCemuCount, compatLimitedCount, compatTotalCount = _p(int, 'compatWiiuCount'), _p(int, 'compatCemuCount'), _p(int, 'compatLimitedCount'), _p(int, 'compatTotalCount')
     compatMatchCount, compatHasMore = _p(int, 'compatMatchCount'), _p(bool, 'compatHasMore')
+    compatSyncing, compatSyncStatus = _p(bool, 'compatSyncing'), _p(str, 'compatSyncStatus')
     qrAndroidUrl, androidApkUrl, ttLatestVersion = _p(str, 'qrAndroidUrl'), _p(str, 'androidApkUrl'), _p(str, 'ttLatestVersion')
     ttSourceDir, ttPackages, ttUsingTempDir = _p(str, 'ttSourceDir'), _p('QVariantList', 'ttPackages'), _p(bool, 'ttUsingTempDir')
     ttServerRunning, ttLocalIp, ttServerPort = _p(bool, 'ttServerRunning'), _p(str, 'ttLocalIp'), _p(int, 'ttServerPort')
@@ -603,11 +611,8 @@ class App(QObject):
         self.proc, self.result, self.cancelled = None, None, False
         self.lines, self.log_lines, self.dialogs, self.flow = queue.Queue(), [], [], None
         self._compat_raw = json.load(open(os.path.join(HERE, 'compat.json'), encoding='utf-8'))
-        try:
-            with open(os.path.join(HERE, 'catalog_3ds.json'), encoding='utf-8') as f:
-                self._catalog_raw = json.load(f)
-        except (OSError, ValueError):
-            self._catalog_raw = []
+        # Fast startup: defer loading the large 2,170-entry catalog_3ds.json until after the first frame paints
+        self._catalog_raw = []
         theme_mode = self.st.get('theme') or 'system'
         ui_lang_pref = self.st.get('ui_lang', 'auto')
         ui_lang = i18n.resolve_language(ui_lang_pref)
@@ -646,6 +651,8 @@ class App(QObject):
                        compatTotalCount=len(self._compat_all),
                        compatMatchCount=init_match,
                        compatHasMore=init_more,
+                       compatSyncing=False,
+                       compatSyncStatus='',
                        qrAndroidUrl=QUrl.fromLocalFile(os.path.join(HERE, 'qr_android_apk.png')).toString(),
                        androidApkUrl=transfer_tools.ANDROID_APK_URL,
                        ttLatestVersion=transfer_tools.DEFAULT_TT_VERSION,
@@ -669,10 +676,16 @@ class App(QObject):
                        boot9Ok=False, seeddbOk=False, gameTitleId='', gameRegion='',
                        reportOpen=False, reportBusy=False, reportStatus='', reportOk=False,
                        separateMod=False, vanillaSave=False,
+                       hdPackAvailable=False, hdPackEnabled=False, hdPackPath='', hdPackInfo='',
+                       lanMultiplayer=False, lanPluginBusy=False,
+                       workDirPath='', workDirStats='',
                        gbOpen=False, gbBusy=False, gbStatus='', gbMore=False, gbItems=[])
         self._s['templateUrl'] = QUrl.fromLocalFile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'nintendo_3ds_template_clean.png')).toString()
         self._s['logoUrl'] = QUrl.fromLocalFile(os.path.join(pipeline.ROOT, 'phase0', 'title_code', 'meta', 'nintendo_3ds_logo.png')).toString()
         self._s['perfJobs'] = self._perf_jobs()
+        if self.st.get('work_dir') and os.path.isdir(self.st['work_dir']):
+            os.environ['THREEDII_WORK'] = self.st['work_dir']
+        self._s['workDirPath'] = self._active_work_dir()
         self.release, self.update_job, self.check_job, self.update_stop, self.shown, self.ask_again = None, None, None, threading.Event(), False, False
         self.set(updateSetAside=self.set_aside(updater.failed_tags()))
         ready = updater.activated()  # a version downloaded before (Later, or a start with Shift held) is ready without a check
@@ -694,6 +707,7 @@ class App(QObject):
         self.gbResults.connect(self._on_gb_results)
         self.gbDownloadDone.connect(self._on_gb_download_done)
         self.gbProgress.connect(self._on_gb_progress)
+        self.lanPluginDone.connect(self._on_lan_plugin_done)
         self._gb_game_id = None
         self._gb_page = 1
         self._gb_query = ''
@@ -721,9 +735,27 @@ class App(QObject):
             self._scan_games_dir_async()
         # Load compatibility catalog & local IP right after window is visible
         QTimer.singleShot(60, self._deferred_compat_and_net)
-        threading.Thread(target=self._scan_cache_size, daemon=True).start()
+        threading.Thread(target=self._bg_startup_housekeeping, daemon=True).start()
+
+    def _bg_startup_housekeeping(self):
+        # Clean leftover builder_work temp files silently in background (never touches Recycle Bin or caches)
+        if not self._s.get('building'):
+            self._silent_clean_temp(background=False)
+        self._scan_cache_size()
+        self._refresh_work_stats()
 
     def _deferred_compat_and_net(self):
+        # Load cached OTA compatibility list immediately if available (no network wait)
+        cached = compat_sync.load_cached_feed(os.path.dirname(settings_file()))
+        if cached:
+            self._compat_raw = cached['compat']
+            i18n.set_live_compat_notes(cached.get('i18n'))
+        if not self._catalog_raw:
+            try:
+                with open(os.path.join(HERE, 'catalog_3ds.json'), encoding='utf-8') as f:
+                    self._catalog_raw = json.load(f)
+            except (OSError, ValueError):
+                self._catalog_raw = []
         ui_lang = self._s.get('uiLang', 'es')
         self._compat_wiiu, self._compat_cemu, self._compat_limited, self._compat_all = self._build_compat_data(ui_lang)
         items, match, more = self._slice_compat()
@@ -737,6 +769,60 @@ class App(QObject):
             compatHasMore=more,
             ttLocalIp=transfer_tools.get_local_ip(),
         )
+        # Silent background OTA check via ETag (0 ms startup impact)
+        threading.Thread(target=self._sync_compat_worker, args=(False,), daemon=True).start()
+
+    def _apply_compat_feed_ui(self, status: str, feed: dict | None, updated_at: str, manual: bool):
+        lang = self._s.get('uiLang', 'es')
+        tr = i18n.STRINGS.get(lang, i18n.STRINGS['en'])
+        if status == 'updated' and feed:
+            self._compat_raw = feed['compat']
+            i18n.set_live_compat_notes(feed.get('i18n'))
+            self._compat_wiiu, self._compat_cemu, self._compat_limited, self._compat_all = self._build_compat_data(lang)
+            items, match, more = self._slice_compat()
+            self.set(
+                compatItems=items,
+                compatWiiuCount=len(self._compat_wiiu),
+                compatCemuCount=len(self._compat_cemu),
+                compatLimitedCount=len(self._compat_limited),
+                compatTotalCount=len(self._compat_all),
+                compatMatchCount=match,
+                compatHasMore=more,
+                compatSyncing=False,
+                compatSyncStatus=tr['compat_sync_ok'].format(date=updated_at or '—'),
+            )
+            if self.game:
+                self._refresh_current_game_compat()
+        elif status == 'unchanged':
+            msg = tr['compat_sync_uptodate'].format(date=updated_at or '—') if (manual or updated_at) else ''
+            self.set(compatSyncing=False, compatSyncStatus=msg)
+        else:
+            self.set(compatSyncing=False, compatSyncStatus=(tr['compat_sync_err'] if manual else self._s.get('compatSyncStatus', '')))
+
+    def _refresh_current_game_compat(self):
+        d = self.game
+        if not d:
+            return
+        tid = f'{d.title_id:016X}'
+        wiiu_entry = self._compat_raw.get('_wiiu', {}).get(tid)
+        top_entry = self._compat_raw.get(tid) if isinstance(self._compat_raw.get(tid), dict) else None
+        entry = top_entry or wiiu_entry
+        if entry:
+            st = entry.get('status', '')
+            known = st in ('Plays', 'Complete')
+            badge = 'Jugable en Wii U' if known else ('Limitado' if st == 'Limited' else 'Sin probar')
+            self.set(known=known, badge=badge)
+
+    def _sync_compat_worker(self, manual: bool):
+        status, feed, updated_at = compat_sync.fetch_live_feed(os.path.dirname(settings_file()), force=manual)
+        QTimer.singleShot(0, lambda: self._apply_compat_feed_ui(status, feed, updated_at, manual))
+
+    @Slot()
+    def refreshCompatList(self):
+        if self._s.get('compatSyncing'):
+            return
+        self.set(compatSyncing=True)
+        threading.Thread(target=self._sync_compat_worker, args=(True,), daemon=True).start()
 
     def _scan_cache_size(self):
         work = os.environ.get('THREEDII_WORK') or pipeline.WORK
@@ -818,6 +904,7 @@ class App(QObject):
             '00040000001BCA00': ('AY3E', 'US'), '00040000001BFB00': ('A9AP', 'EN'), '00040000001C1C00': ('AFWE', 'US'),
             '00040000001C7700': ('J2VE', 'US'), '00040000001D1900': ('BGNE', 'US'), '00040000001D4000': ('BLME', 'US'),
             '0004000000934200': ('AC7E', 'US'),
+            '00040000001AA900': ('BDLE', 'US'), '00040000000D6B00': ('AZEE', 'US'), '0004000000055400': ('AR5E', 'US'),
         }
         name_to_code = {covers.plain(c['name']): (c['code'], c.get('creg', 'US')) for c in catalog if c.get('name') and c.get('code')}
 
@@ -1428,6 +1515,8 @@ class App(QObject):
             dest=dest,
             mk7_online=bool(self.ONLINE_PLAY_AVAILABLE and self._s['isMk7'] and self._s['mk7Online']),
             ctgp7_path=(self._s['ctgp7Path'] if (self._s['isMarioKart7'] and self._s['ctgp7Enabled'] and self._s['ctgp7Valid']) else None),
+            hd_pack_path=(self._s['hdPackPath'] if (self._s.get('hdPackAvailable') and self._s.get('hdPackEnabled') and self._s.get('hdPackPath')) else None),
+            lan_multiplayer=bool(self._s.get('lanMultiplayer')),
             extras=extras,
             status='waiting',
             progress=0.0,
@@ -1612,6 +1701,14 @@ class App(QObject):
                     argv += ['--vanilla-save']
         if job.get('ctgp7_path'):
             argv += ['--ctgp7', job['ctgp7_path']]
+        if job.get('hd_pack_path'):
+            argv += ['--hd-pack', job['hd_pack_path']]
+            if not job['mod'] and job.get('separate_mod'):
+                argv += ['--separate-mod']
+                if job.get('vanilla_save'):
+                    argv += ['--vanilla-save']
+        if job.get('lan_multiplayer'):
+            argv += ['--lan-multiplayer']
         argv += ['--art-style', job['art_style'], '--ui-lang', self._s['uiLang']]
         if job['art']:
             argv += ['--art', job['art']]
@@ -1741,6 +1838,193 @@ class App(QObject):
         self.set(ctgp7Enabled=False)
         return
 
+    # Canonical HD Texture Pack families (maps regional Title IDs to shared local TXP1 packs)
+    _HD_PACK_ALIASES = {
+        '0004000000033600': '0004000000033500',  # OoT3D EUR -> USA
+        '0004000000033400': '0004000000033500',  # OoT3D JPN -> USA
+        '0004000000125600': '0004000000125500',  # MM3D EUR -> USA
+        '00040000000D6E00': '0004000000125500',  # MM3D JPN -> USA
+        '00040000000EC400': '00040000000EC300',  # ALBW EUR -> USA
+        '00040000000EC200': '00040000000EC300',  # ALBW JPN -> USA
+    }
+
+    def _find_hd_pack(self, title_id: int):
+        tid = f'{title_id:016X}'
+        cands = [tid]
+        alias = self._HD_PACK_ALIASES.get(tid)
+        if alias and alias not in cands:
+            cands.append(alias)
+        roots = []
+        for r in (os.environ.get('THREEDII_WORK'), pipeline.WORK, os.path.join(os.path.dirname(os.path.abspath(sys.executable)), 'hd_packs')):
+            if r and r not in roots:
+                roots.append(r)
+        for base in roots:
+            pack_root = base if os.path.basename(base).lower() == 'hd_packs' else os.path.join(base, 'hd_packs')
+            for c in cands:
+                p = os.path.join(pack_root, c, 'tex_pack.bin')
+                if os.path.isfile(p):
+                    try:
+                        with open(p, 'rb') as fp:
+                            hdr = fp.read(8)
+                        if len(hdr) >= 8 and hdr[:4] == b'TXP1':
+                            cnt = int.from_bytes(hdr[4:8], 'big')
+                            mb = os.path.getsize(p) / (1024 * 1024)
+                            return p, f'{cnt:,d} tex · {mb:.1f} MB'
+                    except OSError:
+                        pass
+        return '', ''
+
+    @Slot(bool)
+    def setHdPackEnabled(self, enabled):
+        if not self._s.get('hdPackAvailable'):
+            self.set(hdPackEnabled=False)
+            return
+        self.set(hdPackEnabled=bool(enabled))
+
+    @Slot(bool)
+    def setLanMultiplayer(self, enabled):
+        self.set(lanMultiplayer=bool(enabled))
+
+    @Slot()
+    def downloadLanPlugin3ds(self):
+        if self._s.get('lanPluginBusy'):
+            return
+        lang = self._s.get('uiLang', 'es')
+        s = i18n.STRINGS.get(lang, i18n.STRINGS['en'])
+        start_dir = self.st.get('folder') or self.st.get('last_dir') or os.path.expanduser('~')
+        dest_dir = QFileDialog.getExistingDirectory(
+            None, s.get('lan_plugin_pick_title', 'Choose destination folder for Luma3DS Plugin'), start_dir
+        )
+        if not dest_dir:
+            return
+        self.set(lanPluginBusy=True)
+
+        def _worker():
+            import urllib.request
+            try:
+                api_url = 'https://api.github.com/repos/supermafari007/3Dii-U-Builder-MOD/releases?per_page=50'
+                req = urllib.request.Request(api_url, headers={'User-Agent': '3Dii-U-Builder-MOD', 'Accept': 'application/vnd.github+json'})
+                with urllib.request.urlopen(req, timeout=25) as r:
+                    rels = json.loads(r.read().decode('utf-8'))
+                chosen_tag = ''
+                asset_url = ''
+                asset_name = '3Dii-U-LAN-Bridge-3DS-Plugin.zip'
+                for rel in rels:
+                    tag = rel.get('tag_name', '')
+                    if not rel.get('draft') and isinstance(tag, str) and tag.startswith('luma-lan-plugin-'):
+                        for a in rel.get('assets', []):
+                            if a.get('name', '').lower().endswith('.zip'):
+                                chosen_tag = tag
+                                asset_url = a['browser_download_url']
+                                asset_name = a['name']
+                                break
+                    if asset_url:
+                        break
+                if not asset_url:
+                    raise RuntimeError('No published Luma3DS LAN plugin release found on GitHub.')
+                out_path = os.path.join(dest_dir, asset_name)
+                req2 = urllib.request.Request(asset_url, headers={'User-Agent': '3Dii-U-Builder-MOD'})
+                with urllib.request.urlopen(req2, timeout=60) as r2, open(out_path, 'wb') as out_f:
+                    shutil.copyfileobj(r2, out_f)
+                self.lanPluginDone.emit(True, chosen_tag, out_path)
+            except Exception as e:
+                self.lanPluginDone.emit(False, '', str(e))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(bool, str, str)
+    def _on_lan_plugin_done(self, ok, tag, detail):
+        self.set(lanPluginBusy=False)
+        lang = self._s.get('uiLang', 'es')
+        s = i18n.STRINGS.get(lang, i18n.STRINGS['en'])
+        if ok:
+            self.tell(
+                s.get('lan_plugin_ok_title', '3DS Plugin downloaded'),
+                s.get('lan_plugin_ok_msg', 'Downloaded ({tag}) to:\n{path}').format(tag=tag, path=detail),
+                'info',
+            )
+        else:
+            self.tell(s.get('lan_plugin_err_title', 'Download failed'), detail, 'error')
+
+    def _active_work_dir(self):
+        return self.st.get('work_dir') or os.environ.get('THREEDII_WORK') or pipeline.WORK
+
+    def _fmt_bytes(self, n):
+        if n >= 1024 ** 3:
+            return f'{n / (1024 ** 3):.2f} GB'
+        return f'{n / (1024 ** 2):.1f} MB'
+
+    def _refresh_work_stats(self):
+        wdir = self._active_work_dir()
+        try:
+            os.makedirs(wdir, exist_ok=True)
+            free_b = shutil.disk_usage(wdir).free
+        except OSError:
+            free_b = 0
+        bw = os.path.join(wdir, 'builder_work')
+        temp_b = 0
+        if os.path.isdir(bw):
+            for dp, _, fns in os.walk(bw):
+                for fn in fns:
+                    try:
+                        temp_b += os.path.getsize(os.path.join(dp, fn))
+                    except OSError:
+                        pass
+        lang = self._s.get('uiLang', 'es')
+        tpl = i18n.STRINGS.get(lang, i18n.STRINGS['en']).get('work_free_label', '{free} free · Temp: {temp}')
+        stats = tpl.format(free=self._fmt_bytes(free_b), temp=self._fmt_bytes(temp_b))
+        self.set(workDirPath=wdir, workDirStats=stats)
+
+    @Slot()
+    def pickWorkDir(self):
+        cur = self._active_work_dir()
+        path = QFileDialog.getExistingDirectory(None, i18n.STRINGS.get(self._s.get('uiLang', 'es'), i18n.STRINGS['en']).get('work_card_title', 'Work Folder'), cur)
+        if not path:
+            return
+        norm = os.path.normpath(path)
+        self.st['work_dir'] = norm
+        save_settings(self.st)
+        os.environ['THREEDII_WORK'] = norm
+        self._refresh_work_stats()
+
+    @Slot()
+    def cleanTempWork(self):
+        if self._s.get('building'):
+            return
+        freed = self._silent_clean_temp(background=False)
+        self._refresh_work_stats()
+        lang = self._s.get('uiLang', 'es')
+        s = i18n.STRINGS.get(lang, i18n.STRINGS['en'])
+        self.tell(
+            s.get('work_cleaned_title', 'Temporary files cleaned'),
+            s.get('work_cleaned_msg', 'Freed {freed}.').format(freed=self._fmt_bytes(freed)),
+            'info',
+        )
+
+    def _silent_clean_temp(self, background=True):
+        """Silently delete builder_work temporary files directly (bypassing Recycle Bin).
+        Preserves gencache, objcache, shadercache, system_archives, and hd_packs."""
+        def _do():
+            wdir = self._active_work_dir()
+            bw = os.path.join(wdir, 'builder_work')
+            freed = 0
+            if os.path.isdir(bw):
+                for dp, _, fns in os.walk(bw):
+                    for fn in fns:
+                        try:
+                            freed += os.path.getsize(os.path.join(dp, fn))
+                        except OSError:
+                            pass
+                shutil.rmtree(bw, ignore_errors=True)
+            return freed
+        if background:
+            def _bg():
+                _do()
+                self._refresh_work_stats()
+            threading.Thread(target=_bg, daemon=True).start()
+            return 0
+        return _do()
+
     @Slot()
     def pickCtgp7(self):
         cur = self.st.get('ctgp7_path', '')
@@ -1822,7 +2106,11 @@ class App(QObject):
         self.game, self.update, self.dlc, self.mod = d, None, None, None
         self.rom_hq_icon = save_hq_rom_icon(d)
         info = pipeline.profile_for(d) or pipeline.derived(d)
-        known = info['status'] in ('Plays', 'Complete')  # compat.json: tested on a real Wii U, or finished there
+        wiiu_entry = self._compat_raw.get('_wiiu', {}).get(f'{d.title_id:016X}')
+        eff_status = info['status'] if info['status'] in ('Plays', 'Complete') else (
+            wiiu_entry.get('status', info['status']) if isinstance(wiiu_entry, dict) else info['status']
+        )
+        known = eff_status in ('Plays', 'Complete')  # compat.json: tested on a real Wii U, or finished there
         overrides = self.st.get('metadata', {}).get(f'{d.title_id:016x}', {})
         shown_name = overrides.get('name') or d.name or info['name']
         shown_publisher = overrides.get('publisher', d.publisher or '')
@@ -1837,9 +2125,12 @@ class App(QObject):
             chk = ctgp7.inspect_ctgp7(saved_ctgp7)
             ctgp7_ok = bool(chk.get('ok'))
             ctgp7_sum = chk.get('summary', '') if ctgp7_ok else ''
+        hd_path, hd_info = self._find_hd_pack(d.title_id)
         self.set(hasGame=True, hasRomIcon=bool(self.rom_hq_icon), isMk7=(d.title_id in pipeline.ONLINE_PLAY_TITLE_IDS),
                  isMarioKart7=is_mk7_exact, ctgp7Enabled=False, ctgp7Valid=ctgp7_ok, ctgp7Summary=ctgp7_sum,
-                 ctgp7Path=(saved_ctgp7 if ctgp7_ok else ''), gameName=shown_name, maker=shown_publisher, releaseText='', known=known, badge=('Completo en Wii U' if info['status'] == 'Complete' else 'Jugable en Wii U') if known else 'Sin probar',
+                 ctgp7Path=(saved_ctgp7 if ctgp7_ok else ''),
+                 hdPackAvailable=bool(hd_path), hdPackEnabled=False, hdPackPath=hd_path, hdPackInfo=hd_info,
+                 gameName=shown_name, maker=shown_publisher, releaseText='', known=known, badge=('Completo en Wii U' if eff_status == 'Complete' else 'Jugable en Wii U') if known else 'Sin probar',
                  icon=icon_url(d.icon) if d.icon else '', meta=f'{d.product}  ·  {d.title_id:016X}  ·  {describe(d)}', view='form')
         self.set_extra('update', None)
         self.set_extra('dlc', None)
@@ -2361,9 +2652,9 @@ class App(QObject):
                     self.tell('No se pudieron abrir esos archivos', f'Esa es la carpeta correcta, pero no se pudieron descifrar sus archivos con el boot9.bin de '
                               f'{self.st["keys"]}. Se pueden abrir con las claves de la misma 3DS desde la que se copiaron.', 'warn')
                 else:
-                    self.tell('Esos archivos necesitan las claves de tu 3DS', 'Esa es la carpeta correcta. Una 3DS conserva estos archivos cifrados y se pueden abrir con '
-                              'boot9.bin de tu propia 3DS.\n\nPulsa «Carpeta» junto a Claves de 3DS y selecciona la carpeta que contiene boot9.bin: '
-                              'Builder leerá automáticamente los archivos del sistema desde aquí.', 'warn')
+                    lang = self._s.get('uiLang', 'es')
+                    tr = i18n.STRINGS.get(lang, i18n.STRINGS['en'])
+                    self.tell(tr['sys_locked_title'], tr['sys_locked_msg'], 'warn')
             self.refresh_files()
 
     @Slot(str)
@@ -2372,8 +2663,27 @@ class App(QObject):
         guides = i18n.HELP_GUIDES.get(lang, i18n.HELP_GUIDES['en'])
         self.tell(*guides.get(what, HELP[what]))
 
+    def _autodetect_emu_sysdata_keys(self, folder):
+        """If the user points at an Azahar/AzaharPlus/Citra folder that already has sysdata/boot9.bin locally, adopt it automatically."""
+        cur_keys = self.st.get('keys', '')
+        if cur_keys and os.path.isfile(os.path.join(cur_keys, 'boot9.bin')):
+            return
+        p = os.path.abspath(folder)
+        for _ in range(5):
+            cand = os.path.join(p, 'sysdata')
+            if os.path.isfile(os.path.join(cand, 'boot9.bin')):
+                self.st['keys'] = cand
+                save_settings(self.st)
+                decrypt.use_keys(cand)
+                return
+            parent = os.path.dirname(p)
+            if parent == p:
+                break
+            p = parent
+
     def import_system(self, folder):
         """the system archives from a folder into the ones every build takes (pipeline.ARCHIVES), once: they stay for the next games"""
+        self._autodetect_emu_sysdata_keys(folder)
         tmp = tempfile.mkdtemp(prefix='3diiu_sys_')  # for contents that need decrypting first
         self.system_locked = False  # the folder has them, as a 3DS keeps them, and they didn't decrypt: two testers were told "none there"
         try:
@@ -2644,6 +2954,14 @@ class App(QObject):
                 self.tell('Falta el archivo de CTGP-7', 'Selecciona ctgp-7_cia_offline_installer.zip, CTGP-7_Downloader.3dsx o la carpeta de CTGP-7 antes de compilar.', 'warn')
                 return
             argv += ['--ctgp7', self._s['ctgp7Path']]
+        if self._s.get('hdPackAvailable') and self._s.get('hdPackEnabled') and self._s.get('hdPackPath'):
+            argv += ['--hd-pack', self._s['hdPackPath']]
+            if not self.mod and self._s.get('separateMod'):
+                argv += ['--separate-mod']
+                if self._s.get('vanillaSave'):
+                    argv += ['--vanilla-save']
+        if self._s.get('lanMultiplayer'):
+            argv += ['--lan-multiplayer']
         argv += ['--art-style', self._s['artStyle'], '--ui-lang', self._s['uiLang']]
         if self.art:
             argv += ['--art', self.art]
@@ -2749,14 +3067,24 @@ class App(QObject):
             self.set(building=False, view='done', stage=len(self._s['stages']), where=where, ttWuhbOnly=is_wuhb,
                      resultText=msg)
             self._reset_after_build()
+            self._silent_clean_temp(background=True)
             self.buildsCompleted.emit()
         elif self.cancelled:
             self.set(building=False, view='form')
+            self._silent_clean_temp(background=True)
         else:
-            err_msg = self.result[7:] if self.result else 'La compilación se detuvo sin código de éxito.'
+            rc = getattr(self.proc, 'returncode', None)
+            err_msg = self.result[7:] if self.result else f'La compilación se detuvo sin código de éxito (código {rc}).'
+            if err_msg:
+                self.log_lines.append(f'[ERROR] {err_msg}')
+            if rc is not None:
+                self.log_lines.append(f'[EXIT CODE] {rc}')
+            self._s['log'] = '\n'.join(self.log_lines[-500:])
+            self.logChanged.emit()
             self._write_error_log(err_msg)
             self.set(building=False, view='failed', failed=True,
                      resultText=err_msg)
+            self._silent_clean_temp(background=True)
 
     def _reset_after_build(self):
         """Clear both the build queue and the compiler form once compilation finishes and hands off to Wii U Transfer Tools."""
@@ -2779,6 +3107,8 @@ class App(QObject):
             gameSoundText=NO_GAME_SOUND, hasGameSound=False,
             saveText=NO_SAVE, hasSave=False,
             isMk7=False, isMarioKart7=False, ctgp7Enabled=False, ctgp7Valid=False, ctgp7Summary='', ctgp7Path='', mk7NeedUpdate=False, iconFromRom=False,
+            hdPackAvailable=False, hdPackEnabled=False, hdPackPath='', hdPackInfo='',
+            lanMultiplayer=False,
             view='form', building=False, progress=0.0, detail='',
         )
 
@@ -2856,6 +3186,8 @@ class App(QObject):
             self._tt_server.stop()
         if self._tt_android_http:
             self._tt_android_http.stop()
+        # Silent direct deletion of temporary builder_work on exit (never fills Recycle Bin)
+        self._silent_clean_temp(background=False)
 
     # ---- Wii U Transfer Tools (Network NFSA server, USB, SD, Android & SD Installer)
     def _tt_effective_dirs(self):
