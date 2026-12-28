@@ -19,6 +19,7 @@ import contextlib
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import stat
@@ -97,11 +98,53 @@ def build_tag(release_tag, asset):
     return None
 
 
+_MAC_ARCH_CACHE = None
+
+
+def _macos_hardware_arch():
+    """Real Mac CPU architecture ('arm64' or 'x86_64'). Detects Apple Silicon even when running x86_64 under Rosetta 2
+    so v2.4.0 (combined) seamlessly auto-migrates Apple Silicon Macs to native arm64 builds from v2.5.0 onward."""
+    global _MAC_ARCH_CACHE
+    if _MAC_ARCH_CACHE is not None:
+        return _MAC_ARCH_CACHE
+    mach = (platform.machine() or '').lower()
+    if mach in ('arm64', 'aarch64'):
+        _MAC_ARCH_CACHE = 'arm64'
+        return _MAC_ARCH_CACHE
+    if sys.platform == 'darwin':
+        try:
+            r = subprocess.run(['sysctl', '-n', 'sysctl.proc_translated'],
+                               capture_output=True, text=True, timeout=2)
+            if r.returncode == 0 and r.stdout.strip() == '1':
+                _MAC_ARCH_CACHE = 'arm64'
+                return _MAC_ARCH_CACHE
+        except Exception:
+            pass
+    _MAC_ARCH_CACHE = 'x86_64'
+    return _MAC_ARCH_CACHE
+
+
+def _macos_asset_priority(name):
+    """Returns 2 for exact native arch match (v2.5.0+ split), 1 for legacy combined macOS zip (v2.4.0), 0 for wrong arch."""
+    if sys.platform != 'darwin':
+        return 1
+    low = (name or '').lower()
+    is_arm = any(tok in low for tok in ('arm64', 'aarch64', 'apple-silicon', 'applesilicon'))
+    is_x64 = any(tok in low for tok in ('x86_64', 'x64', 'intel'))
+    hw = _macos_hardware_arch()
+    if is_arm and not is_x64:
+        return 2 if hw == 'arm64' else 0
+    if is_x64 and not is_arm:
+        return 2 if hw == 'x86_64' else 0
+    return 1  # combined / universal macOS archive
+
+
 def newest(releases, skip=()):
     """The newest build among the published releases' zips that GitHub vouches for: uploaded whole, with a digest and a download from this
     repository. Anything else is skipped, as a zip can't be checked without its digest, and so is any build in skip. None if there is
     none. Its title is the release's with the build's date, which tells one zip of a release from the next."""
     best = None
+    best_prio = 0
     for r in releases if isinstance(releases, list) else ():
         if not isinstance(r, dict) or r.get('draft') or r.get('prerelease'):
             continue
@@ -109,12 +152,14 @@ def newest(releases, skip=()):
             digest = DIGEST.fullmatch(str(a.get('digest') or '')) if isinstance(a, dict) and a.get('state', 'uploaded') == 'uploaded' else None
             name, url, size = digest and str(a.get('name', '')), digest and a.get('browser_download_url'), digest and a.get('size')
             tag = digest and ASSET.fullmatch(name) and build_tag(r.get('tag_name'), name)
-            if (tag and tag not in skip and isinstance(url, str) and url.startswith(DOWNLOADS) and isinstance(size, int) and size > 0
-                    and (not best or tag_key(tag) > tag_key(best.tag))):
+            prio = _macos_asset_priority(name) if tag else 0
+            if (tag and prio > 0 and tag not in skip and isinstance(url, str) and url.startswith(DOWNLOADS) and isinstance(size, int) and size > 0
+                    and (not best or (tag_key(tag), prio) > (tag_key(best.tag), best_prio))):
                 date = tag_key(tag)[1]
                 base_title = r.get('name') or tag
                 title = '{}, {}-{:02}-{:02}'.format(base_title, *date) if date != (0, 0, 0) else base_title
                 best = Release(tag, title, str(r.get('body') or ''), url, size, digest[1])
+                best_prio = prio
     return best
 
 
